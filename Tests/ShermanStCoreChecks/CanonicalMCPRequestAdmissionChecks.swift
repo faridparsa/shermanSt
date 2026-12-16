@@ -1,0 +1,314 @@
+import Foundation
+import ShermanStCore
+
+func runCanonicalMCPRequestAdmissionChecks() -> Int {
+    var checks = 0
+    func check(_ condition: Bool, _ message: String) {
+        require(condition, message)
+        checks += 1
+    }
+
+    let tunnelID = "tunnel_0123456789abcdef0123456789abcdef"
+    let clientHash = String(repeating: "a", count: 64)
+    let childHash = String(repeating: "c", count: 64)
+    let profileHash = String(repeating: "b", count: 64)
+
+    func peer(childPID: Int32 = 411, childStart: UInt64 = 1_800_000_001, childVersion: UInt32 = 7) -> CanonicalTunnelPeerContext {
+        let policy = CanonicalTunnelPeerPolicy(
+            expectedUID: 501,
+            expectedAppPID: 300,
+            expectedClientPID: 410,
+            expectedClientStartTime: 1_800_000_000,
+            expectedClientExecutablePath: "/private/tmp/synthetic-tunnel-client",
+            expectedClientExecutableSHA256: clientHash,
+            expectedChildExecutablePath: "/private/tmp/synthetic-sherman-st-mcp-server",
+            expectedChildExecutableSHA256: childHash,
+            expectedProfilePath: "/private/tmp/synthetic-session-profile.yaml",
+            expectedProfileSHA256: profileHash,
+            expectedTunnelID: tunnelID,
+            expectedCredentialReferenceID: "runtime-key-ref-v3"
+        )
+        let evidence = CanonicalTunnelPeerEvidence(
+            localPeerPID: childPID,
+            auditTokenPID: childPID,
+            auditTokenEUID: 501,
+            childPID: childPID,
+            childUID: 501,
+            childParentPID: 410,
+            childStartTime: childStart,
+            childExecutablePath: "/private/tmp/synthetic-sherman-st-mcp-server",
+            childExecutableSHA256: childHash,
+            childPIDVersion: childVersion,
+            clientPID: 410,
+            clientUID: 501,
+            clientParentPID: 300,
+            clientStartTime: 1_800_000_000,
+            clientExecutablePath: "/private/tmp/synthetic-tunnel-client",
+            clientExecutableSHA256: clientHash,
+            clientProfilePath: "/private/tmp/synthetic-session-profile.yaml",
+            clientProfilePathArgument: "/private/tmp/synthetic-session-profile.yaml",
+            clientProfileSHA256: profileHash,
+            tunnelID: tunnelID,
+            credentialReferenceID: "runtime-key-ref-v3",
+            credentialSource: .fileReference,
+            inheritedCredentialEnvironmentKeys: []
+        )
+        guard case let .success(context) = CanonicalTunnelPeerAttestor.attest(evidence: evidence, policy: policy) else {
+            preconditionFailure("synthetic attested peer must be valid")
+        }
+        return context
+    }
+
+    func toolCall(
+        id: Any = "req-1",
+        name: String = "file.list",
+        arguments: [String: Any] = ["root_id": "home-root", "path": "Documents"],
+        metadata: [String: Any] = [
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": [String: Any]()
+        ],
+        extraTopLevel: [String: Any] = [:],
+        extraParams: [String: Any] = [:]
+    ) -> Data {
+        var object: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": [
+                "_meta": metadata,
+                "name": name,
+                "arguments": arguments
+            ]
+        ]
+        for (key, value) in extraTopLevel { object[key] = value }
+        if !extraParams.isEmpty, var params = object["params"] as? [String: Any] {
+            for (key, value) in extraParams { params[key] = value }
+            object["params"] = params
+        }
+        return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data()
+    }
+
+    let validData = toolCall()
+    let validated: ValidatedMCPToolRequest
+    switch CanonicalMCPRequestAdmission.validate(validData) {
+    case let .success(value):
+        validated = value
+    case .failure:
+        require(false, "valid file.list JSON-RPC request validates")
+        return checks
+    }
+    check(validated.requestID == "s:req-1", "string JSON-RPC IDs receive a distinct stable namespace")
+    check(validated.operation == .fileList, "closed operation name maps to the typed file.list operation")
+    check(validated.payload == .fileList(rootID: "home-root", path: "Documents"), "file.list arguments decode to the typed payload")
+    check(validated.requestDigest.count == 64, "canonical request digest is SHA-256")
+
+    let reorderedData = Data(#"{"params":{"arguments":{"path":"Documents","root_id":"home-root"},"name":"file.list","_meta":{"io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/protocolVersion":"2026-07-28"}},"method":"tools/call","id":"req-1","jsonrpc":"2.0"}"#.utf8)
+    if case let .success(reordered) = CanonicalMCPRequestAdmission.validate(reorderedData) {
+        check(reordered.requestDigest == validated.requestDigest, "canonical digest is independent of JSON object key order and whitespace")
+    } else {
+        check(false, "reordered semantically identical request validates")
+    }
+
+    if case let .success(numericID) = CanonicalMCPRequestAdmission.validate(toolCall(id: 7)) {
+        check(numericID.requestID == "n:7", "integer JSON-RPC IDs receive a separate stable namespace")
+    } else {
+        check(false, "integer JSON-RPC request ID validates")
+    }
+    if case let .success(stringID) = CanonicalMCPRequestAdmission.validate(toolCall(id: "7")) {
+        check(stringID.requestID == "s:7", "string and integer IDs cannot collide")
+    } else {
+        check(false, "string JSON-RPC request ID validates")
+    }
+
+    check(CanonicalMCPRequestAdmission.validate(Data(repeating: 0x20, count: CanonicalMCPRequestAdmission.maximumEnvelopeBytes + 1)) == .failure(.envelopeTooLarge), "envelopes above one MiB are rejected")
+    check(CanonicalMCPRequestAdmission.validate(Data("{".utf8)) == .failure(.malformedJSON), "malformed JSON is rejected")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(extraTopLevel: ["peer_id": "forged"])) == .failure(.invalidTopLevelShape), "unknown top-level identity fields are rejected")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(id: true)) == .failure(.invalidRequestID), "boolean JSON-RPC IDs are rejected")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(id: 1.5)) == .failure(.invalidRequestID), "fractional JSON-RPC IDs are rejected")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(id: String(repeating: "x", count: 127))) == .failure(.invalidRequestID), "string IDs are bounded so the normalized replay key fits the ledger limit")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(id: 9_007_199_254_740_992)) == .failure(.invalidRequestID), "unsafe large numeric IDs are rejected rather than ambiguously rounded")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "unknown.operation")) == .failure(.unknownOperation), "unknown operation names are rejected")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "file.move_to_trash", arguments: ["root_id": "home-root", "path": "Documents/old.txt"])) == .failure(.unknownOperation), "mutating trash operation is absent from admission until its identity/approval gate is implemented")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "file.permanent_delete", arguments: ["root_id": "home-root", "path": "Documents/old.txt"])) == .failure(.unknownOperation), "permanent deletion is unavailable and rejected before replay reservation")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(extraParams: ["peer": "forged"])) == .failure(.invalidParamsShape), "unknown params and peer identity claims are rejected")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(metadata: ["io.modelcontextprotocol/protocolVersion": "old", "io.modelcontextprotocol/clientCapabilities": [String: Any]()])) == .failure(.unsupportedProtocolVersion), "unsupported MCP protocol versions are rejected")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(metadata: ["io.modelcontextprotocol/protocolVersion": "2026-07-28"])) == .failure(.invalidProtocolMetadata), "required client capabilities metadata is enforced")
+    if case .success = CanonicalMCPRequestAdmission.validate(toolCall(metadata: [
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": [String: Any](),
+        "openai/userAgent": "ChatGPT",
+        "progressToken": "tok-1"
+    ])) {
+        check(true, "standard vendor _meta extension keys are accepted when required protocol metadata is valid")
+    } else {
+        check(false, "standard vendor _meta extension keys are accepted when required protocol metadata is valid")
+    }
+    check(CanonicalMCPRequestAdmission.validate(toolCall(arguments: ["root_id": "home-root", "path": "/etc/passwd"])) == .failure(.invalidArguments), "absolute local paths are rejected as tool arguments")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(arguments: ["root_id": "home-root", "path": "../secret"])) == .failure(.invalidArguments), "parent traversal components are rejected")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(arguments: ["root_id": "home-root", "path": ""])) == .failure(.invalidArguments), "empty relative paths are rejected")
+
+    if case let .success(appOpen) = CanonicalMCPRequestAdmission.validate(toolCall(name: "app.open", arguments: ["bundle_identifier": "com.apple.finder"])) {
+        check(appOpen.payload == .appOpen(bundleIdentifier: "com.apple.finder"), "app.open decodes a dotted bundle identifier")
+    } else {
+        check(false, "valid app.open request validates")
+    }
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "app.open", arguments: ["bundle_identifier": "not a bundle"])) == .failure(.invalidArguments), "malformed app bundle identifiers are rejected")
+
+    if case let .success(terminal) = CanonicalMCPRequestAdmission.validate(toolCall(name: "terminal.run", arguments: ["command": "pwd", "working_directory": "/Users/tester"])) {
+        check(terminal.payload == .terminalRun(command: "pwd", workingDirectory: "/Users/tester"), "terminal.run decodes a bounded command and optional working directory")
+    } else {
+        check(false, "valid terminal.run request validates")
+    }
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "terminal.run", arguments: ["command": "  "])) == .failure(.invalidArguments), "empty terminal commands are rejected")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "terminal.run", arguments: ["command": "pwd", "unexpected": true])) == .failure(.invalidArguments), "unknown terminal arguments are rejected")
+
+    // Supervised GUI & screen capture tools
+    if case let .success(capture) = CanonicalMCPRequestAdmission.validate(toolCall(name: "screen.capture", arguments: [:])) {
+        check(capture.payload == .screenCapture(displayID: nil, maxWidth: 1280, format: "jpeg", label: nil, savePath: nil), "screen.capture defaults to 1280px jpeg")
+    } else {
+        check(false, "default screen.capture validates")
+    }
+    if case let .success(labeledCapture) = CanonicalMCPRequestAdmission.validate(toolCall(name: "screen.capture", arguments: ["label": "zara-homepage", "save_path": "shared/home.png"])) {
+        check(labeledCapture.payload == .screenCapture(displayID: nil, maxWidth: 1280, format: "jpeg", label: "zara-homepage", savePath: "shared/home.png"), "screen.capture decodes label and relative save_path")
+    } else {
+        check(false, "screen.capture with label and save_path validates")
+    }
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "screen.capture", arguments: ["save_path": "/tmp/escape.png"])) == .failure(.invalidArguments), "screen.capture rejects absolute save_path")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "screen.capture", arguments: ["save_path": "../escape.png"])) == .failure(.invalidArguments), "screen.capture rejects traversal save_path")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "screen.capture", arguments: ["max_width": 4000])) == .failure(.invalidArguments), "screen.capture rejects max_width above 1920")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "screen.capture", arguments: ["format": "bmp"])) == .failure(.invalidArguments), "screen.capture rejects unsupported image format")
+
+    // Run lifecycle tools
+    if case let .success(runStart) = CanonicalMCPRequestAdmission.validate(toolCall(name: "run.start", arguments: ["title": "Audit Build", "prompt": "Run full suite", "goal": "Verify pass"])) {
+        check(runStart.payload == .runStart(title: "Audit Build", prompt: "Run full suite", goal: "Verify pass"), "run.start validates title, prompt, and optional goal")
+    } else {
+        check(false, "valid run.start validates")
+    }
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "run.start", arguments: ["title": "Only Title"])) == .failure(.invalidArguments), "run.start requires prompt")
+    if case let .success(runComplete) = CanonicalMCPRequestAdmission.validate(toolCall(name: "run.complete", arguments: ["summary": "All green", "outcome": "succeeded", "highlights": ["2,279 checks"], "mark_completed": true])) {
+        check(runComplete.payload == .runComplete(summary: "All green", outcome: "succeeded", highlights: ["2,279 checks"], markCompleted: true), "run.complete validates summary, outcome, highlights, and mark_completed")
+    } else {
+        check(false, "valid run.complete validates")
+    }
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "run.complete", arguments: ["summary": "Done", "outcome": "unknown"])) == .failure(.invalidArguments), "run.complete rejects unsupported outcome enum")
+
+    if case let .success(click) = CanonicalMCPRequestAdmission.validate(toolCall(name: "gui.click", arguments: ["x": 640, "y": 420, "button": "double", "modifiers": ["cmd", "shift"]])) {
+        check(click.payload == .guiClick(x: 640, y: 420, button: "double", modifiers: ["cmd", "shift"]), "gui.click decodes coordinates, button, and modifiers")
+    } else {
+        check(false, "valid gui.click request validates")
+    }
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "gui.click", arguments: ["x": true, "y": 100])) == .failure(.invalidArguments), "gui.click rejects boolean coordinate")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "gui.click", arguments: ["x": 10, "y": 20, "modifiers": ["cmd", "cmd"]])) == .failure(.invalidArguments), "gui.click rejects duplicate modifiers")
+
+    if case let .success(typed) = CanonicalMCPRequestAdmission.validate(toolCall(name: "gui.type", arguments: ["text": "hello", "press_enter": true])) {
+        check(typed.payload == .guiType(text: "hello", pressEnter: true), "gui.type decodes bounded text and press_enter")
+    } else {
+        check(false, "valid gui.type request validates")
+    }
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "gui.type", arguments: ["text": String(repeating: "a", count: 4_097)])) == .failure(.invalidArguments), "gui.type rejects text exceeding 4,096 chars")
+
+    if case let .success(hotkey) = CanonicalMCPRequestAdmission.validate(toolCall(name: "gui.hotkey", arguments: ["keys": ["cmd", "l"]])) {
+        check(hotkey.payload == .guiHotkey(keys: ["cmd", "l"]), "gui.hotkey decodes key array")
+    } else {
+        check(false, "valid gui.hotkey request validates")
+    }
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "gui.hotkey", arguments: ["keys": [String]()])) == .failure(.invalidArguments), "gui.hotkey rejects empty keys array")
+
+    if case let .success(scroll) = CanonicalMCPRequestAdmission.validate(toolCall(name: "gui.scroll", arguments: ["x": 300, "y": 400, "delta_y": -120])) {
+        check(scroll.payload == .guiScroll(x: 300, y: 400, deltaX: 0, deltaY: -120), "gui.scroll decodes coordinates and delta_y with delta_x=0 default")
+    } else {
+        check(false, "valid gui.scroll request validates")
+    }
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "gui.scroll", arguments: ["x": 300, "y": 400, "delta_y": 2000])) == .failure(.invalidArguments), "gui.scroll rejects out-of-range delta_y")
+
+    let authority = CanonicalCommitAuthority()
+    let firstPeer = peer()
+    let firstResult = CanonicalMCPRequestAdmission.reserve(
+        validData,
+        peer: firstPeer,
+        authority: authority,
+        locallyGeneratedOperationID: "local-operation-001",
+        monotonicNow: 10
+    )
+    if case let .reserved(request, operationID) = firstResult {
+        check(request == validated && operationID == "local-operation-001", "first validated request reserves with the app-generated operation ID")
+    } else {
+        check(false, "first validated request reserves with the app-generated operation ID")
+    }
+    check(authority.replayReservationCount == 1, "request reservation is stored by the shared canonical authority")
+
+    let duplicateResult = CanonicalMCPRequestAdmission.reserve(
+        validData,
+        peer: firstPeer,
+        authority: authority,
+        locallyGeneratedOperationID: "local-operation-duplicate",
+        monotonicNow: 11
+    )
+    if case let .duplicateInFlight(_, operationID) = duplicateResult {
+        check(operationID == "local-operation-001", "same-generation duplicate reuses the original operation ID and cannot start again")
+    } else {
+        check(false, "same-generation duplicate is classified as in-flight")
+    }
+
+    let changedRequest = toolCall(arguments: ["root_id": "home-root", "path": "Desktop"])
+    check(
+        CanonicalMCPRequestAdmission.reserve(
+            changedRequest,
+            peer: firstPeer,
+            authority: authority,
+            locallyGeneratedOperationID: "local-operation-substitute",
+            monotonicNow: 12
+        ) == .requestIDConflict,
+        "same request ID with a different canonical digest is rejected"
+    )
+
+    let restartedPeer = peer(childPID: 415, childStart: 1_800_000_005, childVersion: 8)
+    let crossGeneration = CanonicalMCPRequestAdmission.reserve(
+        validData,
+        peer: restartedPeer,
+        authority: authority,
+        locallyGeneratedOperationID: "local-operation-after-restart",
+        monotonicNow: 13
+    )
+    if case let .generationChangedInFlight(_, operationID) = crossGeneration {
+        check(operationID == "local-operation-001", "cross-generation in-flight duplicate requires reconciliation and retains the original operation ID")
+    } else {
+        check(false, "cross-generation in-flight duplicate is not admitted as new work")
+    }
+
+    check(
+        authority.completeRemoteRequest(
+            peerID: firstPeer.peerID,
+            requestID: validated.requestID,
+            requestDigest: validated.requestDigest,
+            operationID: "local-operation-001",
+            now: 14
+        ),
+        "only the matching canonical operation ID and digest can complete the replay reservation"
+    )
+    let completedDuplicate = CanonicalMCPRequestAdmission.reserve(
+        validData,
+        peer: restartedPeer,
+        authority: authority,
+        locallyGeneratedOperationID: "local-operation-after-completion",
+        monotonicNow: 15
+    )
+    if case let .duplicateCompleted(_, operationID) = completedDuplicate {
+        check(operationID == "local-operation-001", "completed duplicate returns the original operation ID and never restarts work")
+    } else {
+        check(false, "completed duplicate is recognized across process generations")
+    }
+
+    let beforeInvalid = authority.replayReservationCount
+    let invalidAdmission = CanonicalMCPRequestAdmission.reserve(
+        toolCall(name: "not.allowed"),
+        peer: firstPeer,
+        authority: authority,
+        locallyGeneratedOperationID: "local-operation-invalid",
+        monotonicNow: 16
+    )
+    check(invalidAdmission == .invalid(.unknownOperation), "invalid request is rejected before replay reservation")
+    check(authority.replayReservationCount == beforeInvalid, "invalid request does not consume replay capacity")
+
+    return checks
+}

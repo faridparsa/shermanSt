@@ -1,0 +1,35 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Local secrets and environment configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+credentials/
+
+# Common dependencies and generated output
+.build/
+.swiftpm/
+node_modules/
+vendor/
+dist/
+build/
+coverage/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Xcode user state and editor temporary files
+xcuserdata/
+*.xcuserstate
+.vscode/
+.idea/
+*.swp
+*.tmp
+*.log
