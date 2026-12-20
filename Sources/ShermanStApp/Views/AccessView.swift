@@ -98,6 +98,45 @@ struct AccessView: View {
             case .allowedApps:
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
+                        ObsidianGroupCard(title: "Screenshot & Agent File Isolation", tint: ObsidianPalette.cyan) {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Redact non-allowlisted apps in screenshots")
+                                        .font(.caption.weight(.semibold))
+                                    Text("Masks non-allowlisted open windows from screen.capture on Host Mac & Virtual Display.")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                ObsidianToggleSwitch(
+                                    isOn: Binding(
+                                        get: { appsModel.redactNonAllowlistedAppsInScreenshots },
+                                        set: { appsModel.updateRedactNonAllowlistedApps($0) }
+                                    ),
+                                    tint: ObsidianPalette.cyan
+                                )
+                            }
+
+                            Divider().overlay(Color.white.opacity(0.08))
+
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Target-scoped file.* in Agent VM")
+                                        .font(.caption.weight(.semibold))
+                                    Text("Routes file.list, file.read, file.write, and file.move_to_trash strictly into the VM guest pinned root.")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                ObsidianToggleSwitch(
+                                    isOn: Binding(
+                                        get: { appsModel.targetScopedFilesInAgentVM },
+                                        set: { appsModel.updateTargetScopedFilesInAgentVM($0) }
+                                    ),
+                                    tint: ObsidianPalette.emerald
+                                )
+                            }
+                        }
                         AllowedAppsSectionView(model: appsModel)
                     }
                     .padding(14)

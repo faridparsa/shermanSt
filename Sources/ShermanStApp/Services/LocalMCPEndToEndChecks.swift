@@ -263,13 +263,14 @@ func runLocalMCPEndToEndChecks() async -> String {
     let expectedTools: Set<String> = [
         "file.list", "file.read", "file.write", "file.move_to_trash", "app.open", "terminal.run",
         "screen.capture", "gui.click", "gui.type", "gui.hotkey", "gui.scroll",
-        "run.start", "run.complete"
+        "run.start", "run.complete",
+        "bridge.push_to_target", "bridge.pull_from_target", "session.wait"
     ]
-    check(tools.count == 13, "tools/list exposes exactly 13 governed tools")
+    check(tools.count == 16, "tools/list exposes exactly 16 governed tools")
     check(Set(toolNames) == expectedTools, "tools/list matches exact governed tool vocabulary")
     check(!toolNames.contains("file.permanent_delete"), "file.permanent_delete is not listed in tools/list")
 
-    // 3. tools/call file.permanent_delete -> -32601 citing 
+    // 3. tools/call file.permanent_delete -> -32601 citing APFS unlink limitation
     let deleteResp = rpc([
         "jsonrpc": "2.0",
         "id": 3,
@@ -281,7 +282,7 @@ func runLocalMCPEndToEndChecks() async -> String {
     ])
     let deleteError = deleteResp?["error"] as? [String: Any]
     check((deleteError?["code"] as? Int) == -32601, "file.permanent_delete returns JSON-RPC -32601")
-    check((deleteError?["message"] as? String)?.contains("") == true, "file.permanent_delete error cites ")
+    check((deleteError?["message"] as? String)?.contains("APFS") == true, "file.permanent_delete error cites APFS atomic-unlink limitation")
 
     // 4. tools/call terminal.run with routine command (pwd)
     let pwdResp = rpc([
@@ -364,6 +365,38 @@ func runLocalMCPEndToEndChecks() async -> String {
     ])
     let oobClickResult = oobClickResp?["result"] as? [String: Any]
     check((oobClickResult?["isError"] as? Bool) == true, "gui.click rejects out-of-bounds coordinates with isError == true")
+
+    // 6a-ter. session.wait (1s approval-free + 99s out-of-range rejected) & bridge.push_to_target fail-closed on Host Mac
+    let waitOKResp = rpc([
+        "jsonrpc": "2.0",
+        "id": 71,
+        "method": "tools/call",
+        "params": [
+            "name": "session.wait",
+            "arguments": ["seconds": 1]
+        ]
+    ])
+    let waitOKResult = waitOKResp?["result"] as? [String: Any]
+    let waitOKText = ((waitOKResult?["content"] as? [[String: Any]])?.first)?["text"] as? String ?? ""
+    let waitOKJSON = try? JSONSerialization.jsonObject(with: Data(waitOKText.utf8)) as? [String: Any]
+    check(
+        (waitOKResult?["isError"] as? Bool) == false &&
+        (waitOKJSON?["waited_seconds"] as? Int) == 1 &&
+        (waitOKJSON?["execution_context"] as? [String: Any])?["target_mode"] as? String == "host_mac",
+        "session.wait executes cleanly over stdio and includes execution_context metadata"
+    )
+
+    let waitBadResp = rpc([
+        "jsonrpc": "2.0",
+        "id": 72,
+        "method": "tools/call",
+        "params": [
+            "name": "session.wait",
+            "arguments": ["seconds": 99]
+        ]
+    ])
+    let waitBadResult = waitBadResp?["result"] as? [String: Any]
+    check((waitBadResult?["isError"] as? Bool) == true, "session.wait rejects seconds > 30 with isError == true")
 
     // 6b. Full file.write -> file.list -> file.read -> file.move_to_trash if $HOME is accessible
     let syntheticPayload = "sherman-st-e2e-payload-\(shortID)"
@@ -877,8 +910,8 @@ private func runLoopbackHTTPMCPEndToEndChecks(
     let toolsResp = httpPostMCP(headers: authHeaders, jsonBody: ["jsonrpc": "2.0", "id": 101, "method": "tools/list"])
     let toolsList = (toolsResp.json?["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
     let toolNames = Set(toolsList.compactMap { $0["name"] as? String })
-    check(toolsResp.status == 200 && toolNames.count == 13 && !toolNames.contains("file.permanent_delete"),
-          "HTTP POST /mcp tools/list returns 13 tools and excludes file.permanent_delete")
+    check(toolsResp.status == 200 && toolNames.count == 16 && !toolNames.contains("file.permanent_delete"),
+          "HTTP POST /mcp tools/list returns 16 tools and excludes file.permanent_delete")
 
     // 4. Disabled permanent_delete & governed terminal.run via CanonicalToolDispatcher (.localMCP)
     let delResp = httpPostMCP(headers: authHeaders, jsonBody: [
@@ -974,5 +1007,63 @@ private func runLoopbackHTTPMCPEndToEndChecks(
     for (passedCond, message) in connectorResults {
         check(passedCond, message)
     }
+
+    // 6. Disconnected Remote SSH zero-fallback (I_8) & display generation protection (I_12) through CanonicalToolDispatcher
+    let v11Suite = "shermanst.e2e.v11.\(UUID().uuidString)"
+    let v11Defaults = UserDefaults(suiteName: v11Suite)!
+    let v11Policy = SupervisedGUIPolicyStore(defaults: v11Defaults)
+    v11Policy.executionTargetMode = .remoteSSH
+    let v11Authority = CanonicalCommitAuthority()
+    let (v11Log, v11Approvals, v11SSH) = await MainActor.run {
+        let log = LocalActivityLog()
+        let approvals = LocalApprovalCenterModel(coordinator: LocalApprovalCoordinator())
+        let mainDefaults = UserDefaults(suiteName: v11Suite)!
+        let mainPolicy = SupervisedGUIPolicyStore(defaults: mainDefaults)
+        let ssh = SSHGuestConnectionManager(defaults: mainDefaults, authority: v11Authority, policyStore: mainPolicy, activityLog: log)
+        return (log, approvals, ssh)
+    }
+    let v11Dispatcher = CanonicalToolDispatcher(
+        authority: v11Authority,
+        mountedVolumeService: nil,
+        approvalCenterModel: v11Approvals,
+        activityLog: v11Log,
+        sshConnectionManager: v11SSH,
+        appAllowlistStore: AppAllowlistStore(defaults: v11Defaults),
+        guiPolicyStore: v11Policy
+    )
+    func rawCall(_ name: String, args: [String: Any]) -> Data {
+        (try? JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": ["name": name, "arguments": args]
+        ])) ?? Data()
+    }
+    let sshTermFail = await v11Dispatcher.dispatchRawToolCall(rawCall("terminal.run", args: ["command": "pwd"]), transport: .localMCP)
+    let sshFileFail = await v11Dispatcher.dispatchRawToolCall(rawCall("file.list", args: ["root_id": "home", "path": "."]), transport: .localMCP)
+    let sshScreenFail = await v11Dispatcher.dispatchRawToolCall(rawCall("screen.capture", args: [:]), transport: .localMCP)
+    let sshClickFail = await v11Dispatcher.dispatchRawToolCall(rawCall("gui.click", args: ["x": 10, "y": 10]), transport: .localMCP)
+    let sshWaitOK = await v11Dispatcher.dispatchRawToolCall(rawCall("session.wait", args: ["seconds": 1]), transport: .localMCP)
+    check(
+        sshTermFail.status == "tool_error" && (sshTermFail.message?.contains(RemoteTargetErrorCode.agentUnreachable.rawValue) == true) &&
+        sshFileFail.status == "tool_error" && (sshFileFail.message?.contains(RemoteTargetErrorCode.agentUnreachable.rawValue) == true) &&
+        sshScreenFail.status == "tool_error" && (sshScreenFail.message?.contains(RemoteTargetErrorCode.agentUnreachable.rawValue) == true) &&
+        sshClickFail.status == "tool_error" && (sshClickFail.message?.contains(RemoteTargetErrorCode.agentUnreachable.rawValue) == true) &&
+        sshWaitOK.status == "ok",
+        "Disconnected Remote SSH fails closed across terminal/file/screen/gui with zero host fallback (I_8)"
+    )
+
+    v11Policy.executionTargetMode = .hostMac
+    let gen1 = v11Authority.bumpDisplayGeneration(dimensions: ExecutionDisplaySize(width: 1920, height: 1080))
+    v11Authority.recordScreenCaptureCompleted(displayGeneration: gen1, dimensions: ExecutionDisplaySize(width: 1920, height: 1080))
+    _ = v11Authority.bumpDisplayGeneration(dimensions: ExecutionDisplaySize(width: 1440, height: 900))
+    let staleClick = await v11Dispatcher.dispatchRawToolCall(
+        rawCall("gui.click", args: ["x": 100, "y": 100, "display_generation": Int(gen1)]),
+        transport: .localMCP
+    )
+    check(
+        staleClick.status == "tool_error" &&
+        (staleClick.message?.contains(RemoteTargetErrorCode.displayChangedRecaptureRequired.rawValue) == true),
+        "CanonicalToolDispatcher enforces monotonic displayGeneration and fails closed with DISPLAY_CHANGED_RECAPTURE_REQUIRED (I_12)"
+    )
 }
 #endif

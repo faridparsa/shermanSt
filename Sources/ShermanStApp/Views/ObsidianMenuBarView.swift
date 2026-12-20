@@ -28,6 +28,7 @@ struct ObsidianMenuBarView: View {
     let onSwitchMode: (ExecutionTargetMode) -> Void
     let onOpenReadinessChecklist: () -> Void
     let connectionPopoverBuilder: () -> AnyView
+    var sshConnectionManager: SSHGuestConnectionManager? = nil
     #if arch(arm64)
     var agentVMManager: AgentVMManager? = nil
     #endif
@@ -372,15 +373,29 @@ struct ObsidianMenuBarView: View {
             }
             #endif
 
-            // Compact 3-mode Execution Target switcher
+            // Compact 4-mode Execution Target switcher
             HStack(spacing: 2) {
                 ForEach(ExecutionTargetMode.allCases) { mode in
                     let active = (selectedMode == mode)
+                    let pillText: String = {
+                        switch mode {
+                        case .hostMac: return "Local"
+                        case .virtualDisplay: return "Virtual"
+                        case .agentVM: return "VM"
+                        case .remoteSSH:
+                            if let alias = sshConnectionManager?.selectedProfile?.alias, active {
+                                return "SSH·\(String(alias.prefix(10)))"
+                            }
+                            return "SSH"
+                        }
+                    }()
                     Button {
                         onSwitchMode(mode)
                     } label: {
-                        Text(mode == .hostMac ? "Local" : (mode == .virtualDisplay ? "Virtual" : "VM"))
+                        Text(pillText)
                             .font(.system(size: 9.5, weight: active ? .bold : .medium, design: .monospaced))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(active ? .white : .secondary)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2.5)

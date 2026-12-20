@@ -310,5 +310,55 @@ func runCanonicalMCPRequestAdmissionChecks() -> Int {
     check(invalidAdmission == .invalid(.unknownOperation), "invalid request is rejected before replay reservation")
     check(authority.replayReservationCount == beforeInvalid, "invalid request does not consume replay capacity")
 
+    // v1.1 closed schemas: bridge.push_to_target, bridge.pull_from_target, session.wait, file.write
+    if case let .success(pushReq) = CanonicalMCPRequestAdmission.validate(
+        toolCall(name: "bridge.push_to_target", arguments: [
+            "source_root": "project",
+            "relative_path": "shared/dataset.csv",
+            "target_path": "inputs/dataset.csv",
+            "purpose": "Upload training CSV to remote GPU host"
+        ])
+    ) {
+        check(pushReq.operation == .bridgePushToTarget, "bridge.push_to_target validates cleanly")
+    } else {
+        check(false, "valid bridge.push_to_target must validate")
+    }
+    check(
+        CanonicalMCPRequestAdmission.validate(
+            toolCall(name: "bridge.push_to_target", arguments: [
+                "source_root": "home",
+                "relative_path": "../.ssh/id_ed25519",
+                "target_path": "stolen",
+                "purpose": "bad"
+            ])
+        ) == .failure(.invalidArguments),
+        "bridge.push_to_target rejects parent traversal"
+    )
+    if case let .success(pullReq) = CanonicalMCPRequestAdmission.validate(
+        toolCall(name: "bridge.pull_from_target", arguments: [
+            "target_path": "outputs/model.bin",
+            "destination_root": "project",
+            "relative_path": "runs/run-1/artifacts/model.bin",
+            "purpose": "Collect trained artifact"
+        ])
+    ) {
+        check(pullReq.operation == .bridgePullFromTarget, "bridge.pull_from_target validates cleanly")
+    } else {
+        check(false, "valid bridge.pull_from_target must validate")
+    }
+    check(
+        CanonicalMCPRequestAdmission.validate(
+            toolCall(name: "session.wait", arguments: ["seconds": 31])
+        ) == .failure(.invalidArguments),
+        "session.wait rejects waits > 30 seconds"
+    )
+    if case let .success(waitReq) = CanonicalMCPRequestAdmission.validate(
+        toolCall(name: "session.wait", arguments: ["seconds": 15])
+    ) {
+        check(waitReq.payload == .sessionWait(seconds: 15), "session.wait accepts 1...30 seconds")
+    } else {
+        check(false, "valid session.wait must validate")
+    }
+
     return checks
 }

@@ -304,6 +304,14 @@ public enum GUIDestructiveShortcutClassifier {
             return "escape"
         case "return", "enter", "↩":
             return "return"
+        case "up", "arrowup", "uparrow", "↑":
+            return "up"
+        case "down", "arrowdown", "downarrow", "↓":
+            return "down"
+        case "left", "arrowleft", "leftarrow", "←":
+            return "left"
+        case "right", "arrowright", "rightarrow", "→":
+            return "right"
         default:
             return lowered
         }

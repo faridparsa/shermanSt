@@ -163,7 +163,14 @@ func runAIClientConnectionCatalogChecks() -> Int {
 
     // 6. Shared MCP catalog integrity & HTTP snippet
     let toolNames = ShermanStMCPCatalog.v1ToolDefinitions.compactMap { $0["name"] as? String }
-    require(toolNames.count == 13 && !toolNames.contains("file.permanent_delete"), "ShermanStMCPCatalog exposes 13 active tools and excludes file.permanent_delete")
+    require(
+        toolNames.count == 16 &&
+            toolNames.contains("bridge.push_to_target") &&
+            toolNames.contains("bridge.pull_from_target") &&
+            toolNames.contains("session.wait") &&
+            !toolNames.contains("file.permanent_delete"),
+        "ShermanStMCPCatalog exposes 16 active tools (including bridge.* and session.wait) and excludes file.permanent_delete"
+    )
     let httpSnippet = AIClientConfigMerger.streamableHTTPSnippet(port: 48765, bearerToken: "abc123")
     require(httpSnippet.contains("http://127.0.0.1:48765/mcp") && httpSnippet.contains("Bearer abc123"), "streamableHTTPSnippet emits loopback URL and Bearer header")
     count += 2

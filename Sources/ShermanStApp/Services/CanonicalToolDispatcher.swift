@@ -68,6 +68,7 @@ actor CanonicalToolDispatcher {
     private let telemetryModel: ExecutionTelemetryModel?
     private let projectWorkspaceManager: ProjectWorkspaceManager?
     private let taskCompletionMonitor: TaskCompletionMonitor?
+    private let sshConnectionManager: SSHGuestConnectionManager?
     #if arch(arm64)
     private let agentVMManager: AgentVMManager?
     #endif
@@ -75,6 +76,10 @@ actor CanonicalToolDispatcher {
     private let guiPolicyStore: SupervisedGUIPolicyStore
     private var hintedUnlabeledRunIDs: Set<String> = []
     private var lastAgentVMLogicalSize: CGSize = CGSize(width: 1920, height: 1080)
+    private var lastRemoteSSHLogicalSize: CGSize = CGSize(width: 1920, height: 1080)
+    private var lastRemoteCWD: String?
+    private var lastScreenCaptureDimensions: (imageWidth: Int, imageHeight: Int, logicalWidth: Int, logicalHeight: Int, displayGeneration: UInt64)?
+    private var activeRemoteTerminalOperationID: String?
 
     #if arch(arm64)
     init(
@@ -90,6 +95,7 @@ actor CanonicalToolDispatcher {
         projectWorkspaceManager: ProjectWorkspaceManager? = nil,
         taskCompletionMonitor: TaskCompletionMonitor? = nil,
         agentVMManager: AgentVMManager? = nil,
+        sshConnectionManager: SSHGuestConnectionManager? = nil,
         appAllowlistStore: AppAllowlistStore = .shared,
         guiPolicyStore: SupervisedGUIPolicyStore = .shared
     ) {
@@ -105,6 +111,7 @@ actor CanonicalToolDispatcher {
         self.projectWorkspaceManager = projectWorkspaceManager
         self.taskCompletionMonitor = taskCompletionMonitor
         self.agentVMManager = agentVMManager
+        self.sshConnectionManager = sshConnectionManager
         self.appAllowlistStore = appAllowlistStore
         self.guiPolicyStore = guiPolicyStore
     }
@@ -121,6 +128,7 @@ actor CanonicalToolDispatcher {
         telemetryModel: ExecutionTelemetryModel? = nil,
         projectWorkspaceManager: ProjectWorkspaceManager? = nil,
         taskCompletionMonitor: TaskCompletionMonitor? = nil,
+        sshConnectionManager: SSHGuestConnectionManager? = nil,
         appAllowlistStore: AppAllowlistStore = .shared,
         guiPolicyStore: SupervisedGUIPolicyStore = .shared
     ) {
@@ -135,10 +143,21 @@ actor CanonicalToolDispatcher {
         self.telemetryModel = telemetryModel
         self.projectWorkspaceManager = projectWorkspaceManager
         self.taskCompletionMonitor = taskCompletionMonitor
+        self.sshConnectionManager = sshConnectionManager
         self.appAllowlistStore = appAllowlistStore
         self.guiPolicyStore = guiPolicyStore
     }
     #endif
+
+    /// Cancels any active remote/VM terminal operation over `0x04 rpcCancel` (e.g. from Kill-Switch).
+    func cancelActiveTargetOperations(reason: String = "kill-switch") async {
+        guard let opID = activeRemoteTerminalOperationID else { return }
+        activeRemoteTerminalOperationID = nil
+        await sshConnectionManager?.cancelRemoteOperation(operationID: opID)
+        #if arch(arm64)
+        await agentVMManager?.cancelGuestOperation(operationID: opID, reason: reason)
+        #endif
+    }
 
     /// Parses and dispatches a framed JSON-RPC `tools/call` payload.
     func dispatchRawToolCall(
@@ -168,6 +187,7 @@ actor CanonicalToolDispatcher {
         let sanitizedArgsJSON = Self.sanitizedArgumentsJSON(for: name, arguments: arguments)
         let transportDisplayLabel = Self.transportDisplayName(transport)
         let activeMode = guiPolicyStore.executionTargetMode
+        let preContext = await buildExecutionContextMetadata()
         let telemetry = telemetryModel
         let completionMonitor = taskCompletionMonitor
         let (stepID, preDispatchRunID): (UUID?, String?) = await MainActor.run {
@@ -179,7 +199,8 @@ actor CanonicalToolDispatcher {
                 targetSummary: stepTarget,
                 mode: activeMode,
                 transportLabel: transportDisplayLabel,
-                requestArgumentsJSON: sanitizedArgsJSON
+                requestArgumentsJSON: sanitizedArgsJSON,
+                executionContext: preContext
             )
             return (sid, projectWorkspaceManager?.activeRun?.id)
         }
@@ -193,7 +214,7 @@ actor CanonicalToolDispatcher {
         case "file.write":
             response = await handleFileWrite(operationID: operationID, arguments: arguments, transport: transport)
         case "file.move_to_trash":
-            response = await handleMoveToTrash(arguments: arguments, transport: transport)
+            response = await handleMoveToTrash(operationID: operationID, arguments: arguments, transport: transport)
         case "file.permanent_delete":
             await record(
                 transport: transport,
@@ -221,23 +242,31 @@ actor CanonicalToolDispatcher {
             response = await handleRunStart(arguments: arguments, transport: transport)
         case "run.complete":
             response = await handleRunComplete(arguments: arguments, transport: transport)
+        case "bridge.push_to_target":
+            response = await handleBridgePushToTarget(operationID: operationID, arguments: arguments, transport: transport)
+        case "bridge.pull_from_target":
+            response = await handleBridgePullFromTarget(operationID: operationID, arguments: arguments, transport: transport)
+        case "session.wait":
+            response = await handleSessionWait(arguments: arguments, transport: transport)
         default:
             await record(
                 transport: transport,
                 operation: name,
                 target: "-",
                 outcome: .blocked,
-                detail: "Unknown operation rejected by closed v1.0 tool vocabulary."
+                detail: "Unknown operation rejected by closed v1.1 tool vocabulary."
             )
             response = .error("Unknown tool '\(name)'.")
         }
 
-        let finalResponse: ToolDispatchResponse
+        let hintedResponse: ToolDispatchResponse
         if response.status == "ok" && name != "run.start" && name != "run.complete" {
-            finalResponse = await attachRunBriefHintIfNeeded(to: response)
+            hintedResponse = await attachRunBriefHintIfNeeded(to: response)
         } else {
-            finalResponse = response
+            hintedResponse = response
         }
+        let postContext = await buildExecutionContextMetadata()
+        let finalResponse = Self.attachExecutionContext(postContext, to: hintedResponse)
 
         if let stepID {
             let elapsedMs = max(0.01, (CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0)
@@ -427,6 +456,22 @@ actor CanonicalToolDispatcher {
             await record(transport: transport, operation: "file.list", target: "-", outcome: .blocked, detail: "Invalid root_id or relative path.")
             return .error("Invalid file.list arguments: root_id must be 'home', 'workspace', 'project', or 'mounted-volume:<uuid>' and path must be a relative path without '..'.")
         }
+        let fileListRouting = await evaluateRouting(for: .fileList)
+        switch fileListRouting {
+        case let .failClosed(reason):
+            await record(transport: transport, operation: "file.list", target: "\(rootID):/\(path)", outcome: .blocked, detail: reason)
+            return .error(reason)
+        case .dispatchToRemoteSSH, .dispatchToGuestVM:
+            return await handleRemoteTargetFileList(
+                operationID: operationID,
+                rootID: rootID,
+                path: path,
+                routing: fileListRouting,
+                transport: transport
+            )
+        case .executeOnHost, .dispatchToVirtualDisplay:
+            break
+        }
         if rootID == "workspace" || rootID == "project" {
             return await handleWorkspaceFileList(rootID: rootID, path: path, transport: transport)
         }
@@ -497,6 +542,22 @@ actor CanonicalToolDispatcher {
               let path = boundedString(arguments["path"], max: 4096) else {
             await record(transport: transport, operation: "file.read", target: "-", outcome: .blocked, detail: "Invalid root_id or relative file path.")
             return .error("Invalid file.read arguments.")
+        }
+        let fileReadRouting = await evaluateRouting(for: .fileRead)
+        switch fileReadRouting {
+        case let .failClosed(reason):
+            await record(transport: transport, operation: "file.read", target: "\(rootID):/\(path)", outcome: .blocked, detail: reason)
+            return .error(reason)
+        case .dispatchToRemoteSSH, .dispatchToGuestVM:
+            return await handleRemoteTargetFileRead(
+                operationID: operationID,
+                rootID: rootID,
+                path: path,
+                routing: fileReadRouting,
+                transport: transport
+            )
+        case .executeOnHost, .dispatchToVirtualDisplay:
+            break
         }
         if rootID == "workspace" || rootID == "project" {
             return await handleWorkspaceFileRead(operationID: operationID, rootID: rootID, path: path, transport: transport)
@@ -573,6 +634,24 @@ actor CanonicalToolDispatcher {
         guard bytes.count <= Self.maximumWriteBytes else {
             await record(transport: transport, operation: "file.write", target: "\(rootID):/\(path)", outcome: .blocked, detail: "Content exceeds 1 MiB write limit.")
             return .error("Content exceeds the 1 MiB v1.0 file.write limit.")
+        }
+        let fileWriteRouting = await evaluateRouting(for: .fileWrite)
+        switch fileWriteRouting {
+        case let .failClosed(reason):
+            await record(transport: transport, operation: "file.write", target: "\(rootID):/\(path)", outcome: .blocked, detail: reason)
+            return .error(reason)
+        case .dispatchToRemoteSSH, .dispatchToGuestVM:
+            return await handleRemoteTargetFileWrite(
+                operationID: operationID,
+                rootID: rootID,
+                path: path,
+                content: content,
+                byteCount: bytes.count,
+                routing: fileWriteRouting,
+                transport: transport
+            )
+        case .executeOnHost, .dispatchToVirtualDisplay:
+            break
         }
         if rootID == "workspace" || rootID == "project" {
             return await handleWorkspaceFileWrite(rootID: rootID, path: path, bytes: bytes, transport: transport)
@@ -654,6 +733,7 @@ actor CanonicalToolDispatcher {
     // MARK: - file.move_to_trash
 
     private func handleMoveToTrash(
+        operationID: String,
         arguments: [String: Any],
         transport: ActivityTransport
     ) async -> ToolDispatchResponse {
@@ -661,6 +741,22 @@ actor CanonicalToolDispatcher {
               let path = boundedString(arguments["path"], max: 4096) else {
             await record(transport: transport, operation: "file.move_to_trash", target: "-", outcome: .blocked, detail: "Invalid file.move_to_trash arguments.")
             return .error("Invalid file.move_to_trash arguments.")
+        }
+        let trashRouting = await evaluateRouting(for: .fileMoveToTrash)
+        switch trashRouting {
+        case let .failClosed(reason):
+            await record(transport: transport, operation: "file.move_to_trash", target: "\(rootID):/\(path)", outcome: .blocked, detail: reason)
+            return .error(reason)
+        case .dispatchToRemoteSSH, .dispatchToGuestVM:
+            return await handleRemoteTargetMoveToTrash(
+                operationID: operationID,
+                rootID: rootID,
+                path: path,
+                routing: trashRouting,
+                transport: transport
+            )
+        case .executeOnHost, .dispatchToVirtualDisplay:
+            break
         }
         if rootID == "workspace" || rootID == "project" {
             return await handleWorkspaceMoveToTrash(rootID: rootID, path: path, transport: transport)
@@ -1111,6 +1207,17 @@ actor CanonicalToolDispatcher {
         case let .failClosed(reason):
             await record(transport: transport, operation: "app.open", target: bundleID, outcome: .blocked, detail: reason)
             return .error(reason)
+        case .dispatchToRemoteSSH:
+            let validRemoteName = bundleID.range(of: #"^[A-Za-z0-9][A-Za-z0-9._+-]*$"#, options: .regularExpression) != nil
+            guard validRemoteName else {
+                await record(transport: transport, operation: "app.open", target: bundleID, outcome: .blocked, detail: "Invalid remote application identifier.")
+                return .error("Invalid app.open arguments: application identifier must contain only letters, digits, '.', '_', '+', or '-'.")
+            }
+            if AppAllowlistStore.isValidBundleIdentifier(bundleID) && !appAllowlistStore.isAllowed(bundleIdentifier: bundleID) {
+                await record(transport: transport, operation: "app.open", target: bundleID, outcome: .blocked, detail: "Application is not on the configured local allowlist.")
+                return .error("Application '\(bundleID)' is not allowlisted. Manage allowed apps in Sherman St → Access Control.")
+            }
+            return await dispatchAppOpenToRemoteSSH(bundleID: bundleID, transport: transport)
         case .dispatchToGuestVM:
             #if arch(arm64)
             let isLinuxVM = await MainActor.run { agentVMManager?.activeVM?.osFamily.isLinux == true }
@@ -1238,9 +1345,12 @@ actor CanonicalToolDispatcher {
         case let .failClosed(reason):
             await record(transport: transport, operation: "terminal.run", target: targetSummary, outcome: .blocked, detail: reason)
             return .error(reason)
+        case .dispatchToRemoteSSH:
+            effectiveWorkingDirectory = workingDirectory ?? "~"
+            result = await runTerminalOverSSH(operationID: operationID, command: command, workingDirectory: workingDirectory)
         case .dispatchToGuestVM:
             effectiveWorkingDirectory = workingDirectory ?? "/root"
-            result = await runTerminalInAgentVM(command: command, workingDirectory: workingDirectory)
+            result = await runTerminalInAgentVM(operationID: operationID, command: command, workingDirectory: workingDirectory)
         case .executeOnHost, .dispatchToVirtualDisplay:
             let resolvedDir = TerminalExecutionPolicy.resolveWorkingDirectory(
                 workingDirectory,
@@ -1480,6 +1590,7 @@ actor CanonicalToolDispatcher {
             return .error(reason)
         }
         let targetIsAgentVM = (routing == .dispatchToGuestVM)
+        let targetIsRemoteSSH = (routing == .dispatchToRemoteSSH)
         let targetIsVirtualDisplay = (routing == .dispatchToVirtualDisplay)
 
         let summary = "screen.capture (\(format), max_width=\(maxWidth))"
@@ -1491,9 +1602,22 @@ actor CanonicalToolDispatcher {
             checkAntiSelfApproval: false,
             destructiveReason: nil,
             isAgentVM: targetIsAgentVM,
+            isRemoteSSH: targetIsRemoteSSH,
             transport: transport
         ) {
             return .error(denial)
+        }
+
+        if targetIsRemoteSSH {
+            return await dispatchScreenCaptureToRemoteSSH(
+                displayID: displayID,
+                maxWidth: maxWidth,
+                format: format,
+                label: label,
+                savePath: savePath,
+                stepID: stepID,
+                transport: transport
+            )
         }
 
         if targetIsAgentVM {
@@ -1516,11 +1640,17 @@ actor CanonicalToolDispatcher {
             outcome = await vdm.captureSingleFrame(maxWidth: maxWidth, format: format)
         } else {
             let sensitivePolicy = guiPolicyStore.currentSensitivePolicy()
+            let (allowedIDs, redactNonAllowed) = (
+                appAllowlistStore.allowedBundleIdentifiers(),
+                guiPolicyStore.redactNonAllowlistedAppsInScreenshots
+            )
             outcome = await DarwinScreenAndGUIDriver.captureScreen(
                 displayID: displayID,
                 maxWidth: maxWidth,
                 format: format,
-                sensitivePolicy: sensitivePolicy
+                sensitivePolicy: sensitivePolicy,
+                allowedBundleIdentifiers: allowedIDs,
+                redactNonAllowlistedApps: redactNonAllowed
             )
         }
         switch outcome {
@@ -1528,6 +1658,18 @@ actor CanonicalToolDispatcher {
             await record(transport: transport, operation: "screen.capture", target: targetIsVirtualDisplay ? "Virtual Display" : "Display", outcome: .failed, detail: error.localizedDescription)
             return .error(error.localizedDescription)
         case let .success(capture):
+            let captureGen = authority.displayStateSnapshot().generation
+            authority.recordScreenCaptureCompleted(
+                displayGeneration: captureGen,
+                dimensions: ExecutionDisplaySize(width: capture.logicalWidth, height: capture.logicalHeight)
+            )
+            lastScreenCaptureDimensions = (
+                imageWidth: capture.imageWidth,
+                imageHeight: capture.imageHeight,
+                logicalWidth: capture.logicalWidth,
+                logicalHeight: capture.logicalHeight,
+                displayGeneration: captureGen
+            )
             let sourceLabel = targetIsVirtualDisplay ? "VIRTUAL DISPLAY" : "LOCAL MAC"
             let persistence: (savedRel: String?, customSaved: String?, customError: String?, projectSlug: String?, runFolder: String?) = await MainActor.run {
                 let mgr = projectWorkspaceManager
@@ -1576,6 +1718,7 @@ actor CanonicalToolDispatcher {
                 "image_height": capture.imageHeight,
                 "mime_type": capture.mimeType,
                 "redacted_window_count": capture.redactedWindowCount,
+                "display_generation": captureGen,
                 "saved": (persistence.savedRel != nil || persistence.customSaved != nil),
                 "captured_at": capturedAt
             ]
@@ -1605,11 +1748,29 @@ actor CanonicalToolDispatcher {
         arguments: [String: Any],
         transport: ActivityTransport
     ) async -> ToolDispatchResponse {
-        guard Set(arguments.keys).isSubset(of: Set(["x", "y", "button", "modifiers"])),
+        guard Set(arguments.keys).isSubset(of: Set(["x", "y", "button", "modifiers", "display_generation"])),
               let x = coordinateArgument(arguments["x"]),
               let y = coordinateArgument(arguments["y"]) else {
             await record(transport: transport, operation: "gui.click", target: "-", outcome: .blocked, detail: "Invalid gui.click coordinates.")
             return .error("Invalid gui.click arguments: finite x and y coordinates are required.")
+        }
+        let suppliedDisplayGen: UInt64?
+        if let rawGen = arguments["display_generation"] {
+            guard let parsed = integerArgument(rawGen, min: 1, max: Int.max) else {
+                return .error("Invalid display_generation for gui.click.")
+            }
+            suppliedDisplayGen = UInt64(parsed)
+        } else {
+            suppliedDisplayGen = nil
+        }
+        let expectedDisplayGen = suppliedDisplayGen ?? lastScreenCaptureDimensions?.displayGeneration
+        if case let .failClosed(_, _, _, reason) = authority.validateDisplayCoordinates(
+            x: x,
+            y: y,
+            expectedDisplayGeneration: expectedDisplayGen
+        ) {
+            await record(transport: transport, operation: "gui.click", target: "(\(Int(x)), \(Int(y)))", outcome: .blocked, detail: reason)
+            return .error(reason)
         }
         let button: String
         if let rawButton = arguments["button"] {
@@ -1639,6 +1800,7 @@ actor CanonicalToolDispatcher {
             return .error(reason)
         }
         let targetIsAgentVM = (routing == .dispatchToGuestVM)
+        let targetIsRemoteSSH = (routing == .dispatchToRemoteSSH)
         let targetIsVirtualDisplay = (routing == .dispatchToVirtualDisplay)
 
         let authPoint: CGPoint
@@ -1652,14 +1814,14 @@ actor CanonicalToolDispatcher {
             }
             guard let mappedPoint = validAndGlobal else {
                 await record(transport: transport, operation: "gui.click", target: "(\(Int(x)), \(Int(y)))", outcome: .blocked, detail: "Coordinates outside virtual display bounds.")
-                return .error("Target coordinates (\(Int(x)), \(Int(y))) are outside the virtual display bounds.")
+                return .error("\(RemoteTargetErrorCode.coordinatesOutOfBounds.rawValue): Target coordinates (\(Int(x)), \(Int(y))) are outside the virtual display bounds.")
             }
             authPoint = mappedPoint
         } else {
-            if !targetIsAgentVM {
+            if !targetIsAgentVM && !targetIsRemoteSSH {
                 guard DarwinScreenAndGUIDriver.isPointWithinDisplayBounds(x: x, y: y) else {
                     await record(transport: transport, operation: "gui.click", target: "(\(Int(x)), \(Int(y)))", outcome: .blocked, detail: "Coordinates outside active display bounds.")
-                    return .error("Target coordinates (\(Int(x)), \(Int(y))) are outside active display bounds.")
+                    return .error("\(RemoteTargetErrorCode.coordinatesOutOfBounds.rawValue): Target coordinates (\(Int(x)), \(Int(y))) are outside active display bounds.")
                 }
             }
             authPoint = CGPoint(x: x, y: y)
@@ -1673,12 +1835,25 @@ actor CanonicalToolDispatcher {
             operationName: "gui.click",
             actionSummary: summary,
             point: authPoint,
-            checkAntiSelfApproval: !targetIsAgentVM,
+            checkAntiSelfApproval: true,
             destructiveReason: nil,
             isAgentVM: targetIsAgentVM,
+            isRemoteSSH: targetIsRemoteSSH,
             transport: transport
         ) {
             return .error(denial)
+        }
+
+        if targetIsRemoteSSH {
+            return await dispatchGUIClickToRemoteSSH(
+                x: x,
+                y: y,
+                button: button,
+                modifiers: modifiers,
+                summary: summary,
+                stepID: stepID,
+                transport: transport
+            )
         }
 
         if targetIsAgentVM {
@@ -1819,6 +1994,7 @@ actor CanonicalToolDispatcher {
             return .error(reason)
         }
         let targetIsAgentVM = (routing == .dispatchToGuestVM)
+        let targetIsRemoteSSH = (routing == .dispatchToRemoteSSH)
         let targetIsVirtualDisplay = (routing == .dispatchToVirtualDisplay)
 
         if targetIsVirtualDisplay {
@@ -1836,12 +2012,28 @@ actor CanonicalToolDispatcher {
             operationName: "gui.type",
             actionSummary: summary,
             point: nil,
-            checkAntiSelfApproval: !targetIsAgentVM,
+            checkAntiSelfApproval: true,
             destructiveReason: nil,
             isAgentVM: targetIsAgentVM,
+            isRemoteSSH: targetIsRemoteSSH,
             transport: transport
         ) {
             return .error(denial)
+        }
+
+        if targetIsRemoteSSH {
+            return await dispatchSimpleGUIActionToRemoteSSH(
+                method: "gui.type",
+                operation: "gui.type",
+                targetSummary: "Remote SSH",
+                arguments: [
+                    "text": .string(text),
+                    "press_enter": .bool(pressEnter)
+                ],
+                successText: "Typed \(text.count) character(s) on Remote SSH target.",
+                summary: "SSH \(summary)",
+                transport: transport
+            )
         }
 
         if targetIsAgentVM {
@@ -1894,6 +2086,7 @@ actor CanonicalToolDispatcher {
             return .error(reason)
         }
         let targetIsAgentVM = (routing == .dispatchToGuestVM)
+        let targetIsRemoteSSH = (routing == .dispatchToRemoteSSH)
         let targetIsVirtualDisplay = (routing == .dispatchToVirtualDisplay)
 
         if targetIsVirtualDisplay {
@@ -1914,12 +2107,25 @@ actor CanonicalToolDispatcher {
             operationName: "gui.hotkey",
             actionSummary: summary,
             point: nil,
-            checkAntiSelfApproval: !targetIsAgentVM,
+            checkAntiSelfApproval: true,
             destructiveReason: destructiveReason,
             isAgentVM: targetIsAgentVM,
+            isRemoteSSH: targetIsRemoteSSH,
             transport: transport
         ) {
             return .error(denial)
+        }
+
+        if targetIsRemoteSSH {
+            return await dispatchSimpleGUIActionToRemoteSSH(
+                method: "gui.hotkey",
+                operation: "gui.hotkey",
+                targetSummary: "Remote SSH [\(normalizedCombo)]",
+                arguments: ["keys": .array(keys.map(AgentVMJSONValue.string))],
+                successText: "Pressed hotkey [\(normalizedCombo)] on Remote SSH target.",
+                summary: "SSH \(summary)",
+                transport: transport
+            )
         }
 
         if targetIsAgentVM {
@@ -1951,12 +2157,30 @@ actor CanonicalToolDispatcher {
         arguments: [String: Any],
         transport: ActivityTransport
     ) async -> ToolDispatchResponse {
-        guard Set(arguments.keys).isSubset(of: Set(["x", "y", "delta_x", "delta_y"])),
+        guard Set(arguments.keys).isSubset(of: Set(["x", "y", "delta_x", "delta_y", "display_generation"])),
               let x = coordinateArgument(arguments["x"]),
               let y = coordinateArgument(arguments["y"]),
               let deltaY = integerArgument(arguments["delta_y"], min: -1_000, max: 1_000) else {
             await record(transport: transport, operation: "gui.scroll", target: "-", outcome: .blocked, detail: "Invalid gui.scroll arguments.")
             return .error("Invalid gui.scroll arguments: finite x, y, and integer delta_y (-1000...1000) are required.")
+        }
+        let suppliedDisplayGen: UInt64?
+        if let rawGen = arguments["display_generation"] {
+            guard let parsed = integerArgument(rawGen, min: 1, max: Int.max) else {
+                return .error("Invalid display_generation for gui.scroll.")
+            }
+            suppliedDisplayGen = UInt64(parsed)
+        } else {
+            suppliedDisplayGen = nil
+        }
+        let expectedDisplayGen = suppliedDisplayGen ?? lastScreenCaptureDimensions?.displayGeneration
+        if case let .failClosed(_, _, _, reason) = authority.validateDisplayCoordinates(
+            x: x,
+            y: y,
+            expectedDisplayGeneration: expectedDisplayGen
+        ) {
+            await record(transport: transport, operation: "gui.scroll", target: "(\(Int(x)), \(Int(y)))", outcome: .blocked, detail: reason)
+            return .error(reason)
         }
         let deltaX: Int
         if let rawDeltaX = arguments["delta_x"] {
@@ -1974,6 +2198,7 @@ actor CanonicalToolDispatcher {
             return .error(reason)
         }
         let targetIsAgentVM = (routing == .dispatchToGuestVM)
+        let targetIsRemoteSSH = (routing == .dispatchToRemoteSSH)
         let targetIsVirtualDisplay = (routing == .dispatchToVirtualDisplay)
 
         let authPoint: CGPoint
@@ -1987,14 +2212,14 @@ actor CanonicalToolDispatcher {
             }
             guard let mapped else {
                 await record(transport: transport, operation: "gui.scroll", target: "(\(Int(x)), \(Int(y)))", outcome: .blocked, detail: "Scroll coordinates outside virtual display bounds.")
-                return .error("Target coordinates (\(Int(x)), \(Int(y))) are outside virtual display bounds.")
+                return .error("\(RemoteTargetErrorCode.coordinatesOutOfBounds.rawValue): Target coordinates (\(Int(x)), \(Int(y))) are outside virtual display bounds.")
             }
             authPoint = mapped
         } else {
-            if !targetIsAgentVM {
+            if !targetIsAgentVM && !targetIsRemoteSSH {
                 guard DarwinScreenAndGUIDriver.isPointWithinDisplayBounds(x: x, y: y) else {
                     await record(transport: transport, operation: "gui.scroll", target: "(\(Int(x)), \(Int(y)))", outcome: .blocked, detail: "Scroll coordinates outside active display bounds.")
-                    return .error("Target coordinates (\(Int(x)), \(Int(y))) are outside active display bounds.")
+                    return .error("\(RemoteTargetErrorCode.coordinatesOutOfBounds.rawValue): Target coordinates (\(Int(x)), \(Int(y))) are outside active display bounds.")
                 }
             }
             authPoint = CGPoint(x: x, y: y)
@@ -2007,12 +2232,25 @@ actor CanonicalToolDispatcher {
             operationName: "gui.scroll",
             actionSummary: summary,
             point: authPoint,
-            checkAntiSelfApproval: !targetIsAgentVM,
+            checkAntiSelfApproval: true,
             destructiveReason: nil,
             isAgentVM: targetIsAgentVM,
+            isRemoteSSH: targetIsRemoteSSH,
             transport: transport
         ) {
             return .error(denial)
+        }
+
+        if targetIsRemoteSSH {
+            return await dispatchGUIScrollToRemoteSSH(
+                x: x,
+                y: y,
+                deltaX: deltaX,
+                deltaY: deltaY,
+                summary: summary,
+                stepID: stepID,
+                transport: transport
+            )
         }
 
         if targetIsAgentVM {
@@ -2212,31 +2450,103 @@ actor CanonicalToolDispatcher {
         checkAntiSelfApproval: Bool,
         destructiveReason: String?,
         isAgentVM: Bool = false,
+        isRemoteSSH: Bool = false,
         transport: ActivityTransport
     ) async -> String? {
         let sensitivePolicy = guiPolicyStore.currentSensitivePolicy()
         let configuredDuration = guiPolicyStore.sessionDuration
         let actionBudgetLimit = guiPolicyStore.actionBudget.limitCount
+        let isRemoteTarget = isAgentVM || isRemoteSSH
+
+        let (targetBadge, targetTint) = await MainActor.run { () -> (String, String) in
+            let mode = guiPolicyStore.executionTargetMode
+            switch mode {
+            case .hostMac:
+                return ("LOCAL MAC", "amber")
+            case .virtualDisplay:
+                return ("VIRTUAL DISPLAY", "cyan")
+            case .agentVM:
+                return ("AGENT VM", "cyan")
+            case .remoteSSH:
+                let alias = sshConnectionManager?.selectedProfile?.alias ?? "SSH Target"
+                return ("REMOTE SSH · \(alias)", "teal")
+            }
+        }
 
         let inspection: WindowInspectionResult
-        if isAgentVM {
-            inspection = WindowInspectionResult(
-                hitTarget: nil,
-                frontmostTarget: nil,
-                antiSelfApprovalBlockReason: nil,
-                sensitiveAppReason: nil,
-                targetDescription: "Agent VM"
-            )
+        var nonAllowlistedReason: String?
+        var nonAllowlistedID: String?
+        var nonAllowlistedName: String?
+
+        if isRemoteTarget {
+            if checkAntiSelfApproval {
+                let remoteCheck = await inspectRemoteTargetWindow(
+                    isRemoteSSH: isRemoteSSH,
+                    point: point,
+                    sensitivePolicy: sensitivePolicy
+                )
+                inspection = WindowInspectionResult(
+                    hitTarget: nil,
+                    frontmostTarget: nil,
+                    antiSelfApprovalBlockReason: nil,
+                    sensitiveAppReason: remoteCheck.sensitiveReason,
+                    targetDescription: remoteCheck.targetDescription
+                )
+                nonAllowlistedReason = remoteCheck.nonAllowlistedReason
+                nonAllowlistedID = remoteCheck.appIdentifier
+                nonAllowlistedName = remoteCheck.appName
+            } else {
+                inspection = WindowInspectionResult(
+                    hitTarget: nil,
+                    frontmostTarget: nil,
+                    antiSelfApprovalBlockReason: nil,
+                    sensitiveAppReason: nil,
+                    targetDescription: isRemoteSSH ? "Remote SSH Target" : "Agent VM"
+                )
+            }
         } else {
             inspection = await inspectTargetWindow(point: point, sensitivePolicy: sensitivePolicy)
+            if checkAntiSelfApproval {
+                nonAllowlistedReason = inspection.nonAllowlistedReason(
+                    using: appAllowlistStore,
+                    ownBundleIdentifier: Bundle.main.bundleIdentifier
+                )
+                if nonAllowlistedReason != nil, let eff = inspection.effectiveTarget {
+                    nonAllowlistedID = eff.bundleIdentifier ?? eff.processName
+                    nonAllowlistedName = eff.processName
+                }
+            }
         }
-        let antiSelfHit = (!isAgentVM && checkAntiSelfApproval) ? inspection.antiSelfApprovalBlockReason : nil
-        let sensitiveReason = (!isAgentVM && checkAntiSelfApproval) ? inspection.sensitiveAppReason : nil
+
+        let antiSelfHit = (!isRemoteTarget && checkAntiSelfApproval) ? inspection.antiSelfApprovalBlockReason : nil
+        let sensitiveReason = checkAntiSelfApproval ? inspection.sensitiveAppReason : nil
+
+        let uiMetadata: ApprovalChallengeUIMetadata = {
+            let addAction: (@Sendable () -> Void)?
+            if let idToAdd = (nonAllowlistedID ?? nonAllowlistedName),
+               !idToAdd.isEmpty,
+               (AppAllowlistStore.isValidBundleIdentifier(idToAdd) || AppAllowlistStore.isValidTargetAppName(idToAdd)) {
+                let store = appAllowlistStore
+                addAction = {
+                    _ = store.addTargetAppIdentifier(idToAdd)
+                }
+            } else {
+                addAction = nil
+            }
+            return ApprovalChallengeUIMetadata(
+                executionTargetBadge: targetBadge,
+                executionTargetTintKey: targetTint,
+                nonAllowlistedIdentifier: nonAllowlistedID,
+                nonAllowlistedAppName: nonAllowlistedName,
+                addToAllowlistAction: addAction
+            )
+        }()
 
         let decision = authority.evaluateGUIOperation(
             antiSelfApprovalHit: antiSelfHit,
             destructiveReason: destructiveReason,
             sensitiveAppReason: sensitiveReason,
+            nonAllowlistedAppReason: nonAllowlistedReason,
             requestedSessionDuration: configuredDuration,
             actionBudgetLimit: actionBudgetLimit,
             consumeActionBudget: true,
@@ -2278,7 +2588,8 @@ actor CanonicalToolDispatcher {
                 requestID: operationID,
                 requirement: requirement,
                 binding: binding,
-                duration: duration
+                duration: duration,
+                uiMetadata: uiMetadata
             )
             guard started else {
                 await record(transport: transport, operation: operationName, target: inspection.targetDescription, outcome: .denied, detail: "Supervised GUI Session request was declined or expired.")
@@ -2287,11 +2598,11 @@ actor CanonicalToolDispatcher {
             await MainActor.run {
                 _ = projectWorkspaceManager?.ensureActiveRun(mode: guiPolicyStore.executionTargetMode)
             }
-            if !isAgentVM {
+            if !isRemoteTarget {
                 await restoreFocusAfterApproval(previousApp: previousApp)
             }
             // Re-inspect live window target after approval so nothing swapped to Sherman St / SecurityAgent.
-            if !isAgentVM && checkAntiSelfApproval {
+            if !isRemoteTarget && checkAntiSelfApproval {
                 let postInspection = await inspectTargetWindow(point: point, sensitivePolicy: sensitivePolicy)
                 if let postHit = postInspection.antiSelfApprovalBlockReason {
                     await record(transport: transport, operation: operationName, target: postInspection.targetDescription, outcome: .blocked, detail: postHit)
@@ -2315,16 +2626,17 @@ actor CanonicalToolDispatcher {
             let approved = await requestAndAwaitApproval(
                 requestID: operationID,
                 requirement: requirement,
-                binding: binding
+                binding: binding,
+                uiMetadata: uiMetadata
             )
             guard approved else {
                 await record(transport: transport, operation: operationName, target: inspection.targetDescription, outcome: .denied, detail: "Per-action GUI approval was declined or expired: \(reason)")
                 return "GUI action denied or expired: \(reason)"
             }
-            if !isAgentVM {
+            if !isRemoteTarget {
                 await restoreFocusAfterApproval(previousApp: previousApp)
             }
-            if !isAgentVM && checkAntiSelfApproval {
+            if !isRemoteTarget && checkAntiSelfApproval {
                 let postInspection = await inspectTargetWindow(point: point, sensitivePolicy: sensitivePolicy)
                 if let postHit = postInspection.antiSelfApprovalBlockReason {
                     await record(transport: transport, operation: operationName, target: postInspection.targetDescription, outcome: .blocked, detail: postHit)
@@ -2370,12 +2682,14 @@ actor CanonicalToolDispatcher {
         requestID: String,
         requirement: ApprovalRequirement,
         binding: ApprovalBinding,
-        duration: SupervisedGUISessionDuration
+        duration: SupervisedGUISessionDuration,
+        uiMetadata: ApprovalChallengeUIMetadata? = nil
     ) async -> Bool {
         let challenge = await approvalCenterModel.requestOperationApproval(
             requestID: requestID,
             requirement: requirement,
-            binding: binding
+            binding: binding,
+            uiMetadata: uiMetadata
         )
         guard let challenge else { return false }
 
@@ -2420,12 +2734,14 @@ actor CanonicalToolDispatcher {
     private func requestAndAwaitApproval(
         requestID: String,
         requirement: ApprovalRequirement,
-        binding: ApprovalBinding
+        binding: ApprovalBinding,
+        uiMetadata: ApprovalChallengeUIMetadata? = nil
     ) async -> Bool {
         let challenge = await approvalCenterModel.requestOperationApproval(
             requestID: requestID,
             requirement: requirement,
-            binding: binding
+            binding: binding,
+            uiMetadata: uiMetadata
         )
         guard let challenge else { return false }
 
@@ -2694,7 +3010,9 @@ actor CanonicalToolDispatcher {
     // MARK: - Agent VM Routing & vsock Dispatch
 
     private func evaluateRouting(for operation: RemoteOperation) async -> AgentVMRoutingDecision {
-        let mode = guiPolicyStore.executionTargetMode
+        let (mode, targetScopedFiles) = await MainActor.run {
+            (guiPolicyStore.executionTargetMode, guiPolicyStore.targetScopedFilesInAgentVM)
+        }
         #if arch(arm64)
         let (isRunning, isConnected) = await MainActor.run {
             (agentVMManager?.isVMRunning ?? false, agentVMManager?.guestAgentConnected ?? false)
@@ -2703,15 +3021,17 @@ actor CanonicalToolDispatcher {
         let isRunning = false
         let isConnected = false
         #endif
-        let isVirtualDisplayReady = await MainActor.run {
-            virtualDisplayManager?.isReady ?? false
+        let (isVirtualDisplayReady, isSSHConnected) = await MainActor.run {
+            (virtualDisplayManager?.isReady ?? false, sshConnectionManager?.isConnected ?? false)
         }
         return AgentVMRoutingPolicy.evaluate(
             operation: operation,
             mode: mode,
             isVMRunning: isRunning,
             isGuestAgentConnected: isConnected,
-            isVirtualDisplayReady: isVirtualDisplayReady
+            isVirtualDisplayReady: isVirtualDisplayReady,
+            targetScopedFilesInAgentVM: targetScopedFiles,
+            isRemoteSSHConnected: isSSHConnected
         )
     }
 
@@ -2753,12 +3073,19 @@ actor CanonicalToolDispatcher {
     }
 
     private func runTerminalInAgentVM(
+        operationID: String,
         command: String,
         workingDirectory: String?
     ) async -> (exitCode: Int32, stdout: String, stderr: String, truncated: Bool) {
         #if arch(arm64)
         guard let agentVMManager else {
             return (127, "", "Agent VM manager is unavailable.", false)
+        }
+        activeRemoteTerminalOperationID = operationID
+        defer {
+            if activeRemoteTerminalOperationID == operationID {
+                activeRemoteTerminalOperationID = nil
+            }
         }
         let loadStartup = TerminalExecutionPolicy.startupMode() == .userZshEnvironment
         var args: [String: AgentVMJSONValue] = [
@@ -2775,6 +3102,9 @@ actor CanonicalToolDispatcher {
         if let liveModel {
             await MainActor.run {
                 liveModel.begin(command: command, workingDirectory: "[Agent VM] \(workingDirectory ?? "~")") {
+                    Task {
+                        await agentVMManager.cancelGuestOperation(operationID: operationID, reason: "user-stop")
+                    }
                     Task { @MainActor in
                         liveModel.finish(exitCode: 130, truncated: false)
                     }
@@ -2784,6 +3114,7 @@ actor CanonicalToolDispatcher {
 
         do {
             let response = try await agentVMManager.dispatchGuestTool(
+                id: operationID,
                 method: "terminal.run",
                 arguments: args,
                 timeoutSeconds: Int(Self.terminalTimeoutSeconds) + 10,
@@ -2898,6 +3229,18 @@ actor CanonicalToolDispatcher {
             }
 
             let capturedAt = ISO8601DateFormatter().string(from: Date())
+            let captureGen = authority.displayStateSnapshot().generation
+            authority.recordScreenCaptureCompleted(
+                displayGeneration: captureGen,
+                dimensions: ExecutionDisplaySize(width: logicalWidth, height: logicalHeight)
+            )
+            lastScreenCaptureDimensions = (
+                imageWidth: imageWidth,
+                imageHeight: imageHeight,
+                logicalWidth: logicalWidth,
+                logicalHeight: logicalHeight,
+                displayGeneration: captureGen
+            )
             var meta: [String: Any] = [
                 "execution_target": "agent_vm",
                 "display_id": response.metadata?["display_id"]?.intValue ?? 1,
@@ -2908,6 +3251,7 @@ actor CanonicalToolDispatcher {
                 "image_height": imageHeight,
                 "mime_type": mimeType,
                 "redacted_window_count": redacted,
+                "display_generation": captureGen,
                 "saved": (persistence.savedRel != nil || persistence.customSaved != nil),
                 "captured_at": capturedAt
             ]
@@ -3120,6 +3464,1164 @@ actor CanonicalToolDispatcher {
         #else
         return .error("Agent VM requires Apple Silicon arm64.")
         #endif
+    }
+
+    // MARK: - v1.1 Target-Scoped Files, Remote SSH, Bridge & Context Helpers
+
+    private static let maximumBridgeTransferBytes = 64 * 1_048_576
+
+    private func buildExecutionContextMetadata() async -> ExecutionContextMetadata {
+        let displayState = authority.displayStateSnapshot()
+        let mode = await MainActor.run { guiPolicyStore.executionTargetMode }
+        switch mode {
+        case .hostMac:
+            let size = await MainActor.run { NSScreen.main?.frame.size ?? CGSize(width: 1920, height: 1080) }
+            let did = await MainActor.run { Int(CGMainDisplayID()) }
+            return ExecutionContextMetadata(
+                executionContextID: "host:\(ProcessInfo.processInfo.hostName)",
+                targetMode: mode,
+                hostname: ProcessInfo.processInfo.hostName,
+                displayID: did,
+                displayGeneration: displayState.generation,
+                displaySize: ExecutionDisplaySize(width: Int(size.width), height: Int(size.height)),
+                cwd: NSHomeDirectory()
+            )
+        case .virtualDisplay:
+            let (did, bounds) = await MainActor.run {
+                (
+                    Int(virtualDisplayManager?.virtualDisplayID ?? CGMainDisplayID()),
+                    virtualDisplayManager?.virtualBounds.size ?? CGSize(width: 1920, height: 1080)
+                )
+            }
+            return ExecutionContextMetadata(
+                executionContextID: "virtual-display:\(did)",
+                targetMode: mode,
+                hostname: ProcessInfo.processInfo.hostName,
+                displayID: did,
+                displayGeneration: displayState.generation,
+                displaySize: ExecutionDisplaySize(width: Int(bounds.width), height: Int(bounds.height)),
+                cwd: NSHomeDirectory()
+            )
+        case .agentVM:
+            #if arch(arm64)
+            let (vmID, vmName) = await MainActor.run {
+                (agentVMManager?.activeVM?.id ?? "none", agentVMManager?.activeVM?.name)
+            }
+            #else
+            let (vmID, vmName): (String, String?) = ("none", nil)
+            #endif
+            return ExecutionContextMetadata(
+                executionContextID: "agent-vm:\(vmID)",
+                targetMode: mode,
+                hostname: vmName,
+                displayID: 1,
+                displayGeneration: displayState.generation,
+                displaySize: ExecutionDisplaySize(width: Int(lastAgentVMLogicalSize.width), height: Int(lastAgentVMLogicalSize.height)),
+                cwd: lastRemoteCWD
+            )
+        case .remoteSSH:
+            let (profile, telemetry) = await MainActor.run {
+                (sshConnectionManager?.selectedProfile, sshConnectionManager?.telemetry)
+            }
+            let targetID = profile?.id ?? "none"
+            let dSize: ExecutionDisplaySize = {
+                if let t = telemetry, t.logicalWidth > 0, t.logicalHeight > 0 {
+                    return ExecutionDisplaySize(width: t.logicalWidth, height: t.logicalHeight)
+                }
+                return ExecutionDisplaySize(
+                    width: Int(lastRemoteSSHLogicalSize.width),
+                    height: Int(lastRemoteSSHLogicalSize.height)
+                )
+            }()
+            return ExecutionContextMetadata(
+                executionContextID: "remote-ssh:\(targetID)",
+                targetMode: mode,
+                userAtHost: profile?.userAtHost,
+                hostname: telemetry?.hostname ?? profile?.host,
+                displayID: 1,
+                displayGeneration: displayState.generation,
+                displaySize: dSize,
+                cwd: lastRemoteCWD ?? profile?.pinnedRemoteRoot
+            )
+        }
+    }
+
+    private static func attachExecutionContext(
+        _ metadata: ExecutionContextMetadata,
+        to response: ToolDispatchResponse
+    ) -> ToolDispatchResponse {
+        guard response.status == "ok" else { return response }
+        let contextDict = metadata.asJSONDictionary()
+
+        if let text = response.text,
+           let raw = text.data(using: .utf8),
+           var obj = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] {
+            obj["execution_context"] = contextDict
+            if let encoded = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .prettyPrinted]),
+               let updated = String(data: encoded, encoding: .utf8) {
+                return .ok(updated)
+            }
+        }
+        if let content = response.content {
+            let updated: [ToolDispatchContentItem] = content.map { item in
+                guard case let .text(str) = item,
+                      let raw = str.data(using: .utf8),
+                      var obj = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] else {
+                    return item
+                }
+                obj["execution_context"] = contextDict
+                if let encoded = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .prettyPrinted]),
+                   let updatedText = String(data: encoded, encoding: .utf8) {
+                    return .text(updatedText)
+                }
+                return item
+            }
+            return .ok(content: updated)
+        }
+        return response
+    }
+
+    private func dispatchTargetRPC(
+        method: String,
+        arguments: [String: AgentVMJSONValue],
+        isRemoteSSH: Bool,
+        operationID: String = UUID().uuidString.lowercased(),
+        timeoutSeconds: Int = 20,
+        onStdoutChunk: (@Sendable (String) -> Void)? = nil,
+        onStderrChunk: (@Sendable (String) -> Void)? = nil
+    ) async throws -> AgentVMVsockResponse {
+        if isRemoteSSH {
+            guard let transport = await MainActor.run(body: { sshConnectionManager?.currentTransport }) else {
+                throw NSError(
+                    domain: "ShermanSt.RemoteSSH",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "\(RemoteTargetErrorCode.agentUnreachable.rawValue): Remote SSH target is not connected."]
+                )
+            }
+            return try await transport.dispatchRPC(
+                id: operationID,
+                method: method,
+                arguments: arguments,
+                timeoutSeconds: timeoutSeconds,
+                onChunk: { chunk in
+                    guard let text = chunk.text, !text.isEmpty else { return }
+                    if chunk.kind == .stdoutChunk {
+                        onStdoutChunk?(text)
+                    } else if chunk.kind == .stderrChunk {
+                        onStderrChunk?(text)
+                    }
+                }
+            )
+        } else {
+            #if arch(arm64)
+            guard let agentVMManager else {
+                throw NSError(domain: "ShermanSt.AgentVM", code: 20, userInfo: [NSLocalizedDescriptionKey: "Agent VM manager is unavailable."])
+            }
+            return try await agentVMManager.dispatchGuestTool(
+                id: operationID,
+                method: method,
+                arguments: arguments,
+                timeoutSeconds: timeoutSeconds,
+                onStdoutChunk: onStdoutChunk,
+                onStderrChunk: onStderrChunk
+            )
+            #else
+            throw NSError(domain: "ShermanSt.AgentVM", code: 20, userInfo: [NSLocalizedDescriptionKey: "Agent VM requires Apple Silicon arm64."])
+            #endif
+        }
+    }
+
+    private func validatedTargetRelativePath(_ path: String, allowDot: Bool) -> String? {
+        guard let components = ProjectWorkspaceSecurity.validatedRelativeComponents(path) else {
+            return nil
+        }
+        if !allowDot && components.isEmpty {
+            return nil
+        }
+        return components.isEmpty ? "." : components.joined(separator: "/")
+    }
+
+    private func handleRemoteTargetFileList(
+        operationID: String,
+        rootID: String,
+        path: String,
+        routing: AgentVMRoutingDecision,
+        transport: ActivityTransport
+    ) async -> ToolDispatchResponse {
+        guard let normalized = validatedTargetRelativePath(path, allowDot: true) else {
+            await record(transport: transport, operation: "file.list", target: "\(rootID):/\(path)", outcome: .blocked, detail: "Invalid relative target path.")
+            return .error("Invalid relative path '\(path)' for target root.")
+        }
+        let isSSH = (routing == .dispatchToRemoteSSH)
+        let targetLabel = isSSH ? "remote-ssh" : "agent-vm"
+        do {
+            let response = try await dispatchTargetRPC(
+                method: "file.list",
+                arguments: ["path": .string(normalized)],
+                isRemoteSSH: isSSH,
+                operationID: operationID,
+                timeoutSeconds: 20
+            )
+            guard response.ok else {
+                let err = response.errorMessage ?? "Target file.list failed."
+                await record(transport: transport, operation: "file.list", target: "\(targetLabel):/\(normalized)", outcome: .failed, detail: err)
+                return .error(err)
+            }
+            let rawEntries = response.metadata?["entries"]?.arrayValue ?? []
+            let jsonEntries: [[String: Any]] = rawEntries.compactMap { item in
+                guard case let .object(dict) = item,
+                      let name = dict["name"]?.stringValue,
+                      let kind = dict["kind"]?.stringValue else { return nil }
+                return [
+                    "name": name,
+                    "kind": kind,
+                    "size_bytes": dict["size_bytes"]?.intValue ?? 0
+                ]
+            }
+            let payload: [String: Any] = [
+                "root_id": "target_pinned_root",
+                "target_mode": isSSH ? "remote_ssh" : "agent_vm",
+                "path": normalized,
+                "entry_count": jsonEntries.count,
+                "entries": jsonEntries
+            ]
+            let jsonData = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .prettyPrinted])) ?? Data()
+            let text = String(data: jsonData, encoding: .utf8) ?? "{}"
+            await record(
+                transport: transport,
+                operation: "file.list",
+                target: "\(targetLabel):/\(normalized)",
+                outcome: .succeeded,
+                detail: "Listed \(jsonEntries.count) target entries via pinned O_NOFOLLOW."
+            )
+            return .ok(text)
+        } catch {
+            await record(transport: transport, operation: "file.list", target: "\(targetLabel):/\(normalized)", outcome: .failed, detail: error.localizedDescription)
+            return .error(error.localizedDescription)
+        }
+    }
+
+    private func handleRemoteTargetFileRead(
+        operationID: String,
+        rootID: String,
+        path: String,
+        routing: AgentVMRoutingDecision,
+        transport: ActivityTransport
+    ) async -> ToolDispatchResponse {
+        guard let normalized = validatedTargetRelativePath(path, allowDot: false) else {
+            await record(transport: transport, operation: "file.read", target: "\(rootID):/\(path)", outcome: .blocked, detail: "Invalid relative target path.")
+            return .error("Invalid relative file path '\(path)' for target root.")
+        }
+        let isSSH = (routing == .dispatchToRemoteSSH)
+        let targetLabel = isSSH ? "remote-ssh" : "agent-vm"
+        do {
+            let response = try await dispatchTargetRPC(
+                method: "file.read",
+                arguments: ["path": .string(normalized)],
+                isRemoteSSH: isSSH,
+                operationID: operationID,
+                timeoutSeconds: 20
+            )
+            guard response.ok else {
+                let err = response.errorMessage ?? "Target file.read failed."
+                await record(transport: transport, operation: "file.read", target: "\(targetLabel):/\(normalized)", outcome: .failed, detail: err)
+                return .error(err)
+            }
+            let base64 = response.metadata?["content_base64"]?.stringValue ?? response.text ?? ""
+            guard let data = Data(base64Encoded: base64) else {
+                await record(transport: transport, operation: "file.read", target: "\(targetLabel):/\(normalized)", outcome: .failed, detail: "Invalid base64 payload from target file.read.")
+                return .error("Target file.read returned invalid base64 payload.")
+            }
+
+            let components = normalized.split(separator: "/").map(String.init)
+            let authResult = await authorizeSensitiveReadIfNeeded(
+                data: data,
+                components: components,
+                canonicalRootID: targetLabel,
+                rootID: targetLabel,
+                path: normalized,
+                operationID: operationID,
+                transport: transport
+            )
+            if let denialError = authResult.error {
+                return .error(denialError)
+            }
+
+            let textOutput: String
+            if let utf8 = String(data: data, encoding: .utf8) {
+                textOutput = utf8
+            } else {
+                textOutput = "[binary file: \(data.count) bytes, base64]\n" + data.base64EncodedString()
+            }
+            await record(
+                transport: transport,
+                operation: "file.read",
+                target: "\(targetLabel):/\(normalized)",
+                outcome: .succeeded,
+                detail: "Read \(data.count) bytes from target pinned root via O_NOFOLLOW."
+            )
+            return .ok(textOutput)
+        } catch {
+            await record(transport: transport, operation: "file.read", target: "\(targetLabel):/\(normalized)", outcome: .failed, detail: error.localizedDescription)
+            return .error(error.localizedDescription)
+        }
+    }
+
+    private func handleRemoteTargetFileWrite(
+        operationID: String,
+        rootID: String,
+        path: String,
+        content: String,
+        byteCount: Int,
+        routing: AgentVMRoutingDecision,
+        transport: ActivityTransport
+    ) async -> ToolDispatchResponse {
+        guard let normalized = validatedTargetRelativePath(path, allowDot: false) else {
+            await record(transport: transport, operation: "file.write", target: "\(rootID):/\(path)", outcome: .blocked, detail: "Invalid relative target path.")
+            return .error("Invalid relative file path '\(path)' for target root.")
+        }
+        let isSSH = (routing == .dispatchToRemoteSSH)
+        let targetLabel = isSSH ? "remote-ssh" : "agent-vm"
+        do {
+            let response = try await dispatchTargetRPC(
+                method: "file.write",
+                arguments: [
+                    "path": .string(normalized),
+                    "content": .string(content)
+                ],
+                isRemoteSSH: isSSH,
+                operationID: operationID,
+                timeoutSeconds: 20
+            )
+            guard response.ok else {
+                let err = response.errorMessage ?? "Target file.write failed."
+                await record(transport: transport, operation: "file.write", target: "\(targetLabel):/\(normalized)", outcome: .failed, detail: err)
+                return .error(err)
+            }
+            await record(
+                transport: transport,
+                operation: "file.write",
+                target: "\(targetLabel):/\(normalized)",
+                outcome: .succeeded,
+                detail: "Atomically wrote \(byteCount) bytes in target pinned root via O_NOFOLLOW."
+            )
+            return .ok("Wrote \(byteCount) bytes to \(targetLabel):/\(normalized).")
+        } catch {
+            await record(transport: transport, operation: "file.write", target: "\(targetLabel):/\(normalized)", outcome: .failed, detail: error.localizedDescription)
+            return .error(error.localizedDescription)
+        }
+    }
+
+    private func handleRemoteTargetMoveToTrash(
+        operationID: String,
+        rootID: String,
+        path: String,
+        routing: AgentVMRoutingDecision,
+        transport: ActivityTransport
+    ) async -> ToolDispatchResponse {
+        guard let normalized = validatedTargetRelativePath(path, allowDot: false) else {
+            await record(transport: transport, operation: "file.move_to_trash", target: "\(rootID):/\(path)", outcome: .blocked, detail: "Invalid relative target path.")
+            return .error("Invalid relative file path '\(path)' for target root.")
+        }
+        let isSSH = (routing == .dispatchToRemoteSSH)
+        let targetLabel = isSSH ? "remote-ssh" : "agent-vm"
+        do {
+            let response = try await dispatchTargetRPC(
+                method: "file.move_to_trash",
+                arguments: ["path": .string(normalized)],
+                isRemoteSSH: isSSH,
+                operationID: operationID,
+                timeoutSeconds: 20
+            )
+            guard response.ok else {
+                let err = response.errorMessage ?? "Target file.move_to_trash failed."
+                await record(transport: transport, operation: "file.move_to_trash", target: "\(targetLabel):/\(normalized)", outcome: .failed, detail: err)
+                return .error(err)
+            }
+            await record(
+                transport: transport,
+                operation: "file.move_to_trash",
+                target: "\(targetLabel):/\(normalized)",
+                outcome: .succeeded,
+                detail: "Moved target item to recoverable target trash."
+            )
+            return .ok("Moved '\(normalized)' in \(targetLabel) to recoverable trash.")
+        } catch {
+            await record(transport: transport, operation: "file.move_to_trash", target: "\(targetLabel):/\(normalized)", outcome: .failed, detail: error.localizedDescription)
+            return .error(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Remote SSH Tool Handlers
+
+    private func dispatchAppOpenToRemoteSSH(
+        bundleID: String,
+        transport: ActivityTransport
+    ) async -> ToolDispatchResponse {
+        do {
+            let response = try await dispatchTargetRPC(
+                method: "app.open",
+                arguments: ["bundle_identifier": .string(bundleID)],
+                isRemoteSSH: true,
+                timeoutSeconds: 15
+            )
+            if response.ok {
+                await record(transport: transport, operation: "app.open", target: "SSH:\(bundleID)", outcome: .succeeded, detail: "Launched application on Remote SSH target.")
+                return .ok("Opened \(bundleID) on Remote SSH target.")
+            } else {
+                let err = response.errorMessage ?? "Remote app.open failed."
+                await record(transport: transport, operation: "app.open", target: "SSH:\(bundleID)", outcome: .failed, detail: err)
+                return .error(err)
+            }
+        } catch {
+            await record(transport: transport, operation: "app.open", target: "SSH:\(bundleID)", outcome: .failed, detail: error.localizedDescription)
+            return .error(error.localizedDescription)
+        }
+    }
+
+    private func runTerminalOverSSH(
+        operationID: String,
+        command: String,
+        workingDirectory: String?
+    ) async -> (exitCode: Int32, stdout: String, stderr: String, truncated: Bool) {
+        activeRemoteTerminalOperationID = operationID
+        defer {
+            if activeRemoteTerminalOperationID == operationID {
+                activeRemoteTerminalOperationID = nil
+            }
+        }
+        var args: [String: AgentVMJSONValue] = [
+            "command": .string(command),
+            "timeout_seconds": .int(Int(Self.terminalTimeoutSeconds))
+        ]
+        let effectiveCWD = (workingDirectory?.isEmpty == false) ? workingDirectory : lastRemoteCWD
+        if let effectiveCWD, !effectiveCWD.isEmpty {
+            args["working_directory"] = .string(effectiveCWD)
+        }
+        let targetAlias = await MainActor.run { sshConnectionManager?.selectedProfile?.alias ?? "Remote SSH" }
+        let liveModel = self.liveTerminalModel
+        if let liveModel {
+            let manager = self.sshConnectionManager
+            await MainActor.run {
+                liveModel.begin(command: command, workingDirectory: "[SSH: \(targetAlias)] \(effectiveCWD ?? "~")") {
+                    Task {
+                        await manager?.cancelRemoteOperation(operationID: operationID)
+                    }
+                    Task { @MainActor in
+                        liveModel.finish(exitCode: 130, truncated: false)
+                    }
+                }
+            }
+        }
+
+        do {
+            let response = try await dispatchTargetRPC(
+                method: "terminal.run",
+                arguments: args,
+                isRemoteSSH: true,
+                operationID: operationID,
+                timeoutSeconds: Int(Self.terminalTimeoutSeconds) + 10,
+                onStdoutChunk: { chunk in
+                    if let liveModel {
+                        Task { @MainActor in liveModel.appendStdout(chunk) }
+                    }
+                },
+                onStderrChunk: { chunk in
+                    if let liveModel {
+                        Task { @MainActor in liveModel.appendStderr(chunk) }
+                    }
+                }
+            )
+            if let cwd = response.metadata?["cwd"]?.stringValue, !cwd.isEmpty {
+                lastRemoteCWD = cwd
+            }
+            let exitCode = Int32(response.metadata?["exit_code"]?.intValue ?? (response.ok ? 0 : 1))
+            let stdout = response.metadata?["stdout"]?.stringValue ?? response.text ?? ""
+            let stderr = response.metadata?["stderr"]?.stringValue ?? response.errorMessage ?? ""
+            if let liveModel {
+                await MainActor.run { liveModel.finish(exitCode: exitCode, truncated: false) }
+            }
+            return (exitCode, stdout, stderr, false)
+        } catch {
+            if let liveModel {
+                await MainActor.run { liveModel.finish(exitCode: 127, truncated: false) }
+            }
+            return (127, "", error.localizedDescription, false)
+        }
+    }
+
+    private func dispatchScreenCaptureToRemoteSSH(
+        displayID: Int?,
+        maxWidth: Int,
+        format: String,
+        label: String? = nil,
+        savePath: String? = nil,
+        stepID: UUID? = nil,
+        transport: ActivityTransport
+    ) async -> ToolDispatchResponse {
+        var args: [String: AgentVMJSONValue] = [
+            "max_width": .int(maxWidth),
+            "format": .string(format)
+        ]
+        if let displayID {
+            args["display_id"] = .int(displayID)
+        }
+        do {
+            let response = try await dispatchTargetRPC(
+                method: "screen.capture",
+                arguments: args,
+                isRemoteSSH: true,
+                timeoutSeconds: 20
+            )
+            guard response.ok,
+                  let base64 = response.imageBase64,
+                  let mimeType = response.imageMimeType else {
+                let err = response.errorMessage ?? "\(RemoteTargetErrorCode.headlessNoDisplay.rawValue): Remote SSH screen.capture failed."
+                await record(transport: transport, operation: "screen.capture", target: "Remote SSH Display", outcome: .failed, detail: err)
+                return .error(err)
+            }
+
+            let logicalWidth = response.metadata?["logical_width"]?.intValue ?? 1920
+            let logicalHeight = response.metadata?["logical_height"]?.intValue ?? 1080
+            if logicalWidth > 0 && logicalHeight > 0 {
+                lastRemoteSSHLogicalSize = CGSize(width: logicalWidth, height: logicalHeight)
+            }
+            let imageWidth = response.metadata?["image_width"]?.intValue ?? logicalWidth
+            let imageHeight = response.metadata?["image_height"]?.intValue ?? logicalHeight
+            let scaleFactor = response.metadata?["scale_factor"]?.doubleValue ?? 1.0
+            let redacted = response.metadata?["redacted_window_count"]?.intValue ?? 0
+
+            let persistence: (savedRel: String?, customSaved: String?, customError: String?, projectSlug: String?, runFolder: String?) = await MainActor.run {
+                let mgr = projectWorkspaceManager
+                let savedRel = mgr?.saveScreenshotCapture(
+                    base64Data: base64,
+                    mimeType: mimeType,
+                    sourceLabel: "remote-ssh",
+                    logicalWidth: logicalWidth,
+                    logicalHeight: logicalHeight,
+                    mode: .remoteSSH,
+                    label: label
+                )
+                var customPath: String?
+                var customErr: String?
+                if let savePath, let mgr {
+                    switch mgr.saveScreenshotCustomCopy(base64Data: base64, relativeProjectPath: savePath) {
+                    case let .success(written): customPath = written
+                    case let .failure(err): customErr = err.localizedDescription
+                    }
+                }
+                let projectRel = savedRel.map { mgr?.projectRelativePath(fromWorkspaceRelativePath: $0) ?? $0 }
+                screenPreviewModel?.recordCapture(
+                    base64Data: base64,
+                    sourceLabel: "REMOTE SSH",
+                    logicalWidth: logicalWidth,
+                    logicalHeight: logicalHeight,
+                    stepID: stepID,
+                    actionLabel: "screen.capture (\(format))",
+                    savedRelativePath: savedRel
+                )
+                hudController?.syncWithAuthority(actionSummary: "SSH screen.capture (\(imageWidth)x\(imageHeight))")
+                return (projectRel, customPath, customErr, mgr?.activeProject.slug, mgr?.activeRun?.folderName)
+            }
+            if let customErr = persistence.customError {
+                await record(transport: transport, operation: "screen.capture", target: savePath ?? "-", outcome: .blocked, detail: customErr)
+                return .error("screen.capture failed to write save_path '\(savePath ?? "")': \(customErr)")
+            }
+
+            let capturedAt = ISO8601DateFormatter().string(from: Date())
+            let captureGen = authority.displayStateSnapshot().generation
+            authority.recordScreenCaptureCompleted(
+                displayGeneration: captureGen,
+                dimensions: ExecutionDisplaySize(width: logicalWidth, height: logicalHeight)
+            )
+            lastScreenCaptureDimensions = (
+                imageWidth: imageWidth,
+                imageHeight: imageHeight,
+                logicalWidth: logicalWidth,
+                logicalHeight: logicalHeight,
+                displayGeneration: captureGen
+            )
+            var meta: [String: Any] = [
+                "execution_target": "remote_ssh",
+                "display_id": response.metadata?["display_id"]?.intValue ?? 1,
+                "logical_width": logicalWidth,
+                "logical_height": logicalHeight,
+                "scale_factor": scaleFactor,
+                "image_width": imageWidth,
+                "image_height": imageHeight,
+                "mime_type": mimeType,
+                "redacted_window_count": redacted,
+                "display_generation": captureGen,
+                "saved": (persistence.savedRel != nil || persistence.customSaved != nil),
+                "captured_at": capturedAt
+            ]
+            if let savedPath = persistence.savedRel { meta["saved_path"] = savedPath }
+            if let customSaved = persistence.customSaved { meta["custom_saved_path"] = customSaved }
+            if let projectSlug = persistence.projectSlug { meta["project_slug"] = projectSlug }
+            if let runFolder = persistence.runFolder { meta["run_folder"] = runFolder }
+            let metaData = (try? JSONSerialization.data(withJSONObject: meta, options: [.sortedKeys, .prettyPrinted])) ?? Data()
+            let metaText = String(data: metaData, encoding: .utf8) ?? "{}"
+            await record(
+                transport: transport,
+                operation: "screen.capture",
+                target: "Remote SSH Display",
+                outcome: .succeeded,
+                detail: "Captured Remote SSH \(imageWidth)x\(imageHeight) \(mimeType) over SSH."
+            )
+            return .ok(content: [
+                .image(base64Data: base64, mimeType: mimeType),
+                .text(metaText)
+            ])
+        } catch {
+            await record(transport: transport, operation: "screen.capture", target: "Remote SSH Display", outcome: .failed, detail: error.localizedDescription)
+            return .error(error.localizedDescription)
+        }
+    }
+
+    private func dispatchGUIClickToRemoteSSH(
+        x: Double,
+        y: Double,
+        button: String,
+        modifiers: [String],
+        summary: String,
+        stepID: UUID?,
+        transport: ActivityTransport
+    ) async -> ToolDispatchResponse {
+        let response = await dispatchSimpleGUIActionToRemoteSSH(
+            method: "gui.click",
+            operation: "gui.click",
+            targetSummary: "Remote SSH (\(Int(x)), \(Int(y)))",
+            arguments: [
+                "x": .double(x),
+                "y": .double(y),
+                "button": .string(button),
+                "modifiers": .array(modifiers.map(AgentVMJSONValue.string))
+            ],
+            successText: "Clicked (\(Int(x)), \(Int(y))) [\(button)] on Remote SSH target.",
+            summary: "SSH \(summary)",
+            transport: transport
+        )
+        if response.status == "ok" {
+            let sshSize = lastRemoteSSHLogicalSize
+            await recordReticleAndFlightFrame(
+                localPoint: CGPoint(x: x, y: y),
+                logicalSize: sshSize,
+                sourceLabel: "REMOTE SSH",
+                actionLabel: summary,
+                stepID: stepID,
+                snapshotImage: nil
+            )
+            return .ok(structuredGUIActionJSON(
+                action: "gui.click",
+                x: x,
+                y: y,
+                extra: ["button": button, "modifiers": modifiers],
+                executionTarget: "remote_ssh",
+                displayID: 1,
+                logicalWidth: Int(sshSize.width),
+                logicalHeight: Int(sshSize.height),
+                focusedApp: "remote-ssh"
+            ))
+        }
+        return response
+    }
+
+    private func dispatchGUIScrollToRemoteSSH(
+        x: Double,
+        y: Double,
+        deltaX: Int,
+        deltaY: Int,
+        summary: String,
+        stepID: UUID?,
+        transport: ActivityTransport
+    ) async -> ToolDispatchResponse {
+        let response = await dispatchSimpleGUIActionToRemoteSSH(
+            method: "gui.scroll",
+            operation: "gui.scroll",
+            targetSummary: "Remote SSH (\(Int(x)), \(Int(y)))",
+            arguments: [
+                "x": .double(x),
+                "y": .double(y),
+                "delta_x": .int(deltaX),
+                "delta_y": .int(deltaY)
+            ],
+            successText: "Scrolled at (\(Int(x)), \(Int(y))) dx=\(deltaX) dy=\(deltaY) on Remote SSH target.",
+            summary: "SSH \(summary)",
+            transport: transport
+        )
+        if response.status == "ok" {
+            let sshSize = lastRemoteSSHLogicalSize
+            await recordReticleAndFlightFrame(
+                localPoint: CGPoint(x: x, y: y),
+                logicalSize: sshSize,
+                sourceLabel: "REMOTE SSH",
+                actionLabel: summary,
+                stepID: stepID,
+                snapshotImage: nil
+            )
+            return .ok(structuredGUIActionJSON(
+                action: "gui.scroll",
+                x: x,
+                y: y,
+                extra: ["delta_x": deltaX, "delta_y": deltaY],
+                executionTarget: "remote_ssh",
+                displayID: 1,
+                logicalWidth: Int(sshSize.width),
+                logicalHeight: Int(sshSize.height),
+                focusedApp: "remote-ssh"
+            ))
+        }
+        return response
+    }
+
+    private func dispatchSimpleGUIActionToRemoteSSH(
+        method: String,
+        operation: String,
+        targetSummary: String,
+        arguments: [String: AgentVMJSONValue],
+        successText: String,
+        summary: String,
+        transport: ActivityTransport
+    ) async -> ToolDispatchResponse {
+        do {
+            let response = try await dispatchTargetRPC(
+                method: method,
+                arguments: arguments,
+                isRemoteSSH: true,
+                timeoutSeconds: 15
+            )
+            if response.ok {
+                if let w = response.metadata?["logical_width"]?.intValue,
+                   let h = response.metadata?["logical_height"]?.intValue,
+                   w > 0 && h > 0 {
+                    lastRemoteSSHLogicalSize = CGSize(width: w, height: h)
+                }
+                await MainActor.run {
+                    hudController?.syncWithAuthority(actionSummary: summary)
+                }
+                await record(transport: transport, operation: operation, target: targetSummary, outcome: .succeeded, detail: successText)
+                return .ok(successText)
+            } else {
+                let err = response.errorMessage ?? "Remote SSH \(method) failed."
+                await record(transport: transport, operation: operation, target: targetSummary, outcome: .failed, detail: err)
+                return .error(err)
+            }
+        } catch {
+            await record(transport: transport, operation: operation, target: targetSummary, outcome: .failed, detail: error.localizedDescription)
+            return .error(error.localizedDescription)
+        }
+    }
+
+    private func inspectRemoteTargetWindow(
+        isRemoteSSH: Bool,
+        point: CGPoint?,
+        sensitivePolicy: SupervisedGUISensitiveAppPolicy
+    ) async -> (
+        appIdentifier: String?,
+        appName: String?,
+        sensitiveReason: String?,
+        nonAllowlistedReason: String?,
+        targetDescription: String
+    ) {
+        let modeLabel = isRemoteSSH ? "Remote SSH Target" : "Agent VM"
+        var args: [String: AgentVMJSONValue] = [:]
+        if let point {
+            args["x"] = .double(Double(point.x))
+            args["y"] = .double(Double(point.y))
+        }
+        guard let response = try? await dispatchTargetRPC(
+            method: "gui.inspect_target",
+            arguments: args,
+            isRemoteSSH: isRemoteSSH,
+            timeoutSeconds: 5
+        ), response.ok else {
+            return (nil, nil, nil, nil, modeLabel)
+        }
+
+        let appID = response.metadata?["target_identifier"]?.stringValue
+            ?? response.metadata?["bundle_identifier"]?.stringValue
+            ?? response.metadata?["wm_class"]?.stringValue
+        let appName = response.metadata?["app_name"]?.stringValue
+            ?? response.metadata?["window_title"]?.stringValue
+        let cleanedID = appID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedName = appName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveID = (cleanedID?.isEmpty == false) ? cleanedID : nil
+        let effectiveName = (cleanedName?.isEmpty == false) ? cleanedName : nil
+        guard effectiveID != nil || effectiveName != nil else {
+            return (nil, nil, nil, nil, modeLabel)
+        }
+
+        let label = effectiveName ?? effectiveID ?? modeLabel
+        let targetDesc = "\(label) (\(modeLabel))"
+        let windowTitle = response.metadata?["window_title"]?.stringValue
+        let sensitiveHit = sensitivePolicy.escalationReason(
+            for: AntiSelfApprovalTarget(
+                bundleIdentifier: effectiveID,
+                processIdentifier: 0,
+                processName: effectiveName,
+                windowTitle: windowTitle
+            )
+        )
+        let allowlisted = appAllowlistStore.isAllowedTargetApp(identifier: effectiveID, name: effectiveName)
+        let nonAllowlisted = allowlisted
+            ? nil
+            : "Open window '\(label)' on \(modeLabel) is not on Sherman St's allowlist."
+        return (effectiveID, effectiveName, sensitiveHit, nonAllowlisted, targetDesc)
+    }
+
+    // MARK: - Approval-Gated File Bridge & Bounded Wait
+
+    private static func isBlockedBridgeMacPath(_ components: [String]) -> Bool {
+        let lowered = components.map { $0.lowercased() }
+        if lowered.contains(".ssh") { return true }
+        if lowered.count >= 2 && lowered[0] == "library" && lowered[1] == "keychains" { return true }
+        if lowered.contains("keychains") { return true }
+        return false
+    }
+
+    private func handleBridgePushToTarget(
+        operationID: String,
+        arguments: [String: Any],
+        transport: ActivityTransport
+    ) async -> ToolDispatchResponse {
+        guard let sourceRoot = boundedString(arguments["source_root"], max: 64),
+              ["workspace", "project", "home"].contains(sourceRoot),
+              let relativePath = boundedString(arguments["relative_path"], max: 4_096),
+              let targetPath = boundedString(arguments["target_path"], max: 4_096),
+              let purpose = boundedString(arguments["purpose"], max: 512),
+              let sourceComponents = ProjectWorkspaceSecurity.validatedRelativeComponents(relativePath),
+              !sourceComponents.isEmpty,
+              let normalizedTargetPath = validatedTargetRelativePath(targetPath, allowDot: false) else {
+            await record(transport: transport, operation: "bridge.push_to_target", target: "-", outcome: .blocked, detail: "Invalid bridge.push_to_target arguments.")
+            return .error("Invalid bridge.push_to_target arguments: source_root ('workspace'|'project'|'home'), relative_path, target_path, and purpose are required.")
+        }
+
+        if Self.isBlockedBridgeMacPath(sourceComponents) {
+            await record(transport: transport, operation: "bridge.push_to_target", target: "\(sourceRoot):/\(relativePath)", outcome: .blocked, detail: "Refused bridging credential directory (.ssh or Keychains).")
+            return .error("Access denied: Sherman St blocks bridging credential directories (.ssh, Keychains).")
+        }
+
+        let routing = await evaluateRouting(for: .bridgePushToTarget)
+        let isSSH: Bool
+        switch routing {
+        case let .failClosed(reason):
+            await record(transport: transport, operation: "bridge.push_to_target", target: normalizedTargetPath, outcome: .blocked, detail: reason)
+            return .error(reason)
+        case .dispatchToRemoteSSH:
+            isSSH = true
+        case .dispatchToGuestVM:
+            isSSH = false
+        case .executeOnHost, .dispatchToVirtualDisplay:
+            return .error("bridge.push_to_target requires Remote SSH or Agent VM mode.")
+        }
+
+        // 1. Read descriptor-pinned host source bytes (O_NOFOLLOW) before approval so SHA-256 & size bind strictly.
+        let fileData: Data
+        if sourceRoot == "workspace" || sourceRoot == "project" {
+            switch await resolveWorkspaceTarget(rootID: sourceRoot, path: relativePath, allowRootDot: false) {
+            case let .invalid(err):
+                await record(transport: transport, operation: "bridge.push_to_target", target: "\(sourceRoot):/\(relativePath)", outcome: .blocked, detail: err)
+                return .error(err)
+            case let .resolved(resolved):
+                do {
+                    fileData = try resolved.store.readFile(rootURL: resolved.rootURL, relativePath: resolved.scopedRelativePath, maxBytes: Self.maximumBridgeTransferBytes)
+                } catch {
+                    await record(transport: transport, operation: "bridge.push_to_target", target: "\(sourceRoot):/\(relativePath)", outcome: .failed, detail: "Host source read failed.")
+                    return .error("Unable to read source file '\(relativePath)' safely in '\(sourceRoot)'.")
+                }
+            }
+        } else {
+            guard let mountedVolumeService,
+                  let root = await mountedVolumeService.prepareOperationRoot(identifier: "home"),
+                  let descriptor = try? root.descriptorRoot.openRegularFileForProtectedRead(pathComponents: sourceComponents),
+                  let bytes = readBoundedBytes(from: descriptor.descriptor, maxBytes: Self.maximumBridgeTransferBytes) else {
+                await record(transport: transport, operation: "bridge.push_to_target", target: "home:/\(relativePath)", outcome: .failed, detail: "Host home source file unavailable or symlink.")
+                return .error("Unable to open regular file '\(relativePath)' safely in 'home' (symlinks and files > 64 MiB are rejected).")
+            }
+            if case .privateKey = PrivateKeyFormatProbe.inspect(bytes, inspectionAuthorized: true) {
+                await record(transport: transport, operation: "bridge.push_to_target", target: "home:/\(relativePath)", outcome: .blocked, detail: "Refused bridging private key file.")
+                return .error("Access denied: private key files cannot be bridged to remote targets.")
+            }
+            fileData = bytes
+        }
+
+        let sha256 = sha256Hex(fileData)
+        let (targetID, targetBadge, targetTint) = await MainActor.run { () -> (String, String, String) in
+            if isSSH {
+                let p = sshConnectionManager?.selectedProfile
+                return (p?.id ?? "remote-ssh", "REMOTE SSH · \(p?.alias ?? "SSH")", "teal")
+            } else {
+                #if arch(arm64)
+                let vm = agentVMManager?.activeVM
+                return (vm?.id ?? "agent-vm", "AGENT VM · \(vm?.name ?? "VM")", "cyan")
+                #else
+                return ("agent-vm", "AGENT VM", "cyan")
+                #endif
+            }
+        }
+
+        let binding = ApprovalBinding.bridgeTransfer(
+            direction: "push",
+            sourceSHA256: sha256,
+            sourceSize: UInt64(fileData.count),
+            targetID: targetID,
+            targetPath: normalizedTargetPath,
+            purpose: purpose
+        )
+        let requirement = ApprovalRequirement.bridgeTransfer(
+            direction: "push",
+            targetID: targetID,
+            targetPath: normalizedTargetPath,
+            purpose: purpose
+        )
+        let uiMeta = ApprovalChallengeUIMetadata(executionTargetBadge: targetBadge, executionTargetTintKey: targetTint)
+        let approved = await requestAndAwaitApproval(
+            requestID: operationID,
+            requirement: requirement,
+            binding: binding,
+            uiMetadata: uiMeta
+        )
+        guard approved else {
+            await record(transport: transport, operation: "bridge.push_to_target", target: normalizedTargetPath, outcome: .denied, detail: "Bridge upload approval declined or expired.")
+            return .error("File push to target denied or expired.")
+        }
+
+        // Stream binary chunks over 0x10 fileChunk + verify SHA-256 commit ack.
+        do {
+            let total = UInt64(fileData.count)
+            if isSSH {
+                guard let sshTransport = await MainActor.run(body: { sshConnectionManager?.currentTransport }) else {
+                    return .error("\(RemoteTargetErrorCode.agentUnreachable.rawValue): Remote SSH disconnected before upload.")
+                }
+                let manager = self.sshConnectionManager
+                let ack = try await sshTransport.pushBinaryData(
+                    fileData,
+                    transferID: operationID,
+                    targetPath: normalizedTargetPath,
+                    expectedSHA256: sha256,
+                    onProgress: { sent in
+                        Task { @MainActor in
+                            manager?.updateTransferProgress(BridgeTransferProgress(
+                                transferID: operationID,
+                                direction: "push",
+                                fileName: normalizedTargetPath,
+                                bytesTransferred: sent,
+                                totalBytes: total
+                            ))
+                        }
+                    }
+                )
+                await MainActor.run { manager?.updateTransferProgress(nil) }
+                await record(transport: transport, operation: "bridge.push_to_target", target: normalizedTargetPath, outcome: .succeeded, detail: "Pushed \(fileData.count) bytes (SHA-256 verified).")
+                let payload: [String: Any] = [
+                    "status": "ok",
+                    "direction": "push",
+                    "target_path": normalizedTargetPath,
+                    "bytes_transferred": fileData.count,
+                    "sha256": ack.sha256 ?? sha256,
+                    "committed": ack.committed
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .prettyPrinted])) ?? Data()
+                return .ok(String(data: data, encoding: .utf8) ?? "{}")
+            } else {
+                #if arch(arm64)
+                guard let agentVMManager else { return .error("Agent VM manager is unavailable.") }
+                let ack = try await agentVMManager.pushBinaryData(
+                    fileData,
+                    transferID: operationID,
+                    targetPath: normalizedTargetPath,
+                    expectedSHA256: sha256
+                )
+                await record(transport: transport, operation: "bridge.push_to_target", target: normalizedTargetPath, outcome: .succeeded, detail: "Pushed \(fileData.count) bytes to Agent VM (SHA-256 verified).")
+                let payload: [String: Any] = [
+                    "status": "ok",
+                    "direction": "push",
+                    "target_path": normalizedTargetPath,
+                    "bytes_transferred": fileData.count,
+                    "sha256": ack.sha256 ?? sha256,
+                    "committed": ack.committed
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .prettyPrinted])) ?? Data()
+                return .ok(String(data: data, encoding: .utf8) ?? "{}")
+                #else
+                return .error("Agent VM requires Apple Silicon arm64.")
+                #endif
+            }
+        } catch {
+            await MainActor.run { sshConnectionManager?.updateTransferProgress(nil) }
+            await record(transport: transport, operation: "bridge.push_to_target", target: normalizedTargetPath, outcome: .failed, detail: error.localizedDescription)
+            return .error(error.localizedDescription)
+        }
+    }
+
+    private func handleBridgePullFromTarget(
+        operationID: String,
+        arguments: [String: Any],
+        transport: ActivityTransport
+    ) async -> ToolDispatchResponse {
+        guard let targetPath = boundedString(arguments["target_path"], max: 4_096),
+              let destRoot = boundedString(arguments["destination_root"], max: 64),
+              (destRoot == "workspace" || destRoot == "project"),
+              let relativePath = boundedString(arguments["relative_path"], max: 4_096),
+              let purpose = boundedString(arguments["purpose"], max: 512),
+              let normalizedTargetPath = validatedTargetRelativePath(targetPath, allowDot: false) else {
+            await record(transport: transport, operation: "bridge.pull_from_target", target: "-", outcome: .blocked, detail: "Invalid bridge.pull_from_target arguments.")
+            return .error("Invalid bridge.pull_from_target arguments: target_path, destination_root ('workspace'|'project'), relative_path, and purpose are required.")
+        }
+
+        let resolvedDest: ResolvedWorkspaceTarget
+        switch await resolveWorkspaceTarget(rootID: destRoot, path: relativePath, allowRootDot: false) {
+        case let .invalid(err):
+            await record(transport: transport, operation: "bridge.pull_from_target", target: "\(destRoot):/\(relativePath)", outcome: .blocked, detail: err)
+            return .error(err)
+        case let .resolved(resolved):
+            resolvedDest = resolved
+        }
+
+        let routing = await evaluateRouting(for: .bridgePullFromTarget)
+        let isSSH: Bool
+        switch routing {
+        case let .failClosed(reason):
+            await record(transport: transport, operation: "bridge.pull_from_target", target: normalizedTargetPath, outcome: .blocked, detail: reason)
+            return .error(reason)
+        case .dispatchToRemoteSSH:
+            isSSH = true
+        case .dispatchToGuestVM:
+            isSSH = false
+        case .executeOnHost, .dispatchToVirtualDisplay:
+            return .error("bridge.pull_from_target requires Remote SSH or Agent VM mode.")
+        }
+
+        // Pull into isolated memory buffer first so we can verify SHA-256 and exact byte count BEFORE requesting host disk write approval.
+        let downloaded: (data: Data, sha256: String)
+        do {
+            if isSSH {
+                guard let sshTransport = await MainActor.run(body: { sshConnectionManager?.currentTransport }) else {
+                    return .error("\(RemoteTargetErrorCode.agentUnreachable.rawValue): Remote SSH disconnected.")
+                }
+                let manager = self.sshConnectionManager
+                downloaded = try await sshTransport.pullBinaryData(
+                    transferID: operationID,
+                    targetPath: normalizedTargetPath,
+                    onProgress: { received, total in
+                        Task { @MainActor in
+                            manager?.updateTransferProgress(BridgeTransferProgress(
+                                transferID: operationID,
+                                direction: "pull",
+                                fileName: normalizedTargetPath,
+                                bytesTransferred: received,
+                                totalBytes: total ?? received
+                            ))
+                        }
+                    }
+                )
+                await MainActor.run { manager?.updateTransferProgress(nil) }
+            } else {
+                #if arch(arm64)
+                guard let agentVMManager else { return .error("Agent VM manager is unavailable.") }
+                downloaded = try await agentVMManager.pullBinaryData(
+                    transferID: operationID,
+                    targetPath: normalizedTargetPath
+                )
+                #else
+                return .error("Agent VM requires Apple Silicon arm64.")
+                #endif
+            }
+        } catch {
+            await MainActor.run { sshConnectionManager?.updateTransferProgress(nil) }
+            await record(transport: transport, operation: "bridge.pull_from_target", target: normalizedTargetPath, outcome: .failed, detail: error.localizedDescription)
+            return .error(error.localizedDescription)
+        }
+
+        guard downloaded.data.count <= Self.maximumBridgeTransferBytes else {
+            return .error("Pulled file exceeds 64 MiB bridge transfer bound.")
+        }
+
+        let (targetID, targetBadge, targetTint) = await MainActor.run { () -> (String, String, String) in
+            if isSSH {
+                let p = sshConnectionManager?.selectedProfile
+                return (p?.id ?? "remote-ssh", "REMOTE SSH · \(p?.alias ?? "SSH")", "teal")
+            } else {
+                #if arch(arm64)
+                let vm = agentVMManager?.activeVM
+                return (vm?.id ?? "agent-vm", "AGENT VM · \(vm?.name ?? "VM")", "cyan")
+                #else
+                return ("agent-vm", "AGENT VM", "cyan")
+                #endif
+            }
+        }
+
+        let binding = ApprovalBinding.bridgeTransfer(
+            direction: "pull",
+            sourceSHA256: downloaded.sha256,
+            sourceSize: UInt64(downloaded.data.count),
+            targetID: targetID,
+            targetPath: normalizedTargetPath,
+            purpose: purpose
+        )
+        let requirement = ApprovalRequirement.bridgeTransfer(
+            direction: "pull",
+            targetID: targetID,
+            targetPath: normalizedTargetPath,
+            purpose: purpose
+        )
+        let uiMeta = ApprovalChallengeUIMetadata(executionTargetBadge: targetBadge, executionTargetTintKey: targetTint)
+        let approved = await requestAndAwaitApproval(
+            requestID: operationID,
+            requirement: requirement,
+            binding: binding,
+            uiMetadata: uiMeta
+        )
+        guard approved else {
+            await record(transport: transport, operation: "bridge.pull_from_target", target: normalizedTargetPath, outcome: .denied, detail: "Bridge download approval declined or expired (zero host bytes written).")
+            return .error("File pull from target denied or expired; nothing written to host Mac.")
+        }
+
+        do {
+            try resolvedDest.store.writeFileAtomic(
+                rootURL: resolvedDest.rootURL,
+                relativePath: resolvedDest.scopedRelativePath,
+                data: downloaded.data,
+                ensureDirectories: true
+            )
+            await MainActor.run {
+                resolvedDest.manager.refreshActiveListings()
+            }
+            await record(transport: transport, operation: "bridge.pull_from_target", target: "\(destRoot):/\(relativePath)", outcome: .succeeded, detail: "Pulled \(downloaded.data.count) bytes (SHA-256 verified) to host workspace.")
+            let payload: [String: Any] = [
+                "status": "ok",
+                "direction": "pull",
+                "target_path": normalizedTargetPath,
+                "destination_root": destRoot,
+                "relative_path": relativePath,
+                "bytes_transferred": downloaded.data.count,
+                "sha256": downloaded.sha256
+            ]
+            let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .prettyPrinted])) ?? Data()
+            return .ok(String(data: data, encoding: .utf8) ?? "{}")
+        } catch {
+            await record(transport: transport, operation: "bridge.pull_from_target", target: "\(destRoot):/\(relativePath)", outcome: .failed, detail: "Host atomic write failed after pull.")
+            return .error("Failed to commit pulled file to host '\(destRoot):/\(relativePath)': \(error)")
+        }
+    }
+
+    private func handleSessionWait(
+        arguments: [String: Any],
+        transport: ActivityTransport
+    ) async -> ToolDispatchResponse {
+        guard Set(arguments.keys) == Set(["seconds"]),
+              let seconds = integerArgument(arguments["seconds"], min: 1, max: 30) else {
+            await record(transport: transport, operation: "session.wait", target: "-", outcome: .blocked, detail: "Invalid session.wait seconds (1...30).")
+            return .error("Invalid session.wait arguments: seconds must be an integer between 1 and 30.")
+        }
+        try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
+        await record(transport: transport, operation: "session.wait", target: "\(seconds)s", outcome: .succeeded, detail: "Bounded wait completed (\(seconds)s, approval-free).")
+        let payload: [String: Any] = [
+            "status": "ok",
+            "waited_seconds": seconds
+        ]
+        let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .prettyPrinted])) ?? Data()
+        return .ok(String(data: data, encoding: .utf8) ?? "{}")
     }
 
     private func record(

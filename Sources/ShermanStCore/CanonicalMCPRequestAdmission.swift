@@ -112,6 +112,19 @@ public enum CanonicalMCPRequestAdmission {
             default: return .failure(.unknownOperation)
             }
 
+        case .fileWrite:
+            guard Set(arguments.keys) == Set(["root_id", "path", "content"]),
+                  let rootID = boundedString(arguments["root_id"], maximum: maximumIdentifierLength),
+                  let path = boundedString(arguments["path"], maximum: maximumPathLength),
+                  !path.hasPrefix("/"),
+                  !path.split(separator: "/", omittingEmptySubsequences: false).contains(".."),
+                  let content = arguments["content"] as? String,
+                  !content.contains("\0"),
+                  content.utf8.count <= maximumEnvelopeBytes else {
+                return .failure(.invalidArguments)
+            }
+            payload = .fileWrite(rootID: rootID, path: path, content: content)
+
         case .terminalRun:
             guard Set(arguments.keys).isSubset(of: Set(["command", "working_directory"])),
                   Set(arguments.keys).contains("command"),
@@ -343,6 +356,55 @@ public enum CanonicalMCPRequestAdmission {
                 highlights: highlights,
                 markCompleted: markCompleted
             )
+
+        case .bridgePushToTarget:
+            guard Set(arguments.keys) == Set(["source_root", "relative_path", "target_path", "purpose"]),
+                  let sourceRoot = boundedString(arguments["source_root"], maximum: 64),
+                  ["workspace", "project", "home"].contains(sourceRoot),
+                  let relativePath = boundedString(arguments["relative_path"], maximum: maximumPathLength),
+                  !relativePath.hasPrefix("/"),
+                  ProjectWorkspaceSecurity.validatedRelativeComponents(relativePath) != nil,
+                  let targetPath = boundedString(arguments["target_path"], maximum: maximumPathLength),
+                  !targetPath.hasPrefix("/"),
+                  ProjectWorkspaceSecurity.validatedRelativeComponents(targetPath) != nil,
+                  let purpose = boundedString(arguments["purpose"], maximum: 512),
+                  !purpose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .failure(.invalidArguments)
+            }
+            payload = .bridgePushToTarget(
+                sourceRoot: sourceRoot,
+                relativePath: relativePath,
+                targetPath: targetPath,
+                purpose: purpose.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+
+        case .bridgePullFromTarget:
+            guard Set(arguments.keys) == Set(["target_path", "destination_root", "relative_path", "purpose"]),
+                  let targetPath = boundedString(arguments["target_path"], maximum: maximumPathLength),
+                  !targetPath.hasPrefix("/"),
+                  ProjectWorkspaceSecurity.validatedRelativeComponents(targetPath) != nil,
+                  let destinationRoot = boundedString(arguments["destination_root"], maximum: 64),
+                  ["workspace", "project"].contains(destinationRoot),
+                  let relativePath = boundedString(arguments["relative_path"], maximum: maximumPathLength),
+                  !relativePath.hasPrefix("/"),
+                  ProjectWorkspaceSecurity.validatedRelativeComponents(relativePath) != nil,
+                  let purpose = boundedString(arguments["purpose"], maximum: 512),
+                  !purpose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .failure(.invalidArguments)
+            }
+            payload = .bridgePullFromTarget(
+                targetPath: targetPath,
+                destinationRoot: destinationRoot,
+                relativePath: relativePath,
+                purpose: purpose.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+
+        case .sessionWait:
+            guard Set(arguments.keys) == Set(["seconds"]),
+                  let seconds = integerValue(arguments["seconds"], min: 1, max: 30) else {
+                return .failure(.invalidArguments)
+            }
+            payload = .sessionWait(seconds: seconds)
         }
 
         let canonical: Data

@@ -4,6 +4,7 @@ import Foundation
 /// denylist for Supervised GUI Automation (/ ).
 final class AppAllowlistStore: @unchecked Sendable {
     static let allowlistDefaultsKey = "apps.allowedBundleIdentifiers"
+    static let remoteAppAllowlistDefaultsKey = "apps.allowedRemoteAppIdentifiers"
     static let guiSessionDurationDefaultsKey = "gui.sessionDurationSeconds"
     static let sensitiveAppDenylistDefaultsKey = "gui.sensitiveAppDenylist"
 
@@ -73,6 +74,61 @@ final class AppAllowlistStore: @unchecked Sendable {
     func resetAllowlistToDefaults() {
         lock.lock(); defer { lock.unlock() }
         defaults.removeObject(forKey: Self.allowlistDefaultsKey)
+        defaults.removeObject(forKey: Self.remoteAppAllowlistDefaultsKey)
+    }
+
+    static func isValidTargetAppName(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 128, !trimmed.contains("\0") else {
+            return false
+        }
+        return trimmed.range(of: #"^[A-Za-z0-9][A-Za-z0-9._ +-]*$"#, options: .regularExpression) != nil
+    }
+
+    func allowedTargetAppNames() -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        return defaults.stringArray(forKey: Self.remoteAppAllowlistDefaultsKey) ?? []
+    }
+
+    func isAllowedTargetApp(identifier: String?, name: String?) -> Bool {
+        if let identifier, !identifier.isEmpty {
+            if Self.isValidBundleIdentifier(identifier) && isAllowed(bundleIdentifier: identifier) {
+                return true
+            }
+            if allowedTargetAppNames().contains(where: { $0.caseInsensitiveCompare(identifier) == .orderedSame }) {
+                return true
+            }
+        }
+        if let name, !name.isEmpty {
+            if allowedTargetAppNames().contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    @discardableResult
+    func addTargetAppIdentifier(_ identifierOrName: String) -> Bool {
+        let trimmed = identifierOrName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if Self.isValidBundleIdentifier(trimmed) {
+            return addBundleIdentifier(trimmed)
+        }
+        guard Self.isValidTargetAppName(trimmed) else { return false }
+        lock.lock(); defer { lock.unlock() }
+        var list = defaults.stringArray(forKey: Self.remoteAppAllowlistDefaultsKey) ?? []
+        if !list.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            list.append(trimmed)
+        }
+        defaults.set(list, forKey: Self.remoteAppAllowlistDefaultsKey)
+        return true
+    }
+
+    func removeTargetAppIdentifier(_ identifierOrName: String) {
+        let trimmed = identifierOrName.trimmingCharacters(in: .whitespacesAndNewlines)
+        lock.lock(); defer { lock.unlock() }
+        var list = defaults.stringArray(forKey: Self.remoteAppAllowlistDefaultsKey) ?? []
+        list.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+        defaults.set(list, forKey: Self.remoteAppAllowlistDefaultsKey)
     }
 
     private func currentAllowlistLocked() -> [String] {

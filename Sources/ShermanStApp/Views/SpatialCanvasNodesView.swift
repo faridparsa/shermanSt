@@ -226,6 +226,7 @@ struct SpatialCanvasWorkspaceView: View {
     let mountedVolumeBrowserModel: MountedVolumeBrowserModel?
     @ObservedObject var projectWorkspaceManager: ProjectWorkspaceManager
     @ObservedObject var taskCompletionMonitor: TaskCompletionMonitor
+    var sshConnectionManager: SSHGuestConnectionManager? = nil
     let policyStore: SupervisedGUIPolicyStore
     let selectedMode: ExecutionTargetMode
     let screenRecordingGranted: Bool
@@ -609,6 +610,7 @@ struct SpatialCanvasWorkspaceView: View {
                 selectedMode: selectedMode,
                 virtualDisplayManager: virtualDisplayManager,
                 agentVMManager: agentVMManager,
+                sshConnectionManager: sshConnectionManager,
                 screenPreviewModel: screenPreviewModel,
                 floatingController: floatingController,
                 projectWorkspaceManager: projectWorkspaceManager,
@@ -621,6 +623,7 @@ struct SpatialCanvasWorkspaceView: View {
             LiveScreenFeedContentView(
                 selectedMode: selectedMode,
                 virtualDisplayManager: virtualDisplayManager,
+                sshConnectionManager: sshConnectionManager,
                 screenPreviewModel: screenPreviewModel,
                 floatingController: floatingController,
                 projectWorkspaceManager: projectWorkspaceManager,
@@ -671,10 +674,13 @@ struct SpatialCanvasWorkspaceView: View {
                 SensitiveGrantInventoryView(model: grantInventoryModel)
             }
         case .projectsAndFiles:
+            #if arch(arm64)
             ProjectsAndFilesModuleView(
                 workspaceManager: projectWorkspaceManager,
                 themeStore: themeStore,
                 selectedMode: selectedMode,
+                agentVMManager: agentVMManager,
+                sshConnectionManager: sshConnectionManager,
                 onSelectRunForWorkspace: { run in
                     projectWorkspaceManager.loadSelectedRunIntoWorkspace(
                         run: run,
@@ -685,6 +691,23 @@ struct SpatialCanvasWorkspaceView: View {
                     layoutStore.setNodeOpen(.screenFeed, isOpen: true)
                 }
             )
+            #else
+            ProjectsAndFilesModuleView(
+                workspaceManager: projectWorkspaceManager,
+                themeStore: themeStore,
+                selectedMode: selectedMode,
+                sshConnectionManager: sshConnectionManager,
+                onSelectRunForWorkspace: { run in
+                    projectWorkspaceManager.loadSelectedRunIntoWorkspace(
+                        run: run,
+                        telemetryModel: telemetryModel,
+                        screenPreviewModel: screenPreviewModel
+                    )
+                    layoutStore.setNodeOpen(.executionStream, isOpen: true)
+                    layoutStore.setNodeOpen(.screenFeed, isOpen: true)
+                }
+            )
+            #endif
         case .quickSettings:
             SpatialQuickSettingsModuleView(
                 themeStore: themeStore,
@@ -1112,6 +1135,7 @@ struct LiveScreenFeedContentView: View {
     #if arch(arm64)
     @ObservedObject var agentVMManager: AgentVMManager
     #endif
+    var sshConnectionManager: SSHGuestConnectionManager? = nil
     @ObservedObject var screenPreviewModel: LiveScreenPreviewModel
     @ObservedObject var floatingController: FloatingViewportWindowController
     @ObservedObject var projectWorkspaceManager: ProjectWorkspaceManager
@@ -1505,6 +1529,25 @@ struct LiveScreenFeedContentView: View {
                             .multilineTextAlignment(.center)
                             .frame(maxWidth: 380)
                     }
+                }
+                .padding()
+            }
+
+        case .remoteSSH:
+            if let sshConnectionManager {
+                RemoteSSHLiveViewportCard(
+                    sshConnectionManager: sshConnectionManager,
+                    screenPreviewModel: screenPreviewModel,
+                    telemetryModel: telemetryModel
+                )
+            } else {
+                VStack(spacing: 8) {
+                    TintedIconBadge(systemName: "network", color: ObsidianPalette.emerald, size: 40)
+                    Text("Remote SSH Target")
+                        .font(.headline)
+                    Text("Configure a Remote SSH target in Settings → GUI & Agent VM.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 .padding()
             }

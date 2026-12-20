@@ -917,6 +917,7 @@ private struct MiniSupervisionHUDView: View {
     @ViewBuilder
     private func pendingApprovalCard(pendingCount: Int) -> some View {
         let pendingChallenge = approvalCenterModel.pendingChallenges.first
+        let uiMeta = pendingChallenge.flatMap { approvalCenterModel.metadata(for: $0.id) }
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "lock.shield.fill")
@@ -931,6 +932,15 @@ private struct MiniSupervisionHUDView: View {
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
                 }
                 Spacer()
+                if let badge = uiMeta?.executionTargetBadge {
+                    Text(badge)
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(ObsidianPalette.cyan)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(ObsidianPalette.cyan.opacity(0.14), in: Capsule())
+                        .lineLimit(1)
+                }
                 if pendingCount > 1 {
                     Text("+\(pendingCount - 1) queued")
                         .font(.system(size: 9, weight: .bold, design: .monospaced))
@@ -952,7 +962,7 @@ private struct MiniSupervisionHUDView: View {
                     .padding(.vertical, 6)
                     .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Button {
                         Task { await approvalCenterModel.decline(challengeID: challenge.id) }
                     } label: {
@@ -973,14 +983,34 @@ private struct MiniSupervisionHUDView: View {
 
                     Spacer()
 
-                    Button {
-                        Task { await approvalCenterModel.approve(challengeID: challenge.id) }
-                    } label: {
-                        Label("Approve", systemImage: "checkmark")
-                            .font(.system(size: 11, weight: .semibold))
+                    if uiMeta?.addToAllowlistAction != nil {
+                        Button {
+                            Task { await approvalCenterModel.approve(challengeID: challenge.id) }
+                        } label: {
+                            Text("Allow Once")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .buttonStyle(.obsidian(tint: ObsidianPalette.amber, compact: true))
+                        .help("Approve this single action without adding to allowlist")
+
+                        Button {
+                            Task { await approvalCenterModel.approveAndAddToAllowlist(challengeID: challenge.id) }
+                        } label: {
+                            Text("Allow & Add")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .buttonStyle(.obsidian(tint: ObsidianPalette.emerald, prominent: true, compact: true))
+                        .help("Approve and add this app to Sherman St's Allowlist")
+                    } else {
+                        Button {
+                            Task { await approvalCenterModel.approve(challengeID: challenge.id) }
+                        } label: {
+                            Label("Approve", systemImage: "checkmark")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .buttonStyle(.obsidian(tint: ObsidianPalette.emerald, prominent: true, compact: true))
+                        .help("Approve this operation locally")
                     }
-                    .buttonStyle(.obsidian(tint: ObsidianPalette.emerald, prominent: true, compact: true))
-                    .help("Approve this operation locally")
                 }
             }
         }
@@ -1118,7 +1148,7 @@ private struct MiniSupervisionHUDView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     } else {
                         VStack(spacing: 4) {
-                            Image(systemName: mode == .agentVM ? "desktopcomputer" : (mode == .virtualDisplay ? "rectangle.dashed.badge.record" : "macwindow"))
+                            Image(systemName: mode.sfSymbol)
                                 .font(.title3)
                                 .foregroundStyle(mode.modeAccentColor)
                             Text("Waiting for \(mode.displayName) frame…")
@@ -1499,7 +1529,7 @@ private struct MiniSupervisionHUDView: View {
                 Circle()
                     .fill((localMCP || tunnel) ? ObsidianPalette.cyan.opacity(0.16) : Color.white.opacity(0.06))
                     .frame(width: 34, height: 34)
-                Image(systemName: mode == .agentVM ? "desktopcomputer" : (mode == .virtualDisplay ? "rectangle.dashed.badge.record" : "macwindow"))
+                Image(systemName: mode.sfSymbol)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(mode.modeAccentColor)
             }

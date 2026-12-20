@@ -23,6 +23,8 @@ struct ShermanStApp: App {
     private let benchStore: PromptTestBenchStore
     private let taskCompletionMonitor: TaskCompletionMonitor
     private let virtualDisplayManager: VirtualDisplayManager
+    private let sshConnectionManager: SSHGuestConnectionManager
+    private let sshDiscoveryService: SSHNetworkDiscoveryService
     #if arch(arm64)
     private let agentVMManager: AgentVMManager
     #endif
@@ -467,7 +469,12 @@ struct ShermanStApp: App {
             )
         }
         let virtualDisplay = VirtualDisplayManager(activityLog: log)
+        virtualDisplay.attachAuthority(authority)
         virtualDisplayManager = virtualDisplay
+        let sshManager = SSHGuestConnectionManager(authority: authority, activityLog: log)
+        sshConnectionManager = sshManager
+        let discoveryService = SSHNetworkDiscoveryService()
+        sshDiscoveryService = discoveryService
         let hud = SupervisionHUDController(authority: authority, activityLog: log)
         hudController = hud
         let notificationCoordinator = ApprovalNotificationCoordinator()
@@ -486,6 +493,8 @@ struct ShermanStApp: App {
             hudController: hud,
             virtualDisplayManager: virtualDisplay,
             agentVMManager: vmManager,
+            sshConnectionManager: sshManager,
+            telemetryModel: telemetry,
             themeStore: theme
         )
         floatingController = floating
@@ -501,7 +510,8 @@ struct ShermanStApp: App {
             telemetryModel: telemetry,
             projectWorkspaceManager: workspaceMgr,
             taskCompletionMonitor: completionMonitor,
-            agentVMManager: vmManager
+            agentVMManager: vmManager,
+            sshConnectionManager: sshManager
         )
         #else
         let floating = FloatingViewportWindowController(
@@ -509,6 +519,8 @@ struct ShermanStApp: App {
             liveTerminalModel: terminalModel,
             hudController: hud,
             virtualDisplayManager: virtualDisplay,
+            sshConnectionManager: sshManager,
+            telemetryModel: telemetry,
             themeStore: theme
         )
         floatingController = floating
@@ -523,9 +535,17 @@ struct ShermanStApp: App {
             virtualDisplayManager: virtualDisplay,
             telemetryModel: telemetry,
             projectWorkspaceManager: workspaceMgr,
-            taskCompletionMonitor: completionMonitor
+            taskCompletionMonitor: completionMonitor,
+            sshConnectionManager: sshManager
         )
         #endif
+
+        hud.onEmergencyKillSwitch = {
+            Task {
+                await dispatcher.cancelActiveTargetOperations(reason: "kill-switch")
+            }
+            authority.retireCurrentTargetRoot(invalidatePendingApprovals: true)
+        }
 
         toolDispatcher = dispatcher
         let connManager = ControlPlaneConnectionManager(
@@ -634,7 +654,8 @@ struct ShermanStApp: App {
             projectWorkspaceManager: workspaceMgr,
             taskCompletionMonitor: completionMonitor,
             hudController: hud,
-            agentVMManager: vmManager
+            agentVMManager: vmManager,
+            sshConnectionManager: sshManager
         )
         #else
         settingsController = SettingsWindowController(
@@ -645,7 +666,8 @@ struct ShermanStApp: App {
             floatingController: floating,
             projectWorkspaceManager: workspaceMgr,
             taskCompletionMonitor: completionMonitor,
-            hudController: hud
+            hudController: hud,
+            sshConnectionManager: sshManager
         )
         #endif
         docsController = DocumentationWindowController()
@@ -743,6 +765,8 @@ struct ShermanStApp: App {
                 readinessModel: readinessModel,
                 desktopStore: desktopStore,
                 benchStore: benchStore,
+                sshConnectionManager: sshConnectionManager,
+                sshDiscoveryService: sshDiscoveryService,
                 onToggleTakeover: { toggleHumanTakeover() }
             )
             .frame(minWidth: 960, minHeight: 620)
@@ -752,6 +776,8 @@ struct ShermanStApp: App {
                 miniHUDHotkeyService.shutdown()
                 virtualDisplayManager.stopSynchronouslyOnAppTermination()
                 agentVMManager.stopSynchronouslyOnAppTermination()
+                sshDiscoveryService.stopBonjourBrowse()
+                Task { await sshConnectionManager.disconnect() }
                 connectionManager.stopHTTPMCP()
                 connectionManager.stopLocalMCP()
             }
@@ -779,6 +805,8 @@ struct ShermanStApp: App {
                 readinessModel: readinessModel,
                 desktopStore: desktopStore,
                 benchStore: benchStore,
+                sshConnectionManager: sshConnectionManager,
+                sshDiscoveryService: sshDiscoveryService,
                 onToggleTakeover: { toggleHumanTakeover() }
             )
             .frame(minWidth: 960, minHeight: 620)
@@ -787,6 +815,8 @@ struct ShermanStApp: App {
                 miniHUDController.hide()
                 miniHUDHotkeyService.shutdown()
                 virtualDisplayManager.stopSynchronouslyOnAppTermination()
+                sshDiscoveryService.stopBonjourBrowse()
+                Task { await sshConnectionManager.disconnect() }
                 connectionManager.stopHTTPMCP()
                 connectionManager.stopLocalMCP()
             }
@@ -1163,6 +1193,8 @@ private struct ShermanStRootView: View {
     @ObservedObject var readinessModel: StartupReadinessModel
     @ObservedObject var desktopStore: ObsidianDesktopStore
     @ObservedObject var benchStore: PromptTestBenchStore
+    @ObservedObject var sshConnectionManager: SSHGuestConnectionManager
+    let sshDiscoveryService: SSHNetworkDiscoveryService
     let onToggleTakeover: () -> Void
 
     @StateObject private var approvalPresentation = RootApprovalPresentationState()
@@ -1220,6 +1252,7 @@ private struct ShermanStRootView: View {
                 readinessModel: readinessModel,
                 desktopStore: desktopStore,
                 benchStore: benchStore,
+                sshConnectionManager: sshConnectionManager,
                 openApprovalsTab: {
                     if layoutStore.canvasMode == .obsidianDesktop {
                         _ = desktopStore.openOrFocusApp(.approvals)
@@ -1259,6 +1292,7 @@ private struct ShermanStRootView: View {
                 readinessModel: readinessModel,
                 desktopStore: desktopStore,
                 benchStore: benchStore,
+                sshConnectionManager: sshConnectionManager,
                 openApprovalsTab: {
                     if layoutStore.canvasMode == .obsidianDesktop {
                         _ = desktopStore.openOrFocusApp(.approvals)
@@ -1340,6 +1374,18 @@ private struct ShermanStRootView: View {
                 }
             )
         }
+        .sheet(isPresented: $sshConnectionManager.isOnboardingSheetPresented) {
+            SSHOnboardingSheetView(
+                connectionManager: sshConnectionManager,
+                discoveryService: sshDiscoveryService,
+                policyStore: SupervisedGUIPolicyStore.shared,
+                themeStore: themeStore,
+                editingProfile: sshConnectionManager.editingProfileForOnboarding,
+                onDismiss: {
+                    sshConnectionManager.isOnboardingSheetPresented = false
+                }
+            )
+        }
         .sheet(item: activeApprovalSheetBinding) { challenge in
             ZStack {
                 if themeStore.showsTechnicalDotGrid {
@@ -1355,11 +1401,16 @@ private struct ShermanStRootView: View {
                                 .background(ObsidianPalette.amber.opacity(0.20), in: Capsule())
                                 .overlay(Capsule().stroke(ObsidianPalette.amber.opacity(0.45), lineWidth: 1))
                         }
+                        let challengeMeta = approvalCenterModel.metadata(for: challenge.id)
                         ApprovalPromptView(
                             challenge: challenge,
+                            metadata: challengeMeta,
                             onApprove: {
                                 Task { await approvalCenterModel.approve(challengeID: challenge.id) }
                             },
+                            onApproveAndAddToAllowlist: challengeMeta?.addToAllowlistAction != nil ? {
+                                Task { await approvalCenterModel.approveAndAddToAllowlist(challengeID: challenge.id) }
+                            } : nil,
                             onDecline: {
                                 Task { await approvalCenterModel.decline(challengeID: challenge.id) }
                             }

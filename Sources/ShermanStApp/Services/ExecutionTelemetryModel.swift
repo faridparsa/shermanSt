@@ -26,6 +26,7 @@ struct ExecutionTimelineStep: Identifiable, Equatable, Sendable {
     let mode: ExecutionTargetMode
     let clickPoint: CGPoint?
     let logicalDisplaySize: CGSize?
+    var executionContext: ExecutionContextMetadata? = nil
 
     func toExportDictionary() -> [String: Any] {
         var dict: [String: Any] = [
@@ -37,6 +38,9 @@ struct ExecutionTimelineStep: Identifiable, Equatable, Sendable {
             "mode": mode.rawValue,
             "status": status.rawValue
         ]
+        if let executionContext {
+            dict["execution_context"] = executionContext.asJSONDictionary()
+        }
         if let durationMs {
             dict["duration_ms"] = (durationMs * 100).rounded() / 100
         }
@@ -135,7 +139,8 @@ final class ExecutionTelemetryModel: ObservableObject {
         transportLabel: String = "Local MCP",
         requestArgumentsJSON: String? = nil,
         clickPoint: CGPoint? = nil,
-        logicalDisplaySize: CGSize? = nil
+        logicalDisplaySize: CGSize? = nil,
+        executionContext: ExecutionContextMetadata? = nil
     ) -> UUID {
         if inspectedRunTitle != nil {
             exitRunInspection()
@@ -155,7 +160,8 @@ final class ExecutionTelemetryModel: ObservableObject {
             durationMs: nil,
             mode: mode,
             clickPoint: clickPoint,
-            logicalDisplaySize: logicalDisplaySize
+            logicalDisplaySize: logicalDisplaySize,
+            executionContext: executionContext
         )
         steps.insert(step, at: 0)
         if steps.count > Self.maximumSteps {
@@ -201,10 +207,14 @@ final class ExecutionTelemetryModel: ObservableObject {
         status: ExecutionStepStatus,
         durationMs: Double? = nil,
         responseSummary: String? = nil,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        executionContext: ExecutionContextMetadata? = nil
     ) {
         guard let idx = steps.firstIndex(where: { $0.id == id }) else { return }
         steps[idx].status = status
+        if let executionContext {
+            steps[idx].executionContext = executionContext
+        }
         if let durationMs {
             steps[idx].durationMs = durationMs
             latestMCPLatencyMs = durationMs

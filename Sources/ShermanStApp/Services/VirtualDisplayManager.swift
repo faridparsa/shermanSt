@@ -36,6 +36,7 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
 
     private let policyStore: SupervisedGUIPolicyStore
     private let activityLog: LocalActivityLog
+    private var authority: CanonicalCommitAuthority?
     private let streamQueue = DispatchQueue(label: "ShermanSt.VirtualDisplay.SCStream", qos: .userInteractive)
 
     private var retainedVirtualDisplay: AnyObject?
@@ -45,11 +46,17 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
 
     init(
         policyStore: SupervisedGUIPolicyStore = .shared,
-        activityLog: LocalActivityLog = LocalActivityLog()
+        activityLog: LocalActivityLog = LocalActivityLog(),
+        authority: CanonicalCommitAuthority? = nil
     ) {
         self.policyStore = policyStore
         self.activityLog = activityLog
+        self.authority = authority
         super.init()
+    }
+
+    func attachAuthority(_ authority: CanonicalCommitAuthority) {
+        self.authority = authority
     }
 
     var isReady: Bool {
@@ -91,6 +98,9 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
 
             try await startLiveSCStream(for: created.displayID)
             virtualBounds = CGDisplayBounds(created.displayID)
+            _ = authority?.bumpDisplayGeneration(
+                dimensions: ExecutionDisplaySize(width: Int(virtualBounds.width), height: Int(virtualBounds.height))
+            )
             state = .active
             let sideLabel: String = {
                 if virtualBounds.origin.x < 0 { return "Left" }
@@ -131,6 +141,7 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
         state = .inactive
         statusDetail = "Virtual extended display is off."
         if wasActive, let previousDisplayID {
+            _ = authority?.bumpDisplayGeneration(dimensions: nil)
             activityLog.record(
                 transport: .localUI,
                 operation: "virtual_display.stop",
@@ -544,7 +555,9 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
             displayID: Int(displayID),
             maxWidth: maxWidth,
             format: format,
-            sensitivePolicy: policyStore.currentSensitivePolicy()
+            sensitivePolicy: policyStore.currentSensitivePolicy(),
+            allowedBundleIdentifiers: AppAllowlistStore.shared.allowedBundleIdentifiers(),
+            redactNonAllowlistedApps: policyStore.redactNonAllowlistedAppsInScreenshots
         )
     }
 
@@ -685,6 +698,8 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
             return nil
         }
         let sensitivePolicy = policyStore.currentSensitivePolicy()
+        let redactNonAllowed = policyStore.redactNonAllowlistedAppsInScreenshots
+        let allowedSet = Set(AppAllowlistStore.shared.allowedBundleIdentifiers().map { $0.lowercased() })
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let ownBundle = Bundle.main.bundleIdentifier?.lowercased()
         let excludedWindows = content.windows.filter { window in
@@ -695,7 +710,16 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
             if AntiSelfApprovalEvaluator.protectedSystemBundleIdentifiers.contains(bundle) { return true }
             if sensitivePolicy.denylistedBundleIdentifiers.contains(bundle) { return true }
             let title = (window.title ?? "").lowercased()
-            return !title.isEmpty && sensitivePolicy.sensitiveTitleKeywords.contains(where: { title.contains($0) })
+            if !title.isEmpty && sensitivePolicy.sensitiveTitleKeywords.contains(where: { title.contains($0) }) {
+                return true
+            }
+            if redactNonAllowed && !bundle.isEmpty &&
+                bundle != "com.apple.dock" &&
+                bundle != "com.apple.windowmanager" &&
+                !allowedSet.contains(bundle) {
+                return true
+            }
+            return false
         }
         return SCContentFilter(display: display, excludingWindows: excludedWindows)
     }

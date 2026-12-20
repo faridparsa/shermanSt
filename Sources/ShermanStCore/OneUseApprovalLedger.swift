@@ -11,6 +11,7 @@ public enum ApprovalBinding: Equatable, Sendable {
     case supervisedGUISession(durationSeconds: Int, triggerSummary: String, requestFingerprint: String)
     case supervisedTerminalSession(durationSeconds: Int, triggerSummary: String, requestFingerprint: String)
     case guiAction(action: String, targetSummary: String, requestFingerprint: String)
+    case bridgeTransfer(direction: String, sourceSHA256: String, sourceSize: UInt64, targetID: String, targetPath: String, purpose: String)
 
     /// Stable fingerprint tying the displayed approval binding to the exact
     /// immutable operation intent. Secret-disclosure fields are length-prefixed
@@ -38,6 +39,15 @@ public enum ApprovalBinding: Equatable, Sendable {
             return fingerprint
         case let .guiAction(_, _, fingerprint):
             return fingerprint
+        case let .bridgeTransfer(direction, sourceSHA256, sourceSize, targetID, targetPath, purpose):
+            var encoded = Data()
+            for value in [direction, sourceSHA256, String(sourceSize), targetID, targetPath, purpose] {
+                let bytes = Array(value.utf8)
+                var length = UInt64(bytes.count).bigEndian
+                withUnsafeBytes(of: &length) { encoded.append(contentsOf: $0) }
+                encoded.append(contentsOf: bytes)
+            }
+            return SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
         }
     }
 }
@@ -138,6 +148,12 @@ public actor OneUseApprovalLedger {
             return requiredDuration == bindingDuration && requiredDuration > 0
         case (.guiAction, .guiAction):
             return true
+        case let (.bridgeTransfer(reqDirection, reqTargetID, reqTargetPath, reqPurpose),
+                  .bridgeTransfer(bindDirection, _, _, bindTargetID, bindTargetPath, bindPurpose)):
+            return reqDirection == bindDirection &&
+                reqTargetID == bindTargetID &&
+                reqTargetPath == bindTargetPath &&
+                reqPurpose == bindPurpose
         default:
             return false
         }
@@ -170,6 +186,16 @@ public actor OneUseApprovalLedger {
             return !action.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
                 !targetSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
                 !fingerprint.isEmpty
+        case let .bridgeTransfer(direction, sourceSHA256, _, targetID, targetPath, purpose):
+            let validDirection = (direction == "push" || direction == "pull")
+            let normalizedSHA = sourceSHA256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let validSHA = normalizedSHA.count == 64 &&
+                normalizedSHA.unicodeScalars.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+            return validDirection &&
+                validSHA &&
+                !targetID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                !targetPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                !purpose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
     }
 }

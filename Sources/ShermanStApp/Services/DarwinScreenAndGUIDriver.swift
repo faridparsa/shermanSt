@@ -23,6 +23,56 @@ struct WindowInspectionResult: Sendable {
     let antiSelfApprovalBlockReason: String?
     let sensitiveAppReason: String?
     let targetDescription: String
+
+    /// Effective target inspected for the pending action (`hitTarget` for mouse points,
+    /// `frontmostTarget` for keyboard events).
+    var effectiveTarget: AntiSelfApprovalTarget? {
+        hitTarget ?? frontmostTarget
+    }
+
+    var effectiveBundleIdentifier: String? {
+        effectiveTarget?.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var effectiveAppName: String? {
+        effectiveTarget?.processName?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Evaluates whether an already-open window belongs to an application outside
+    /// `AppAllowlistStore` (`I_13`). System desktop/Dock/background helpers without
+    /// a regular bundle identifier are left exempt unless they identify an app bundle.
+    func nonAllowlistedReason(
+        using allowlist: AppAllowlistStore,
+        ownBundleIdentifier: String? = Bundle.main.bundleIdentifier
+    ) -> String? {
+        guard let target = effectiveTarget,
+              let rawBundle = target.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawBundle.isEmpty else {
+            return nil
+        }
+        let lowered = rawBundle.lowercased()
+        if let ownLower = ownBundleIdentifier?.lowercased(), lowered == ownLower {
+            return nil
+        }
+        if Self.nonEscalatedSystemBundles.contains(lowered) {
+            return nil
+        }
+        if allowlist.isAllowed(bundleIdentifier: rawBundle) {
+            return nil
+        }
+        let displayName = target.processName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = (displayName?.isEmpty == false) ? "\(displayName!) (\(rawBundle))" : rawBundle
+        return "Target app '\(label)' is not on Allowed Apps allowlist and requires per-action approval."
+    }
+
+    private static let nonEscalatedSystemBundles: Set<String> = [
+        "com.apple.dock",
+        "com.apple.windowmanager",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.systemuiserver",
+        "com.apple.spotlight"
+    ]
 }
 
 enum DarwinScreenAndGUIDriver {
@@ -173,7 +223,9 @@ enum DarwinScreenAndGUIDriver {
         displayID: Int?,
         maxWidth: Int,
         format: String,
-        sensitivePolicy: SupervisedGUISensitiveAppPolicy
+        sensitivePolicy: SupervisedGUISensitiveAppPolicy,
+        allowedBundleIdentifiers: [String] = [],
+        redactNonAllowlistedApps: Bool = false
     ) async -> Result<ScreenCaptureOutput, NSError> {
         guard hasScreenRecordingPermission else {
             return .failure(NSError(
@@ -201,6 +253,7 @@ enum DarwinScreenAndGUIDriver {
 
             let ownPID = ProcessInfo.processInfo.processIdentifier
             let ownBundle = Bundle.main.bundleIdentifier?.lowercased()
+            let allowedSet = Set(allowedBundleIdentifiers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
             let excludedWindows = content.windows.filter { window in
                 guard let app = window.owningApplication else { return false }
                 if app.processID == ownPID {
@@ -218,6 +271,12 @@ enum DarwinScreenAndGUIDriver {
                 }
                 let title = (window.title ?? "").lowercased()
                 if !title.isEmpty && sensitivePolicy.sensitiveTitleKeywords.contains(where: { title.contains($0) }) {
+                    return true
+                }
+                if redactNonAllowlistedApps && !bundle.isEmpty &&
+                    bundle != "com.apple.dock" &&
+                    bundle != "com.apple.windowmanager" &&
+                    !allowedSet.contains(bundle) {
                     return true
                 }
                 return false
@@ -376,47 +435,87 @@ enum DarwinScreenAndGUIDriver {
             return "Accessibility permission is not granted for Sherman St. Open System Settings → Privacy & Security → Accessibility and enable Sherman St."
         }
         let source = CGEventSource(stateID: .hidSystemState)
-        for char in text {
-            if char == "\n" || char == "\r" || char == "\r\n" {
-                guard let down = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: true),
-                      let up = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: false) else {
-                    return "Unable to construct Return key event."
+        if text.count > 200 {
+            let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            for (lineIndex, line) in lines.enumerated() {
+                if !line.isEmpty {
+                    let utf16 = Array(line.utf16)
+                    var offset = 0
+                    let batchSize = 20
+                    while offset < utf16.count {
+                        let end = min(offset + batchSize, utf16.count)
+                        var slice = Array(utf16[offset..<end])
+                        guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                              let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
+                            return "Unable to construct keyboard text event."
+                        }
+                        down.flags = []
+                        up.flags = []
+                        down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+                        up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+                        down.post(tap: .cghidEventTap)
+                        usleep(1_000)
+                        up.post(tap: .cghidEventTap)
+                        usleep(2_000)
+                        offset = end
+                    }
+                }
+                if lineIndex < lines.count - 1 {
+                    guard let down = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: true),
+                          let up = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: false) else {
+                        return "Unable to construct Return key event."
+                    }
+                    down.flags = []
+                    up.flags = []
+                    down.post(tap: .cghidEventTap)
+                    usleep(1_000)
+                    up.post(tap: .cghidEventTap)
+                    usleep(2_000)
+                }
+            }
+        } else {
+            for char in text {
+                if char == "\n" || char == "\r" || char == "\r\n" {
+                    guard let down = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: true),
+                          let up = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: false) else {
+                        return "Unable to construct Return key event."
+                    }
+                    down.flags = []
+                    up.flags = []
+                    down.post(tap: .cghidEventTap)
+                    usleep(4_000)
+                    up.post(tap: .cghidEventTap)
+                    usleep(6_000)
+                    continue
+                }
+                if char == "\t" {
+                    guard let down = CGEvent(keyboardEventSource: source, virtualKey: 48, keyDown: true),
+                          let up = CGEvent(keyboardEventSource: source, virtualKey: 48, keyDown: false) else {
+                        return "Unable to construct Tab key event."
+                    }
+                    down.flags = []
+                    up.flags = []
+                    down.post(tap: .cghidEventTap)
+                    usleep(4_000)
+                    up.post(tap: .cghidEventTap)
+                    usleep(6_000)
+                    continue
+                }
+                var units = Array(String(char).utf16)
+                guard !units.isEmpty else { continue }
+                guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                      let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
+                    return "Unable to construct keyboard text event."
                 }
                 down.flags = []
                 up.flags = []
+                down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+                up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
                 down.post(tap: .cghidEventTap)
                 usleep(4_000)
                 up.post(tap: .cghidEventTap)
                 usleep(6_000)
-                continue
             }
-            if char == "\t" {
-                guard let down = CGEvent(keyboardEventSource: source, virtualKey: 48, keyDown: true),
-                      let up = CGEvent(keyboardEventSource: source, virtualKey: 48, keyDown: false) else {
-                    return "Unable to construct Tab key event."
-                }
-                down.flags = []
-                up.flags = []
-                down.post(tap: .cghidEventTap)
-                usleep(4_000)
-                up.post(tap: .cghidEventTap)
-                usleep(6_000)
-                continue
-            }
-            var units = Array(String(char).utf16)
-            guard !units.isEmpty else { continue }
-            guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
-                return "Unable to construct keyboard text event."
-            }
-            down.flags = []
-            up.flags = []
-            down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
-            up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
-            down.post(tap: .cghidEventTap)
-            usleep(4_000)
-            up.post(tap: .cghidEventTap)
-            usleep(6_000)
         }
         if pressEnter {
             guard let down = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: true),
@@ -517,7 +616,10 @@ enum DarwinScreenAndGUIDriver {
             "f5": 96, "f6": 97, "f7": 98, "f3": 99, "f8": 100, "f9": 101,
             "f11": 103, "f13": 105, "f16": 106, "f14": 107, "f10": 109, "f12": 111, "f15": 113,
             "home": 115, "pageup": 116, "f4": 118, "end": 119, "f2": 120, "pagedown": 121, "f1": 122,
-            "left": 123, "right": 124, "down": 125, "up": 126
+            "left": 123, "arrowleft": 123, "leftarrow": 123,
+            "right": 124, "arrowright": 124, "rightarrow": 124,
+            "down": 125, "arrowdown": 125, "downarrow": 125,
+            "up": 126, "arrowup": 126, "uparrow": 126
         ]
         return table[key]
     }

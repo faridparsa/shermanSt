@@ -218,6 +218,7 @@ struct ProjectsAndFilesModuleView: View {
     #if arch(arm64)
     var agentVMManager: AgentVMManager? = nil
     #endif
+    var sshConnectionManager: SSHGuestConnectionManager? = nil
     var onSelectRunForWorkspace: ((ShermanRun) -> Void)? = nil
     var onOpenRunReviewPair: ((ShermanProject, ShermanRun) -> Void)? = nil
     var onOpenRunReplay: ((ShermanProject, ShermanRun) -> Void)? = nil
@@ -427,6 +428,28 @@ struct ProjectsAndFilesModuleView: View {
                             }
                         }
                         #endif
+                        if let sshConnectionManager, !sshConnectionManager.profiles.isEmpty {
+                            items.append(.divider(id: "proj.divSSHPinned"))
+                            items.append(.section(id: "proj.secSSHPinned", title: "Pinned Remote SSH Target"))
+                            items.append(.action(
+                                id: "proj.ssh.none",
+                                title: "None (Global Selected Target)",
+                                isChecked: workspaceManager.activeProject.pinnedTargetID == nil
+                            ) {
+                                workspaceManager.setPinnedTarget(projectID: workspaceManager.activeProject.id, targetID: nil)
+                            })
+                            for profile in sshConnectionManager.profiles {
+                                items.append(.action(
+                                    id: "proj.ssh.\(profile.id)",
+                                    title: "\(profile.alias) (\(profile.userAtHost))",
+                                    symbol: "network",
+                                    isChecked: workspaceManager.activeProject.pinnedTargetID == profile.id
+                                ) {
+                                    workspaceManager.setPinnedTarget(projectID: workspaceManager.activeProject.id, targetID: profile.id)
+                                    Task { await sshConnectionManager.selectProfile(id: profile.id) }
+                                })
+                            }
+                        }
                         if workspaceManager.canTrashProject(workspaceManager.activeProject) {
                             items.append(.divider(id: "proj.divTrash"))
                             items.append(.action(id: "proj.trash", title: "Move Project to Trash", symbol: "trash", isDestructive: true) {
@@ -464,6 +487,28 @@ struct ProjectsAndFilesModuleView: View {
                         .help("This project automatically selects VM '\(pinnedVM.name)' (\(pinnedVM.osVersionLabel)).")
                     }
                     #endif
+
+                    if let sshConnectionManager,
+                       let pinnedSSHID = workspaceManager.activeProject.pinnedTargetID,
+                       let pinnedProfile = sshConnectionManager.profiles.first(where: { $0.id == pinnedSSHID }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 8))
+                                .foregroundStyle(ObsidianPalette.emerald)
+                            Image(systemName: "network")
+                                .font(.system(size: 9))
+                                .foregroundStyle(ObsidianPalette.emerald)
+                            Text(pinnedProfile.alias)
+                                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(ObsidianPalette.emerald.opacity(0.10), in: Capsule())
+                        .overlay(Capsule().strokeBorder(ObsidianPalette.emerald.opacity(0.32), lineWidth: 1))
+                        .help("This project automatically pins Remote SSH target '\(pinnedProfile.alias)' (\(pinnedProfile.userAtHost)).")
+                    }
 
                     ObsidianActionButton(title: "New Project", symbol: "plus", tint: ObsidianPalette.cyan, compact: true) {
                         withAnimation(.easeInOut(duration: 0.15)) {
@@ -1405,6 +1450,15 @@ struct ProjectsAndFilesModuleView: View {
         items.append(.action(id: "ent.finder.\(entry.relativePath)", title: "Reveal in Finder", symbol: "folder") {
             workspaceManager.revealInFinder(relativePath: entry.relativePath)
         })
+        if entry.kind == .file, let sshConnectionManager, sshConnectionManager.isConnected {
+            items.append(.action(id: "ent.pushSSH.\(entry.relativePath)", title: "Send to \(sshConnectionManager.selectedProfile?.alias ?? "Remote SSH")", symbol: "paperplane.fill", tint: ObsidianPalette.emerald) {
+                let sourceURL = workspaceManager.workspaceRootURL.appendingPathComponent(entry.relativePath)
+                let destName = URL(fileURLWithPath: entry.relativePath).lastPathComponent
+                Task {
+                    _ = try? await sshConnectionManager.pushFileFromUI(localURL: sourceURL, targetRelativePath: destName)
+                }
+            })
+        }
         items.append(.divider(id: "ent.div.\(entry.relativePath)"))
         items.append(.action(id: "ent.trash.\(entry.relativePath)", title: "Move to Trash", symbol: "trash", isDestructive: true) {
             workspaceManager.moveManagedEntryToTrash(relativePath: entry.relativePath)

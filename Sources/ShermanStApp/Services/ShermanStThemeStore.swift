@@ -134,6 +134,7 @@ extension ExecutionTargetMode {
         case .hostMac: return ObsidianPalette.amber
         case .virtualDisplay: return ObsidianPalette.teal
         case .agentVM: return ObsidianPalette.cyan
+        case .remoteSSH: return ObsidianPalette.emerald
         }
     }
 }

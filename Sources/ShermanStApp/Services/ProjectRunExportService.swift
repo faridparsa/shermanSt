@@ -1131,12 +1131,23 @@ enum ProjectRunExportService {
 
             if !payload.steps.isEmpty {
                 lines.append("### Execution Trace")
-                lines.append("| # | Operation | Status | Target | Duration |")
-                lines.append("| ---: | :--- | :--- | :--- | ---: |")
+                lines.append("| # | Operation | Status | Target | Error / Context ID | Duration |")
+                lines.append("| ---: | :--- | :--- | :--- | :--- | ---: |")
                 for (i, step) in payload.steps.enumerated() {
                     let ms = step.durationMs.map { String(format: "%.1fms", $0) } ?? "-"
                     let targetEscaped = step.targetSummary.replacingOccurrences(of: "|", with: "\\|")
-                    lines.append("| \(i + 1) | `\(step.operation)` | `\(step.status.uppercased())` | \(targetEscaped) | \(ms) |")
+                    let upperStatus = step.status.uppercased()
+                    var noteParts: [String] = []
+                    if (upperStatus == "BLOCKED" || upperStatus == "FAILED"),
+                       let err = step.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !err.isEmpty {
+                        noteParts.append(err.replacingOccurrences(of: "|", with: "\\|").replacingOccurrences(of: "\n", with: " "))
+                    }
+                    if let ctxID = step.executionContext?.executionContextID, !ctxID.isEmpty {
+                        noteParts.append("ctx:`\(ctxID)`")
+                    }
+                    let notesCell = noteParts.isEmpty ? "-" : noteParts.joined(separator: " · ")
+                    lines.append("| \(i + 1) | `\(step.operation)` | `\(upperStatus)` | \(targetEscaped) | \(notesCell) | \(ms) |")
                 }
                 lines.append("")
             }

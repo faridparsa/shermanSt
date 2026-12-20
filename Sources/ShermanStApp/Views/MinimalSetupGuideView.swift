@@ -381,6 +381,7 @@ struct MinimalSetupGuideView: View {
         case .hostMac: return "Direct supervision on your main desktop."
         case .virtualDisplay: return "Private 1920×1080 display with <6ms cursor snap-back."
         case .agentVM: return "Isolated macOS or ARM64 Linux sandbox."
+        case .remoteSSH: return "Hardened OpenSSH target (Raspberry Pi / Linux server)."
         }
     }
 

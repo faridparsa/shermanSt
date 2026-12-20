@@ -1,43 +1,87 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import CryptoKit
 import Darwin
 import Foundation
 import ScreenCaptureKit
 import ShermanStCore
 
 final class GuestVsockChannel: @unchecked Sendable {
-    private let fd: Int32
+    private let readFD: Int32
+    private let writeFD: Int32
     private let writeLock = NSLock()
+    private let stateLock = NSLock()
+    private var useV2Framing: Bool
 
-    init(fd: Int32) {
-        self.fd = fd
+    init(fd: Int32, defaultV2: Bool = false) {
+        self.readFD = fd
+        self.writeFD = fd
+        self.useV2Framing = defaultV2
     }
 
-    func readRequest() -> Result<AgentVMVsockRequest, AgentVMVsockFrameError> {
+    init(readFD: Int32, writeFD: Int32, defaultV2: Bool = true) {
+        self.readFD = readFD
+        self.writeFD = writeFD
+        self.useV2Framing = defaultV2
+    }
+
+    func readFrame() -> Result<AgentVMFrame, AgentVMVsockFrameError> {
         switch readExact(count: AgentVMVsockFrameCodec.headerByteCount) {
         case .failure(let error):
             return .failure(error)
         case .success(let header):
-            switch AgentVMVsockFrameCodec.payloadLength(fromHeader: header) {
+            switch AgentVMVsockFrameCodec.v2BodyLength(fromHeader: header) {
             case .failure(let error):
                 return .failure(error)
             case .success(let length):
                 switch readExact(count: length) {
                 case .failure(let error):
                     return .failure(error)
-                case .success(let payload):
-                    return AgentVMVsockFrameCodec.decodePayload(AgentVMVsockRequest.self, from: payload)
+                case .success(let body):
+                    if body.first != 0x7B {
+                        stateLock.lock()
+                        useV2Framing = true
+                        stateLock.unlock()
+                    }
+                    return AgentVMVsockFrameCodec.decodeV2Frame(fromBody: body, legacyDefaultKind: .rpcRequest)
                 }
             }
         }
     }
 
-    func sendResponse(_ response: AgentVMVsockResponse) -> Bool {
-        guard case .success(let frame) = AgentVMVsockFrameCodec.encodeFrame(response) else {
+    func sendResponse(_ response: AgentVMVsockResponse, streamID: UInt32 = 0) -> Bool {
+        stateLock.lock()
+        let v2 = useV2Framing
+        stateLock.unlock()
+        if v2 {
+            let kind: AgentVMFrameKind = (response.kind == .stdoutChunk || response.kind == .stderrChunk)
+                ? .rpcEvent
+                : .rpcResponse
+            guard case .success(let frame) = AgentVMVsockFrameCodec.encodeV2JSON(response, kind: kind, streamID: streamID) else {
+                return false
+            }
+            return writeAll(frame)
+        } else {
+            guard case .success(let frame) = AgentVMVsockFrameCodec.encodeFrame(response) else {
+                return false
+            }
+            return writeAll(frame)
+        }
+    }
+
+    func sendV2Frame(_ frame: AgentVMFrame) -> Bool {
+        guard case .success(let encoded) = AgentVMVsockFrameCodec.encodeV2Frame(frame) else {
             return false
         }
-        return writeAll(frame)
+        return writeAll(encoded)
+    }
+
+    func sendV2JSON<T: Encodable>(_ value: T, kind: AgentVMFrameKind, streamID: UInt32 = 0) -> Bool {
+        guard case .success(let encoded) = AgentVMVsockFrameCodec.encodeV2JSON(value, kind: kind, streamID: streamID) else {
+            return false
+        }
+        return writeAll(encoded)
     }
 
     private func readExact(count: Int) -> Result<Data, AgentVMVsockFrameError> {
@@ -48,7 +92,7 @@ final class GuestVsockChannel: @unchecked Sendable {
                 guard let base = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
                     return -1
                 }
-                return Darwin.read(fd, base.advanced(by: offset), count - offset)
+                return Darwin.read(readFD, base.advanced(by: offset), count - offset)
             }
             if bytesRead == 0 {
                 return .failure(.truncatedHeader)
@@ -72,7 +116,7 @@ final class GuestVsockChannel: @unchecked Sendable {
                 guard let base = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
                     return -1
                 }
-                return Darwin.write(fd, base.advanced(by: offset), total - offset)
+                return Darwin.write(writeFD, base.advanced(by: offset), total - offset)
             }
             if written < 0 {
                 if errno == EINTR { continue }
@@ -87,37 +131,345 @@ final class GuestVsockChannel: @unchecked Sendable {
     }
 }
 
+final class GuestAgentSessionState: @unchecked Sendable {
+    let pinnedFS: GuestPinnedRootFS
+    private let lock = NSLock()
+    private var currentWorkingDirectory: String
+    private var activeProcesses: [String: Process] = [:]
+
+    init(pinnedFS: GuestPinnedRootFS) {
+        self.pinnedFS = pinnedFS
+        self.currentWorkingDirectory = pinnedFS.rootPath
+    }
+
+    func cwd() -> String {
+        lock.lock(); defer { lock.unlock() }
+        return currentWorkingDirectory
+    }
+
+    func updateCWD(_ path: String) {
+        lock.lock()
+        currentWorkingDirectory = path
+        lock.unlock()
+    }
+
+    func registerProcess(_ process: Process, for operationID: String) {
+        lock.lock()
+        activeProcesses[operationID] = process
+        lock.unlock()
+    }
+
+    func unregisterProcess(for operationID: String) {
+        lock.lock()
+        activeProcesses.removeValue(forKey: operationID)
+        lock.unlock()
+    }
+
+    func cancelProcess(operationID: String) {
+        lock.lock()
+        let proc = activeProcesses[operationID]
+        lock.unlock()
+        guard let proc, proc.isRunning else { return }
+        let pid = proc.processIdentifier
+        if pid > 0 {
+            _ = Darwin.kill(-pid, SIGINT)
+            proc.terminate()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.35) {
+                if proc.isRunning {
+                    _ = Darwin.kill(-pid, SIGKILL)
+                    _ = Darwin.kill(pid, SIGKILL)
+                }
+            }
+        } else {
+            proc.terminate()
+        }
+    }
+}
+
 enum GuestAgentRuntime {
-    static func serve(fd: Int32) async {
-        let channel = GuestVsockChannel(fd: fd)
+    static func serve(
+        fd: Int32,
+        pinnedRootURL: URL = FileManager.default.homeDirectoryForCurrentUser,
+        emitHelloOnConnect: Bool = false
+    ) async {
+        let channel = GuestVsockChannel(fd: fd, defaultV2: emitHelloOnConnect)
+        await serve(channel: channel, pinnedRootURL: pinnedRootURL, emitHelloOnConnect: emitHelloOnConnect)
+    }
+
+    static func serveStdio(pinnedRootURL: URL) async {
+        let channel = GuestVsockChannel(readFD: STDIN_FILENO, writeFD: STDOUT_FILENO, defaultV2: true)
+        await serve(channel: channel, pinnedRootURL: pinnedRootURL, emitHelloOnConnect: true)
+    }
+
+    static func serve(
+        channel: GuestVsockChannel,
+        pinnedRootURL: URL,
+        emitHelloOnConnect: Bool
+    ) async {
+        guard let pinnedFS = try? GuestPinnedRootFS(rootURL: pinnedRootURL) else {
+            fputs("ShermanStGuestAgent failed to open pinned root at \(pinnedRootURL.path)\n", stderr)
+            return
+        }
+        let session = GuestAgentSessionState(pinnedFS: pinnedFS)
+        if emitHelloOnConnect {
+            let helloMeta = await buildHelloMetadata(session: session)
+            let helloEvent: [String: AgentVMJSONValue] = [
+                "kind": .string("hello"),
+                "ok": .bool(true),
+                "metadata": .object(helloMeta)
+            ]
+            _ = channel.sendV2JSON(helloEvent, kind: .rpcEvent, streamID: 0)
+        }
+
         while true {
-            let readResult = channel.readRequest()
+            let readResult = channel.readFrame()
             switch readResult {
             case .failure:
                 return
-            case .success(let request):
-                let response = await handle(request: request, channel: channel)
-                if !channel.sendResponse(response) {
-                    return
+            case .success(let frame):
+                switch frame.kind {
+                case .rpcCancel:
+                    if case .success(let cancelPayload) = AgentVMVsockFrameCodec.decodePayload(AgentVMCancelPayload.self, from: frame.payload) {
+                        session.cancelProcess(operationID: cancelPayload.operationID)
+                    }
+                case .fileChunk:
+                    if let ack = pinnedFS.receiveUploadChunk(streamID: frame.streamID, chunk: frame.payload) {
+                        _ = channel.sendV2JSON(ack, kind: .fileAck, streamID: frame.streamID)
+                    }
+                case .rpcRequest:
+                    guard case .success(let request) = AgentVMVsockFrameCodec.decodePayload(AgentVMVsockRequest.self, from: frame.payload) else {
+                        continue
+                    }
+                    let capturedStreamID = frame.streamID
+                    Task {
+                        let response = await handle(request: request, streamID: capturedStreamID, session: session, channel: channel)
+                        _ = channel.sendResponse(response, streamID: capturedStreamID)
+                    }
+                case .rpcResponse, .rpcEvent, .fileAck:
+                    continue
                 }
             }
         }
     }
 
-    static func handle(request: AgentVMVsockRequest, channel: GuestVsockChannel) async -> AgentVMVsockResponse {
+    static func buildHelloMetadata(session: GuestAgentSessionState) async -> [String: AgentVMJSONValue] {
+        let bounds = activeDisplayBounds().first?.bounds ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let axTrusted = AXIsProcessTrusted()
+        let screenOK = CGPreflightScreenCaptureAccess()
+        return [
+            "status": .string("ready"),
+            "protocol_version": .int(2),
+            "platform": .string("macos"),
+            "os": .string("macOS \(ProcessInfo.processInfo.operatingSystemVersionString)"),
+            "arch": .string("arm64"),
+            "hostname": .string(Host.current().localizedName ?? ProcessInfo.processInfo.hostName),
+            "pinned_root_realpath": .string(session.pinnedFS.rootPath),
+            "cwd": .string(session.cwd()),
+            "has_display": .bool(bounds.width > 0 && bounds.height > 0),
+            "accessibility_granted": .bool(axTrusted),
+            "screen_recording_granted": .bool(screenOK),
+            "logical_width": .int(Int(bounds.width)),
+            "logical_height": .int(Int(bounds.height)),
+            "guest_pid": .int(Int(ProcessInfo.processInfo.processIdentifier)),
+            "os_version": .string(ProcessInfo.processInfo.operatingSystemVersionString),
+            "capabilities": .object(
+                GuestCapabilities(
+                    terminal: true,
+                    files: true,
+                    screen: screenOK,
+                    gui: axTrusted,
+                    appOpen: true,
+                    clipboard: true
+                ).asVMJSONObject()
+            )
+        ]
+    }
+
+    static func handle(
+        request: AgentVMVsockRequest,
+        streamID: UInt32 = 0,
+        session: GuestAgentSessionState,
+        channel: GuestVsockChannel
+    ) async -> AgentVMVsockResponse {
         switch request.method {
-        case "ping", "status":
-            let bounds = activeDisplayBounds().first?.bounds ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
-            let meta: [String: AgentVMJSONValue] = [
-                "status": .string("ready"),
-                "accessibility_granted": .bool(AXIsProcessTrusted()),
-                "screen_recording_granted": .bool(CGPreflightScreenCaptureAccess()),
-                "logical_width": .int(Int(bounds.width)),
-                "logical_height": .int(Int(bounds.height)),
-                "guest_pid": .int(Int(ProcessInfo.processInfo.processIdentifier)),
-                "os_version": .string(ProcessInfo.processInfo.operatingSystemVersionString)
-            ]
+        case "ping", "status", "hello":
+            let meta = await buildHelloMetadata(session: session)
             return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: "ready", metadata: meta)
+
+        case "telemetry.snapshot":
+            let attrs = (try? FileManager.default.attributesOfFileSystem(forPath: session.pinnedFS.rootPath)) ?? [:]
+            let diskTotal = (attrs[.systemSize] as? NSNumber)?.intValue ?? 0
+            let diskFree = (attrs[.systemFreeSize] as? NSNumber)?.intValue ?? 0
+            let bounds = activeDisplayBounds().first?.bounds ?? .zero
+            let meta: [String: AgentVMJSONValue] = [
+                "os": .string(ProcessInfo.processInfo.operatingSystemVersionString),
+                "arch": .string("arm64"),
+                "hostname": .string(Host.current().localizedName ?? ProcessInfo.processInfo.hostName),
+                "cwd": .string(session.cwd()),
+                "pinned_root_realpath": .string(session.pinnedFS.rootPath),
+                "cpu_count": .int(ProcessInfo.processInfo.activeProcessorCount),
+                "mem_total_bytes": .int(Int(ProcessInfo.processInfo.physicalMemory)),
+                "disk_total_bytes": .int(diskTotal),
+                "disk_free_bytes": .int(diskFree),
+                "uptime_seconds": .double(ProcessInfo.processInfo.systemUptime),
+                "has_display": .bool(bounds.width > 0 && bounds.height > 0),
+                "logical_width": .int(Int(bounds.width)),
+                "logical_height": .int(Int(bounds.height))
+            ]
+            return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: "telemetry", metadata: meta)
+
+        case "file.list":
+            let relPath = request.arguments["path"]?.stringValue ?? "."
+            do {
+                let meta = try session.pinnedFS.listDirectory(relPath)
+                return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: "listed", metadata: meta)
+            } catch {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: error.localizedDescription)
+            }
+
+        case "file.read":
+            guard let relPath = request.arguments["path"]?.stringValue else {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "file.read requires path.")
+            }
+            do {
+                let res = try session.pinnedFS.readFile(relPath)
+                return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: res.base64, metadata: res.metadata)
+            } catch {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: error.localizedDescription)
+            }
+
+        case "file.write":
+            guard let relPath = request.arguments["path"]?.stringValue,
+                  let content = request.arguments["content"]?.stringValue else {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "file.write requires path and content.")
+            }
+            do {
+                let meta = try session.pinnedFS.writeFileAtomic(relPath, data: Data(content.utf8))
+                return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: "written", metadata: meta)
+            } catch {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: error.localizedDescription)
+            }
+
+        case "file.move_to_trash":
+            guard let relPath = request.arguments["path"]?.stringValue else {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "file.move_to_trash requires path.")
+            }
+            do {
+                let meta = try session.pinnedFS.moveToTrash(relPath)
+                return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: "trashed", metadata: meta)
+            } catch {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: error.localizedDescription)
+            }
+
+        case "file.permanent_delete":
+            return AgentVMVsockResponse(
+                id: request.id,
+                kind: .error,
+                ok: false,
+                errorMessage: ShermanStMCPCatalog.permanentDeleteDisabledMessage
+            )
+
+        case "bridge.begin_upload":
+            let transferID = request.arguments["transfer_id"]?.stringValue ?? request.id
+            let xStreamID = UInt32(max(1, request.arguments["stream_id"]?.intValue ?? Int(streamID)))
+            guard let targetPath = request.arguments["target_path"]?.stringValue,
+                  let expectedSize = request.arguments["expected_size"]?.intValue,
+                  expectedSize >= 0,
+                  let expectedSHA = request.arguments["expected_sha256"]?.stringValue,
+                  expectedSHA.count == 64 else {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "bridge.begin_upload requires target_path, expected_size, and 64-char sha256.")
+            }
+            do {
+                if let zeroByteAck = try session.pinnedFS.beginUpload(
+                    transferID: transferID,
+                    streamID: xStreamID,
+                    targetPath: targetPath,
+                    expectedSize: UInt64(expectedSize),
+                    expectedSHA256: expectedSHA
+                ) {
+                    _ = channel.sendV2JSON(zeroByteAck, kind: .fileAck, streamID: xStreamID)
+                    return AgentVMVsockResponse(
+                        id: request.id,
+                        kind: zeroByteAck.committed ? .result : .error,
+                        ok: zeroByteAck.committed,
+                        text: zeroByteAck.committed ? targetPath : nil,
+                        errorMessage: zeroByteAck.errorMessage,
+                        metadata: ["stream_id": .int(Int(xStreamID))]
+                    )
+                }
+                return AgentVMVsockResponse(
+                    id: request.id,
+                    kind: .result,
+                    ok: true,
+                    text: "ready",
+                    metadata: ["transfer_id": .string(transferID), "stream_id": .int(Int(xStreamID))]
+                )
+            } catch {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: error.localizedDescription)
+            }
+
+        case "bridge.begin_download":
+            let transferID = request.arguments["transfer_id"]?.stringValue ?? request.id
+            let xStreamID = UInt32(max(1, request.arguments["stream_id"]?.intValue ?? Int(streamID)))
+            guard let targetPath = request.arguments["target_path"]?.stringValue else {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "bridge.begin_download requires target_path.")
+            }
+            do {
+                let opened = try session.pinnedFS.openDownloadDescriptor(targetPath)
+                let fileFD = opened.fd
+                let totalSize = opened.totalBytes
+                DispatchQueue.global().async {
+                    var hasher = SHA256()
+                    var sent: UInt64 = 0
+                    var buf = [UInt8](repeating: 0, count: AgentVMVsockFrameCodec.maximumFileChunkBytes)
+                    defer { _ = Darwin.close(fileFD) }
+                    while true {
+                        let n = buf.withUnsafeMutableBytes { Darwin.read(fileFD, $0.baseAddress, AgentVMVsockFrameCodec.maximumFileChunkBytes) }
+                        if n < 0 {
+                            if errno == EINTR { continue }
+                            return
+                        }
+                        if n == 0 { break }
+                        let chunk = Data(buf.prefix(n))
+                        hasher.update(data: chunk)
+                        sent += UInt64(n)
+                        if !channel.sendV2Frame(AgentVMFrame(kind: .fileChunk, streamID: xStreamID, payload: chunk)) {
+                            return
+                        }
+                    }
+                    let finalSHA = Data(hasher.finalize()).map { String(format: "%02x", $0) }.joined()
+                    let ack = AgentVMFileAckPayload(
+                        transferID: transferID,
+                        streamID: xStreamID,
+                        ackedOffset: sent,
+                        totalBytes: totalSize,
+                        sha256: finalSHA,
+                        committed: true
+                    )
+                    _ = channel.sendV2JSON(ack, kind: .fileAck, streamID: xStreamID)
+                }
+                return AgentVMVsockResponse(
+                    id: request.id,
+                    kind: .result,
+                    ok: true,
+                    text: "streaming",
+                    metadata: ["transfer_id": .string(transferID), "stream_id": .int(Int(xStreamID)), "total_bytes": .int(Int(totalSize))]
+                )
+            } catch {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: error.localizedDescription)
+            }
+
+        case "gui.inspect_target":
+            let x = request.arguments["x"]?.doubleValue
+            let y = request.arguments["y"]?.doubleValue
+            let pt = (x != nil && y != nil) ? CGPoint(x: x!, y: y!) : nil
+            let inspected = await MainActor.run { inspectTargetMetadata(at: pt) }
+            return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: inspected.bundleIdentifier ?? inspected.processName ?? "", metadata: [
+                "bundle_identifier": .string(inspected.bundleIdentifier ?? ""),
+                "process_name": .string(inspected.processName ?? ""),
+                "window_title": .string(inspected.windowTitle ?? ""),
+                "pid": .int(Int(inspected.processIdentifier ?? 0))
+            ])
 
         case "screen.capture":
             let displayID = request.arguments["display_id"]?.intValue
@@ -203,11 +555,13 @@ enum GuestAgentRuntime {
             let forwardSSH = request.arguments["forward_ssh_auth_sock"]?.boolValue ?? false
             return await runTerminal(
                 requestID: request.id,
+                streamID: streamID,
                 command: command,
                 workingDirectory: workingDirectory,
                 timeoutSeconds: timeoutSeconds,
                 loadUserZshStartupFiles: loadStartup,
                 forwardSSHAuthSock: forwardSSH,
+                session: session,
                 channel: channel
             )
 
@@ -221,7 +575,42 @@ enum GuestAgentRuntime {
         }
     }
 
-    // MARK: - Guest Anti-Self-Approval Inspection
+    // MARK: - Guest Anti-Self-Approval & Target Inspection
+
+    @MainActor
+    private static func inspectTargetMetadata(at point: CGPoint?) -> AntiSelfApprovalTarget {
+        if let point,
+           let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+            for info in windowList {
+                if let layer = info[kCGWindowLayer as String] as? Int, layer < 0 { continue }
+                if let alpha = info[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { continue }
+                guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                      let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                      bounds.contains(point) else {
+                    continue
+                }
+                let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+                let ownerName = info[kCGWindowOwnerName as String] as? String
+                let windowTitle = info[kCGWindowName as String] as? String
+                let bundleID = pid.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
+                return AntiSelfApprovalTarget(
+                    bundleIdentifier: bundleID,
+                    processIdentifier: pid,
+                    processName: ownerName,
+                    windowTitle: windowTitle
+                )
+            }
+        }
+        if let frontApp = NSWorkspace.shared.frontmostApplication {
+            return AntiSelfApprovalTarget(
+                bundleIdentifier: frontApp.bundleIdentifier,
+                processIdentifier: frontApp.processIdentifier,
+                processName: frontApp.localizedName,
+                windowTitle: nil
+            )
+        }
+        return AntiSelfApprovalTarget()
+    }
 
     @MainActor
     private static func inspectAntiSelfApproval(at point: CGPoint?) -> String? {
@@ -461,47 +850,91 @@ enum GuestAgentRuntime {
         }
 
         let source = CGEventSource(stateID: .hidSystemState)
-        for char in text {
-            if char == "\n" || char == "\r" || char == "\r\n" {
-                guard let down = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: true),
-                      let up = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: false) else {
-                    return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: "Unable to construct Return key event.")
+        let isLong = text.count > 200
+        let charPreSleep: useconds_t = isLong ? 500 : 4_000
+        let charPostSleep: useconds_t = isLong ? 800 : 6_000
+
+        if isLong {
+            let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            for (lineIndex, line) in lines.enumerated() {
+                if !line.isEmpty {
+                    let utf16 = Array(line.utf16)
+                    var offset = 0
+                    let batchSize = 20
+                    while offset < utf16.count {
+                        let end = min(offset + batchSize, utf16.count)
+                        var slice = Array(utf16[offset..<end])
+                        guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                              let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
+                            return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: "Unable to construct keyboard text event.")
+                        }
+                        down.flags = []
+                        up.flags = []
+                        down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+                        up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+                        down.post(tap: .cghidEventTap)
+                        usleep(1_000)
+                        up.post(tap: .cghidEventTap)
+                        usleep(2_000)
+                        offset = end
+                    }
+                }
+                if lineIndex < lines.count - 1 {
+                    guard let down = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: true),
+                          let up = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: false) else {
+                        return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: "Unable to construct Return key event.")
+                    }
+                    down.flags = []
+                    up.flags = []
+                    down.post(tap: .cghidEventTap)
+                    usleep(charPreSleep)
+                    up.post(tap: .cghidEventTap)
+                    usleep(charPostSleep)
+                }
+            }
+        } else {
+            for char in text {
+                if char == "\n" || char == "\r" || char == "\r\n" {
+                    guard let down = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: true),
+                          let up = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: false) else {
+                        return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: "Unable to construct Return key event.")
+                    }
+                    down.flags = []
+                    up.flags = []
+                    down.post(tap: .cghidEventTap)
+                    usleep(charPreSleep)
+                    up.post(tap: .cghidEventTap)
+                    usleep(charPostSleep)
+                    continue
+                }
+                if char == "\t" {
+                    guard let down = CGEvent(keyboardEventSource: source, virtualKey: 48, keyDown: true),
+                          let up = CGEvent(keyboardEventSource: source, virtualKey: 48, keyDown: false) else {
+                        return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: "Unable to construct Tab key event.")
+                    }
+                    down.flags = []
+                    up.flags = []
+                    down.post(tap: .cghidEventTap)
+                    usleep(charPreSleep)
+                    up.post(tap: .cghidEventTap)
+                    usleep(charPostSleep)
+                    continue
+                }
+                var units = Array(String(char).utf16)
+                guard !units.isEmpty else { continue }
+                guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                      let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
+                    return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: "Unable to construct keyboard text event.")
                 }
                 down.flags = []
                 up.flags = []
+                down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+                up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
                 down.post(tap: .cghidEventTap)
-                usleep(4_000)
+                usleep(charPreSleep)
                 up.post(tap: .cghidEventTap)
-                usleep(6_000)
-                continue
+                usleep(charPostSleep)
             }
-            if char == "\t" {
-                guard let down = CGEvent(keyboardEventSource: source, virtualKey: 48, keyDown: true),
-                      let up = CGEvent(keyboardEventSource: source, virtualKey: 48, keyDown: false) else {
-                    return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: "Unable to construct Tab key event.")
-                }
-                down.flags = []
-                up.flags = []
-                down.post(tap: .cghidEventTap)
-                usleep(4_000)
-                up.post(tap: .cghidEventTap)
-                usleep(6_000)
-                continue
-            }
-            var units = Array(String(char).utf16)
-            guard !units.isEmpty else { continue }
-            guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
-                return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: "Unable to construct keyboard text event.")
-            }
-            down.flags = []
-            up.flags = []
-            down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
-            up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
-            down.post(tap: .cghidEventTap)
-            usleep(4_000)
-            up.post(tap: .cghidEventTap)
-            usleep(6_000)
         }
         if pressEnter {
             guard let down = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: true),
@@ -621,23 +1054,35 @@ enum GuestAgentRuntime {
 
     private static func runTerminal(
         requestID: String,
+        streamID: UInt32,
         command: String,
         workingDirectory: String?,
         timeoutSeconds: Int,
         loadUserZshStartupFiles: Bool,
         forwardSSHAuthSock: Bool,
+        session: GuestAgentSessionState,
         channel: GuestVsockChannel
     ) async -> AgentVMVsockResponse {
-        let resolvedDir: String
+        var resolvedDir = session.cwd()
         if let workingDirectory, !workingDirectory.isEmpty {
-            resolvedDir = workingDirectory
-        } else {
-            resolvedDir = FileManager.default.homeDirectoryForCurrentUser.path
+            if workingDirectory.hasPrefix("/") {
+                resolvedDir = workingDirectory
+            } else if let pinned = try? session.pinnedFS.resolveExistingDirectory(workingDirectory) {
+                resolvedDir = pinned
+            }
         }
+        if !FileManager.default.fileExists(atPath: resolvedDir) {
+            resolvedDir = session.pinnedFS.rootPath
+        }
+
+        let cwdTrackURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(".shermanst.cwd.\(UUID().uuidString.lowercased())")
+        let escapedTrack = cwdTrackURL.path.replacingOccurrences(of: "'", with: "'\\''")
+        let wrappedCommand = "\(command)\n__sherman_ec=$?\npwd > '\(escapedTrack)'\nexit $__sherman_ec"
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        process.arguments = loadUserZshStartupFiles ? ["-c", command] : ["-f", "-c", command]
+        process.arguments = loadUserZshStartupFiles ? ["-c", wrappedCommand] : ["-f", "-c", wrappedCommand]
         process.currentDirectoryURL = URL(fileURLWithPath: resolvedDir, isDirectory: true)
 
         var cleanEnv: [String: String] = [
@@ -704,7 +1149,7 @@ enum GuestAgentRuntime {
                     kind: .stdoutChunk,
                     ok: true,
                     text: text
-                ))
+                ), streamID: streamID)
             }
         }
         stderrPipe.fileHandleForReading.readabilityHandler = { handle in
@@ -719,7 +1164,7 @@ enum GuestAgentRuntime {
                     kind: .stderrChunk,
                     ok: true,
                     text: text
-                ))
+                ), streamID: streamID)
             }
         }
 
@@ -728,9 +1173,11 @@ enum GuestAgentRuntime {
         } catch {
             stdoutPipe.fileHandleForReading.readabilityHandler = nil
             stderrPipe.fileHandleForReading.readabilityHandler = nil
+            try? FileManager.default.removeItem(at: cwdTrackURL)
             return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: "Failed to run command in VM: \(error.localizedDescription)")
         }
 
+        session.registerProcess(process, for: requestID)
         let deadline = Date().addingTimeInterval(TimeInterval(timeoutSeconds))
         var timedOut = false
         while process.isRunning {
@@ -742,17 +1189,27 @@ enum GuestAgentRuntime {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
         process.waitUntilExit()
+        session.unregisterProcess(for: requestID)
 
         stdoutPipe.fileHandleForReading.readabilityHandler = nil
         stderrPipe.fileHandleForReading.readabilityHandler = nil
         let remainingOut = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
         if !remainingOut.isEmpty, let text = collector.appendStdout(remainingOut), !text.isEmpty {
-            _ = channel.sendResponse(AgentVMVsockResponse(id: requestID, kind: .stdoutChunk, ok: true, text: text))
+            _ = channel.sendResponse(AgentVMVsockResponse(id: requestID, kind: .stdoutChunk, ok: true, text: text), streamID: streamID)
         }
         let remainingErr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
         if !remainingErr.isEmpty, let text = collector.appendStderr(remainingErr), !text.isEmpty {
-            _ = channel.sendResponse(AgentVMVsockResponse(id: requestID, kind: .stderrChunk, ok: true, text: text))
+            _ = channel.sendResponse(AgentVMVsockResponse(id: requestID, kind: .stderrChunk, ok: true, text: text), streamID: streamID)
         }
+
+        if let nextCWD = (try? String(contentsOf: cwdTrackURL, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !nextCWD.isEmpty,
+           FileManager.default.fileExists(atPath: nextCWD) {
+            resolvedDir = nextCWD
+            session.updateCWD(nextCWD)
+        }
+        try? FileManager.default.removeItem(at: cwdTrackURL)
 
         let finalOutput = collector.snapshot()
         return AgentVMVsockResponse(
@@ -813,7 +1270,10 @@ enum GuestAgentRuntime {
             "f5": 96, "f6": 97, "f7": 98, "f3": 99, "f8": 100, "f9": 101,
             "f11": 103, "f13": 105, "f16": 106, "f14": 107, "f10": 109, "f12": 111, "f15": 113,
             "home": 115, "pageup": 116, "f4": 118, "end": 119, "f2": 120, "pagedown": 121, "f1": 122,
-            "left": 123, "right": 124, "down": 125, "up": 126
+            "left": 123, "arrowleft": 123, "leftarrow": 123,
+            "right": 124, "arrowright": 124, "rightarrow": 124,
+            "down": 125, "arrowdown": 125, "downarrow": 125,
+            "up": 126, "arrowup": 126, "uparrow": 126
         ]
         return table[key]
     }

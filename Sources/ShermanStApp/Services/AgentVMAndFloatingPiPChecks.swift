@@ -1594,6 +1594,200 @@ func runAgentVMAndFloatingPiPChecks() -> String {
             ShermanAppKind.quickSettings.defaultSize.width >= 480,
             "Custom shortcut persistence, 4-group Dock layout, SettingsSection.guiAndVM label, and Quick Settings width verified"
         ) { return err }
+
+        // 17. v1.1 Remote SSH parsing, hardened OpenSSH args (I_9), discovery parsers & fail-closed routing (I_8 / I_12 / I_13)
+        let ep1 = SSHTargetProfile.parseEndpoint("pi@192.168.1.42")
+        let ep2 = SSHTargetProfile.parseEndpoint("alice@box.local:2222")
+        let epBad = SSHTargetProfile.parseEndpoint("bad host")
+        let epFlag = SSHTargetProfile.parseEndpoint("-oProxyCommand=bad")
+        if let err = check(
+            ep1?.user == "pi" && ep1?.host == "192.168.1.42" && ep1?.port == 22 &&
+            ep2?.user == "alice" && ep2?.host == "box.local" && ep2?.port == 2222 &&
+            epBad == nil && epFlag == nil,
+            "SSHTargetProfile.parseEndpoint validates host[:port] and rejects malformed/flag-like inputs"
+        ) { return err }
+
+        let sshProfile = SSHTargetProfile(
+            alias: "Lab Pi",
+            user: "pi",
+            host: "192.168.1.42",
+            port: 2222,
+            authMethod: .dedicatedKey,
+            pinnedRemoteRoot: "~/shermanst-workspace"
+        )
+        let sshArgs = SSHGuestTransport.hardenedSSHArguments(
+            profile: sshProfile,
+            knownHostsPath: "/tmp/shermanst-known-hosts",
+            privateKeyPath: "/tmp/shermanst-id-ed25519",
+            remoteCommand: "python3 -u agent.py"
+        )
+        let joinedSSHArgs = sshArgs.joined(separator: " ")
+        if let err = check(
+            sshArgs.contains("-T") &&
+            joinedSSHArgs.contains("RequestTTY=no") &&
+            joinedSSHArgs.contains("RemoteCommand=none") &&
+            joinedSSHArgs.contains("BatchMode=yes") &&
+            joinedSSHArgs.contains("ControlMaster=no") &&
+            joinedSSHArgs.contains("ControlPath=none") &&
+            joinedSSHArgs.contains("ForwardAgent=no") &&
+            joinedSSHArgs.contains("ForwardX11=no") &&
+            joinedSSHArgs.contains("ClearAllForwardings=yes") &&
+            joinedSSHArgs.contains("StrictHostKeyChecking=yes") &&
+            joinedSSHArgs.contains("UserKnownHostsFile=/tmp/shermanst-known-hosts") &&
+            joinedSSHArgs.contains("IdentitiesOnly=yes") &&
+            sshArgs.contains("-i") &&
+            joinedSSHArgs.contains("SendEnv="),
+            "Hardened OpenSSH args enforce non-interactive BatchMode, disabled agent/X11/port forwarding & pinned known_hosts (I_9)"
+        ) { return err }
+
+        let authErr = SSHGuestTransport.classifySSHFailure(stderr: "Permission denied (publickey,password).", exitCode: 255)
+        let hostKeyErr = SSHGuestTransport.classifySSHFailure(stderr: "REMOTE HOST IDENTIFICATION HAS CHANGED! Host key verification failed.", exitCode: 255)
+        let timeoutErr = SSHGuestTransport.classifySSHFailure(stderr: "ssh: connect to host 10.0.0.5 port 22: Operation timed out", exitCode: 255)
+        let bootstrapProbe = SSHGuestTransport.bootstrapProbeCommand(expectedSHA256: LinuxGuestAgentScript.agentSHA256, pinnedRoot: "~/shermanst-workspace")
+        if let err = check(
+            authErr.code == .authFailed &&
+            hostKeyErr.code == .hostKeyRejected &&
+            timeoutErr.code == .sshTimeout &&
+            bootstrapProbe.contains(LinuxGuestAgentScript.agentSHA256),
+            "SSH error classifier distinguishes auth, host-key & timeout cleanly and bootstrap probe verifies exact agent SHA-256"
+        ) { return err }
+
+        let sampleSSHConfig = """
+        Host *
+            ServerAliveInterval 60
+
+        Host dev-pi pi-prod
+            HostName 10.0.1.50
+            User pi
+            Port 2222
+        """
+        let parsedConfigHosts = SSHNetworkDiscoveryService.parseSSHConfigHosts(sampleSSHConfig)
+        let tailscaleSampleJSON = Data("""
+        {
+          "Peer": {
+            "node-1": {
+              "HostName": "ubuntu-arm",
+              "DNSName": "ubuntu-arm.tailnet.ts.net.",
+              "TailscaleIPs": ["100.64.0.12"],
+              "OS": "linux",
+              "Online": true
+            },
+            "node-offline": {
+              "HostName": "offline-box",
+              "DNSName": "offline-box.tailnet.ts.net.",
+              "TailscaleIPs": ["100.64.0.99"],
+              "OS": "linux",
+              "Online": false
+            }
+          }
+        }
+        """.utf8)
+        let parsedTailscale = SSHNetworkDiscoveryService.parseTailscaleStatusJSON(tailscaleSampleJSON)
+        let tsOnline = parsedTailscale.first(where: { $0.alias == "ubuntu-arm" })
+        let tsOffline = parsedTailscale.first(where: { $0.alias == "offline-box" })
+        if let err = check(
+            parsedConfigHosts.count == 1 &&
+            parsedConfigHosts[0].alias == "dev-pi" &&
+            parsedConfigHosts[0].host == "10.0.1.50" &&
+            parsedConfigHosts[0].user == "pi" &&
+            parsedConfigHosts[0].port == 2222 &&
+            parsedTailscale.count == 2 &&
+            tsOnline?.isOnline == true &&
+            tsOffline?.isOnline == false,
+            "SSH config & Tailscale status parsers extract concrete hosts and flag online/offline peers accurately"
+        ) { return err }
+
+        // Non-allowlisted open-app GUI escalation (I_13) & target-app allowlist support
+        let v11Defaults = UserDefaults(suiteName: "shermanst.v11.checks.\(UUID().uuidString)")!
+        let v11Allowlist = AppAllowlistStore(defaults: v11Defaults)
+        let nonAllowInspect = WindowInspectionResult(
+            hitTarget: AntiSelfApprovalTarget(bundleIdentifier: "com.example.Untrusted", processIdentifier: 1234, processName: "UntrustedApp", windowTitle: "Untitled"),
+            frontmostTarget: nil,
+            antiSelfApprovalBlockReason: nil,
+            sensitiveAppReason: nil,
+            targetDescription: "UntrustedApp"
+        )
+        let allowInspect = WindowInspectionResult(
+            hitTarget: AntiSelfApprovalTarget(bundleIdentifier: "com.apple.TextEdit", processIdentifier: 1235, processName: "TextEdit", windowTitle: "Notes"),
+            frontmostTarget: nil,
+            antiSelfApprovalBlockReason: nil,
+            sensitiveAppReason: nil,
+            targetDescription: "TextEdit"
+        )
+        if let err = check(
+            nonAllowInspect.nonAllowlistedReason(using: v11Allowlist, ownBundleIdentifier: "local.shermanst.app") != nil &&
+            allowInspect.nonAllowlistedReason(using: v11Allowlist, ownBundleIdentifier: "local.shermanst.app") == nil &&
+            v11Allowlist.addTargetAppIdentifier("firefox") &&
+            v11Allowlist.isAllowedTargetApp(identifier: "firefox", name: "Firefox"),
+            "Non-allowlisted open-app escalation detects unapproved apps and target-app allowlist admits Linux/remote names (I_13)"
+        ) { return err }
+
+        // Zero host fallback policy verification (I_8) + MiniHUD .remoteSSH state
+        let v11Authority = CanonicalCommitAuthority()
+        let v11Policy = SupervisedGUIPolicyStore(defaults: v11Defaults)
+        v11Policy.executionTargetMode = .remoteSSH
+        let gen1 = v11Authority.bumpDisplayGeneration(dimensions: ExecutionDisplaySize(width: 1920, height: 1080))
+        v11Authority.recordScreenCaptureCompleted(displayGeneration: gen1, dimensions: ExecutionDisplaySize(width: 1920, height: 1080))
+        _ = v11Authority.bumpDisplayGeneration(dimensions: ExecutionDisplaySize(width: 1440, height: 900))
+        let staleValidate = v11Authority.validateDisplayCoordinates(x: 100, y: 100, expectedDisplayGeneration: gen1)
+        let termRoutingFail = AgentVMRoutingPolicy.evaluate(
+            operation: .terminalRun,
+            mode: .remoteSSH,
+            isVMRunning: false,
+            isGuestAgentConnected: false,
+            isVirtualDisplayReady: false,
+            targetScopedFilesInAgentVM: true,
+            isRemoteSSHConnected: false
+        )
+        let fileRoutingFail = AgentVMRoutingPolicy.evaluate(
+            operation: .fileList,
+            mode: .remoteSSH,
+            isVMRunning: false,
+            isGuestAgentConnected: false,
+            isVirtualDisplayReady: false,
+            targetScopedFilesInAgentVM: true,
+            isRemoteSSHConnected: false
+        )
+        guard case .failClosed = termRoutingFail,
+              case .failClosed = fileRoutingFail,
+              case let .failClosed(code: staleCode, currentGeneration: _, currentDimensions: _, reason: _) = staleValidate,
+              staleCode == .displayChangedRecaptureRequired else {
+            return "FAIL: Remote SSH disconnected routing or stale display generation did not fail closed"
+        }
+        passed += 1
+
+        // MiniHUD state resolution in .remoteSSH mode
+        let hudSSHStandby = MiniHUDContextState.resolve(
+            pendingChallengeIDs: [],
+            newestStep: nil,
+            resolvedFileOrAppLocalPath: nil,
+            dismissedAlertStepID: nil,
+            isHumanTakeoverActive: false,
+            mode: .remoteSSH,
+            activeGUISession: nil,
+            guiRemainingTimeText: "00:00",
+            lastGUIActionSummary: "",
+            liveTerminalIsRunning: false,
+            liveTerminalCommand: "",
+            liveTerminalWorkingDir: "",
+            liveTerminalHasRecentOutput: false,
+            liveTerminalElapsedSeconds: 0,
+            liveTerminalExitCode: nil,
+            liveTerminalFinishedAt: nil,
+            activeTerminalSession: nil,
+            terminalRemainingTimeText: "00:00",
+            activeCompletionBanner: nil,
+            miniHUDCompletionPulseActive: false,
+            completionVisibleWithinWindow: false,
+            localMCPListening: true,
+            tunnelConnected: false,
+            killSwitchSymbol: "⌃⌥K",
+            now: Date()
+        )
+        if let err = check(
+            hudSSHStandby == .standby(mode: .remoteSSH, localMCPListening: true, tunnelConnected: false, killSwitchSymbol: "⌃⌥K"),
+            "MiniHUDContextState resolves .remoteSSH standby state cleanly"
+        ) { return err }
     } catch {
         return "FAIL: Multi-VM check threw unexpected error: \(error.localizedDescription)"
     }

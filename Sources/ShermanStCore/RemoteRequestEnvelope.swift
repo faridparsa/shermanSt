@@ -4,6 +4,7 @@ import Foundation
 public enum RemoteOperation: String, Equatable, Sendable {
     case fileList = "file.list"
     case fileRead = "file.read"
+    case fileWrite = "file.write"
     case fileMoveToTrash = "file.move_to_trash"
     case filePermanentDelete = "file.permanent_delete"
     case terminalRun = "terminal.run"
@@ -15,6 +16,9 @@ public enum RemoteOperation: String, Equatable, Sendable {
     case guiScroll = "gui.scroll"
     case runStart = "run.start"
     case runComplete = "run.complete"
+    case bridgePushToTarget = "bridge.push_to_target"
+    case bridgePullFromTarget = "bridge.pull_from_target"
+    case sessionWait = "session.wait"
 }
 
 /// A post-parse admission class. Classification-required values are deliberately not
@@ -26,12 +30,14 @@ public enum RemoteAdmissionClass: Equatable, Sendable {
     case sensitiveDataClassificationRequired
     case commandEffectClassificationRequired
     case supervisedGUIControl
+    case supervisedBridgeTransfer
 }
 
 /// Typed, bounded payloads. Remote data never supplies an OperationIntent.
 public enum RemoteOperationPayload: Equatable, Sendable {
     case fileList(rootID: String, path: String)
     case fileRead(rootID: String, path: String)
+    case fileWrite(rootID: String, path: String, content: String)
     case fileMoveToTrash(rootID: String, path: String)
     case filePermanentDelete(rootID: String, path: String)
     case terminalRun(command: String, workingDirectory: String?)
@@ -43,10 +49,13 @@ public enum RemoteOperationPayload: Equatable, Sendable {
     case guiScroll(x: Double, y: Double, deltaX: Int, deltaY: Int)
     case runStart(title: String, prompt: String, goal: String?)
     case runComplete(summary: String, outcome: String, highlights: [String], markCompleted: Bool)
+    case bridgePushToTarget(sourceRoot: String, relativePath: String, targetPath: String, purpose: String)
+    case bridgePullFromTarget(targetPath: String, destinationRoot: String, relativePath: String, purpose: String)
+    case sessionWait(seconds: Int)
 
     public var admissionClass: RemoteAdmissionClass {
         switch self {
-        case .fileList, .appOpen, .runStart, .runComplete:
+        case .fileList, .fileWrite, .appOpen, .runStart, .runComplete, .sessionWait:
             return .routine
         case .fileRead:
             return .sensitiveDataClassificationRequired
@@ -58,6 +67,8 @@ public enum RemoteOperationPayload: Equatable, Sendable {
             return .commandEffectClassificationRequired
         case .screenCapture, .guiClick, .guiType, .guiHotkey, .guiScroll:
             return .supervisedGUIControl
+        case .bridgePushToTarget, .bridgePullFromTarget:
+            return .supervisedBridgeTransfer
         }
     }
 }
@@ -195,7 +206,7 @@ public enum RemoteRequestDecoder {
                 return .failure(.missingOrInvalidPayloadValue)
             }
             decodedPayload = .appOpen(bundleIdentifier: bundleID)
-        case .screenCapture, .guiClick, .guiType, .guiHotkey, .guiScroll, .runStart, .runComplete:
+        case .fileWrite, .screenCapture, .guiClick, .guiType, .guiHotkey, .guiScroll, .runStart, .runComplete, .bridgePushToTarget, .bridgePullFromTarget, .sessionWait:
             return .failure(.unknownOperation)
         }
         return .success(ValidatedRemoteRequest(

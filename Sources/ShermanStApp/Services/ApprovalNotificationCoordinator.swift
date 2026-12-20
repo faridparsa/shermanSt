@@ -60,6 +60,8 @@ final class ApprovalNotificationCoordinator: NSObject, UNUserNotificationCenterD
             return "Secret Disclosure"
         case .guiAction:
             return "Escalated GUI Action"
+        case let .bridgeTransfer(direction, _, targetPath, _):
+            return direction == "pull" ? "Pull File: \(targetPath)" : "Push File: \(targetPath)"
         case .uncertainDestructiveEffect:
             return "Terminal / Action Approval"
         }
@@ -79,6 +81,8 @@ final class ApprovalNotificationCoordinator: NSObject, UNUserNotificationCenterD
             return "Disclose \(reference) to \(destination)"
         case let .deletionManifest(_, itemCount, _, _):
             return "Permanently delete \(itemCount) item(s)"
+        case let .bridgeTransfer(direction, _, sourceSize, targetID, targetPath, purpose):
+            return "\(direction.uppercased()) \(sourceSize)B (\(targetID):/\(targetPath)) — \(purpose)"
         case .uncertainDestructiveAction:
             if case let .uncertainDestructiveEffect(summary) = challenge.requirement {
                 return summary

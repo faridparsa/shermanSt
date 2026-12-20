@@ -23,6 +23,7 @@ final class SupervisionHUDController: ObservableObject {
     private var globalKeyMonitor: Any?
     private var localKeyMonitor: Any?
     private var shortcutObserver: NSObjectProtocol?
+    var onEmergencyKillSwitch: (@Sendable () -> Void)?
 
     init(authority: CanonicalCommitAuthority, activityLog: LocalActivityLog) {
         self.authority = authority
@@ -240,13 +241,15 @@ final class SupervisionHUDController: ObservableObject {
     func triggerEmergencyKillSwitch() {
         let symbol = SupervisedGUIPolicyStore.shared.effectiveKillSwitchShortcut.displaySymbol
         let revoked = authority.revokeGUISession()
-        if revoked {
+        let revokedTerm = authority.revokeTerminalSession()
+        onEmergencyKillSwitch?()
+        if revoked || revokedTerm {
             activityLog.record(
                 transport: .localUI,
                 operation: "gui.kill_switch",
                 targetSummary: symbol,
                 outcome: .blocked,
-                detail: "Emergency kill-switch (\(symbol)) immediately terminated GUI supervision."
+                detail: "Emergency kill-switch (\(symbol)) immediately terminated active supervision."
             )
         }
         syncWithAuthority(actionSummary: "Killed via \(symbol)")

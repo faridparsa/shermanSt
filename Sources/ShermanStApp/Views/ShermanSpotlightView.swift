@@ -161,7 +161,7 @@ enum ShermanSpotlightSearchEngine {
                     title: "Switch to \(mode.displayName)",
                     subtitle: "Execution Mode",
                     categoryLabel: "MODE",
-                    symbolName: mode == .agentVM ? "desktopcomputer" : (mode == .virtualDisplay ? "rectangle.dashed.badge.record" : "macwindow"),
+                    symbolName: mode.sfSymbol,
                     accentColor: mode.modeAccentColor,
                     payload: .executionMode(mode),
                     rankScore: matchScore

@@ -79,6 +79,7 @@ struct WorkspaceView: View {
     @ObservedObject var readinessModel: StartupReadinessModel
     @ObservedObject var desktopStore: ObsidianDesktopStore
     @ObservedObject var benchStore: PromptTestBenchStore
+    var sshConnectionManager: SSHGuestConnectionManager? = nil
     let openApprovalsTab: () -> Void
     let reviewPendingApprovalSheet: () -> Void
     let onToggleTakeover: () -> Void
@@ -112,6 +113,7 @@ struct WorkspaceView: View {
                     taskCompletionMonitor: taskCompletionMonitor,
                     benchStore: benchStore,
                     readinessModel: readinessModel,
+                    sshConnectionManager: sshConnectionManager,
                     policyStore: .shared,
                     selectedMode: model.selectedMode,
                     screenRecordingGranted: model.screenRecordingGranted,
@@ -149,6 +151,7 @@ struct WorkspaceView: View {
                     taskCompletionMonitor: taskCompletionMonitor,
                     benchStore: benchStore,
                     readinessModel: readinessModel,
+                    sshConnectionManager: sshConnectionManager,
                     policyStore: .shared,
                     selectedMode: model.selectedMode,
                     screenRecordingGranted: model.screenRecordingGranted,
@@ -208,6 +211,7 @@ struct WorkspaceView: View {
                             mountedVolumeBrowserModel: mountedVolumeBrowserModel,
                             projectWorkspaceManager: projectWorkspaceManager,
                             taskCompletionMonitor: taskCompletionMonitor,
+                            sshConnectionManager: sshConnectionManager,
                             policyStore: .shared,
                             selectedMode: model.selectedMode,
                             screenRecordingGranted: model.screenRecordingGranted,
@@ -236,6 +240,7 @@ struct WorkspaceView: View {
                             mountedVolumeBrowserModel: mountedVolumeBrowserModel,
                             projectWorkspaceManager: projectWorkspaceManager,
                             taskCompletionMonitor: taskCompletionMonitor,
+                            sshConnectionManager: sshConnectionManager,
                             policyStore: .shared,
                             selectedMode: model.selectedMode,
                             screenRecordingGranted: model.screenRecordingGranted,
@@ -267,6 +272,7 @@ struct WorkspaceView: View {
                             mountedVolumeBrowserModel: mountedVolumeBrowserModel,
                             projectWorkspaceManager: projectWorkspaceManager,
                             taskCompletionMonitor: taskCompletionMonitor,
+                            sshConnectionManager: sshConnectionManager,
                             policyStore: .shared,
                             selectedMode: model.selectedMode,
                             screenRecordingGranted: model.screenRecordingGranted,
@@ -294,6 +300,7 @@ struct WorkspaceView: View {
                             mountedVolumeBrowserModel: mountedVolumeBrowserModel,
                             projectWorkspaceManager: projectWorkspaceManager,
                             taskCompletionMonitor: taskCompletionMonitor,
+                            sshConnectionManager: sshConnectionManager,
                             policyStore: .shared,
                             selectedMode: model.selectedMode,
                             screenRecordingGranted: model.screenRecordingGranted,
@@ -347,6 +354,9 @@ struct WorkspaceView: View {
                 Task { await virtualDisplayManager.startVirtualDisplay() }
             }
         }
+        if let sshConnectionManager {
+            Task { await sshConnectionManager.handleExecutionModeChanged(to: newMode) }
+        }
     }
 
     private func handleSlashCommand(_ raw: String) {
@@ -361,6 +371,9 @@ struct WorkspaceView: View {
         case "/mode vm", "/vm":
             switchExecutionMode(.agentVM)
             spatialInteraction.commandFeedbackMessage = "Switched → AGENT VM"
+        case "/mode ssh", "/ssh":
+            switchExecutionMode(.remoteSSH)
+            spatialInteraction.commandFeedbackMessage = "Switched → REMOTE SSH"
         case "/pause":
             hudController.pauseSession()
             spatialInteraction.commandFeedbackMessage = "Paused GUI supervision"
@@ -522,6 +535,7 @@ struct WorkspaceView: View {
                         case .hostMac: return "LOCAL"
                         case .virtualDisplay: return "VIRTUAL"
                         case .agentVM: return "VM"
+                        case .remoteSSH: return "SSH"
                         }
                     }()
                     Button {
@@ -1403,6 +1417,16 @@ struct WorkspaceView: View {
                 agentVMScreenPane
             case .virtualDisplay:
                 virtualDisplayScreenPane
+            case .remoteSSH:
+                if let sshConnectionManager {
+                    RemoteSSHLiveViewportCard(
+                        sshConnectionManager: sshConnectionManager,
+                        screenPreviewModel: screenPreviewModel,
+                        telemetryModel: telemetryModel
+                    )
+                } else {
+                    hostMacScreenPane
+                }
             case .hostMac:
                 hostMacScreenPane
             }

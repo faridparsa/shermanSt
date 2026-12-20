@@ -171,6 +171,11 @@ assert tool_names == [
     "gui.type",
     "gui.hotkey",
     "gui.scroll",
+    "run.start",
+    "run.complete",
+    "bridge.push_to_target",
+    "bridge.pull_from_target",
+    "session.wait",
 ], tool_names
 assert "file.permanent_delete" not in tool_names
 assert by_id[4]["error"]["code"] == -32022
@@ -254,5 +259,5 @@ for peer_mode, expected_code in (
     assert replay_response["error"]["code"] == expected_code, (peer_mode, replay_response)
     assert "result" not in replay_response, (peer_mode, replay_response)
 
-print("PASS: MCP stdio framing/discovery, 11-tool vocabulary (permanent_delete omitted), app peer handshake, framed tools/call forwarding, disabled/reserved/duplicate/reconciliation rejection, fail-closed peer loss/rejection, and inherited-key rejection")
+print("PASS: MCP stdio framing/discovery, 16-tool vocabulary (permanent_delete omitted), app peer handshake, framed tools/call forwarding, disabled/reserved/duplicate/reconciliation rejection, fail-closed peer loss/rejection, and inherited-key rejection")
 PYTEST

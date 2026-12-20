@@ -5,6 +5,7 @@ public enum ExecutionTargetMode: String, CaseIterable, Codable, Equatable, Senda
     case hostMac = "host_mac"
     case virtualDisplay = "virtual_display"
     case agentVM = "agent_vm"
+    case remoteSSH = "remote_ssh"
 
     public var id: String { rawValue }
 
@@ -13,6 +14,7 @@ public enum ExecutionTargetMode: String, CaseIterable, Codable, Equatable, Senda
         case .hostMac: return "LOCAL MAC"
         case .virtualDisplay: return "VIRTUAL DISPLAY"
         case .agentVM: return "AGENT VM"
+        case .remoteSSH: return "REMOTE SSH"
         }
     }
 
@@ -21,6 +23,7 @@ public enum ExecutionTargetMode: String, CaseIterable, Codable, Equatable, Senda
         case .hostMac: return "Local Mac"
         case .virtualDisplay: return "Virtual Display"
         case .agentVM: return "Agent VM"
+        case .remoteSSH: return "Remote SSH"
         }
     }
 
@@ -29,6 +32,16 @@ public enum ExecutionTargetMode: String, CaseIterable, Codable, Equatable, Senda
         case .hostMac: return "Shared Host Desktop"
         case .virtualDisplay: return "Extended Host Virtual Monitor"
         case .agentVM: return "Isolated Multi-OS VM"
+        case .remoteSSH: return "Hardened SSH Target"
+        }
+    }
+
+    public var sfSymbol: String {
+        switch self {
+        case .hostMac: return "macwindow"
+        case .virtualDisplay: return "rectangle.dashed.badge.record"
+        case .agentVM: return "desktopcomputer"
+        case .remoteSSH: return "network"
         }
     }
 }
@@ -256,14 +269,20 @@ public enum AgentVMVsockFrameError: Error, Equatable, Sendable {
     case invalidPayloadLength
     case truncatedPayload
     case invalidJSON
+    case unknownFrameKind
 }
 
-/// 4-byte big-endian length-prefixed JSON framing over Virtio `AF_VSOCK`.
-/// Bounded to 1 MiB to match `TunnelPeerControlFrame.maximumPayloadBytes`.
+/// 4-byte big-endian length-prefixed framing over Virtio `AF_VSOCK` and SSH `stdio`.
+/// Supports v1.0 raw JSON frames (`{...}` <= 1 MiB) and v2 typed frames
+/// (`frameKind: 1B + streamID: 4B + payload`) for RPC, cancellation (`0x04`),
+/// and zero-base64 binary chunk transfers (`0x10` <= 256 KiB / `0x11` ack).
 public enum AgentVMVsockFrameCodec {
     public static let defaultPort: UInt32 = 5050
     public static let headerByteCount = 4
+    public static let v2SubheaderByteCount = 5
     public static let maximumPayloadBytes = 1_048_576
+    public static let maximumFileChunkBytes = 262_144
+    public static let maximumV2BodyBytes = v2SubheaderByteCount + maximumPayloadBytes
 
     public static func encodeFrame<T: Encodable>(_ value: T) -> Result<Data, AgentVMVsockFrameError> {
         let jsonData: Data
@@ -308,6 +327,93 @@ public enum AgentVMVsockFrameCodec {
             return .failure(.invalidJSON)
         }
     }
+
+    // MARK: - Protocol v2 Framing
+
+    public static func encodeV2Frame(_ frame: AgentVMFrame) -> Result<Data, AgentVMVsockFrameError> {
+        let limit = frame.kind == .fileChunk ? maximumFileChunkBytes : maximumPayloadBytes
+        if frame.kind != .fileChunk && frame.payload.isEmpty {
+            return .failure(.emptyPayload)
+        }
+        guard frame.payload.count <= limit else {
+            return .failure(.payloadTooLarge)
+        }
+        let bodyCount = v2SubheaderByteCount + frame.payload.count
+        var out = Data(capacity: headerByteCount + bodyCount)
+        var bigLen = UInt32(bodyCount).bigEndian
+        withUnsafeBytes(of: &bigLen) { out.append(contentsOf: $0) }
+        out.append(frame.kind.rawValue)
+        var bigStreamID = frame.streamID.bigEndian
+        withUnsafeBytes(of: &bigStreamID) { out.append(contentsOf: $0) }
+        out.append(frame.payload)
+        return .success(out)
+    }
+
+    public static func encodeV2JSON<T: Encodable>(
+        _ value: T,
+        kind: AgentVMFrameKind,
+        streamID: UInt32 = 0
+    ) -> Result<Data, AgentVMVsockFrameError> {
+        guard kind != .fileChunk else { return .failure(.unknownFrameKind) }
+        let jsonData: Data
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            jsonData = try encoder.encode(value)
+        } catch {
+            return .failure(.invalidJSON)
+        }
+        return encodeV2Frame(AgentVMFrame(kind: kind, streamID: streamID, payload: jsonData))
+    }
+
+    public static func v2BodyLength(fromHeader header: Data) -> Result<Int, AgentVMVsockFrameError> {
+        guard header.count == headerByteCount else { return .failure(.truncatedHeader) }
+        var bigEndianLength: UInt32 = 0
+        _ = withUnsafeMutableBytes(of: &bigEndianLength) { raw in
+            header.copyBytes(to: raw, count: headerByteCount)
+        }
+        let length = Int(UInt32(bigEndian: bigEndianLength))
+        guard length > 0, length <= maximumV2BodyBytes else {
+            return .failure(.invalidPayloadLength)
+        }
+        return .success(length)
+    }
+
+    public static func decodeV2Frame(
+        fromBody body: Data,
+        legacyDefaultKind: AgentVMFrameKind = .rpcRequest
+    ) -> Result<AgentVMFrame, AgentVMVsockFrameError> {
+        guard !body.isEmpty, body.count <= maximumV2BodyBytes else {
+            return .failure(.invalidPayloadLength)
+        }
+        if let firstByte = body.first, firstByte == 0x7B {
+            guard body.count <= maximumPayloadBytes else {
+                return .failure(.payloadTooLarge)
+            }
+            return .success(AgentVMFrame(kind: legacyDefaultKind, streamID: 0, payload: body))
+        }
+        guard body.count >= v2SubheaderByteCount else {
+            return .failure(.truncatedPayload)
+        }
+        guard let kind = AgentVMFrameKind(rawValue: body[body.startIndex]) else {
+            return .failure(.unknownFrameKind)
+        }
+        var bigStreamID: UInt32 = 0
+        _ = withUnsafeMutableBytes(of: &bigStreamID) { raw in
+            body[body.index(body.startIndex, offsetBy: 1)..<body.index(body.startIndex, offsetBy: v2SubheaderByteCount)]
+                .copyBytes(to: raw, count: 4)
+        }
+        let streamID = UInt32(bigEndian: bigStreamID)
+        let payload = Data(body.dropFirst(v2SubheaderByteCount))
+        let limit = kind == .fileChunk ? maximumFileChunkBytes : maximumPayloadBytes
+        if kind != .fileChunk && payload.isEmpty {
+            return .failure(.emptyPayload)
+        }
+        guard payload.count <= limit else {
+            return .failure(.payloadTooLarge)
+        }
+        return .success(AgentVMFrame(kind: kind, streamID: streamID, payload: payload))
+    }
 }
 
 /// Fail-closed routing decision evaluated after `CanonicalCommitAuthority`
@@ -316,6 +422,7 @@ public enum AgentVMRoutingDecision: Equatable, Sendable {
     case executeOnHost
     case dispatchToVirtualDisplay
     case dispatchToGuestVM
+    case dispatchToRemoteSSH
     case failClosed(reason: String)
 }
 
@@ -330,6 +437,13 @@ public enum AgentVMRoutingPolicy {
         .terminalRun
     ]
 
+    public static let vmTargetScopedFileOperations: Set<RemoteOperation> = [
+        .fileList,
+        .fileRead,
+        .fileWrite,
+        .fileMoveToTrash
+    ]
+
     public static let virtualDisplayForwardedOperations: Set<RemoteOperation> = [
         .screenCapture,
         .guiClick,
@@ -339,13 +453,65 @@ public enum AgentVMRoutingPolicy {
         .appOpen
     ]
 
+    public static let remoteSSHForwardedOperations: Set<RemoteOperation> = [
+        .fileList,
+        .fileRead,
+        .fileWrite,
+        .fileMoveToTrash,
+        .screenCapture,
+        .guiClick,
+        .guiType,
+        .guiHotkey,
+        .guiScroll,
+        .appOpen,
+        .terminalRun
+    ]
+
     public static func evaluate(
         operation: RemoteOperation,
         mode: ExecutionTargetMode,
         isVMRunning: Bool,
         isGuestAgentConnected: Bool,
-        isVirtualDisplayReady: Bool = false
+        isVirtualDisplayReady: Bool = false,
+        targetScopedFilesInAgentVM: Bool = false,
+        isRemoteSSHConnected: Bool = false
     ) -> AgentVMRoutingDecision {
+        if operation == .filePermanentDelete && mode == .remoteSSH {
+            return .failClosed(reason: ShermanStMCPCatalog.permanentDeleteDisabledMessage)
+        }
+
+        if operation == .sessionWait {
+            return .executeOnHost
+        }
+
+        if operation == .bridgePushToTarget || operation == .bridgePullFromTarget {
+            switch mode {
+            case .agentVM:
+                guard isVMRunning else {
+                    return .failClosed(
+                        reason: "Agent VM mode is active, but the selected isolated Agent VM is not running."
+                    )
+                }
+                guard isGuestAgentConnected else {
+                    return .failClosed(
+                        reason: "Agent VM guest transport is disconnected; bridge transfer aborted."
+                    )
+                }
+                return .dispatchToGuestVM
+            case .remoteSSH:
+                guard isRemoteSSHConnected else {
+                    return .failClosed(
+                        reason: "\(RemoteTargetErrorCode.agentUnreachable.rawValue): Remote SSH target is not connected; bridge transfer cannot fall back to host Mac."
+                    )
+                }
+                return .dispatchToRemoteSSH
+            case .hostMac, .virtualDisplay:
+                return .failClosed(
+                    reason: "\(operation.rawValue) requires Agent VM or Remote SSH execution mode."
+                )
+            }
+        }
+
         switch mode {
         case .hostMac:
             return .executeOnHost
@@ -363,8 +529,10 @@ public enum AgentVMRoutingPolicy {
             return .dispatchToVirtualDisplay
 
         case .agentVM:
-            guard vmForwardedOperations.contains(operation) else {
-                // Host filesystem operations remain descriptor-pinned on the host Mac.
+            let shouldForwardToVM = vmForwardedOperations.contains(operation) ||
+                (targetScopedFilesInAgentVM && vmTargetScopedFileOperations.contains(operation))
+            guard shouldForwardToVM else {
+                // Legacy host-file toggle or disabled file.permanent_delete remains on host.
                 return .executeOnHost
             }
             guard isVMRunning else {
@@ -378,6 +546,22 @@ public enum AgentVMRoutingPolicy {
                 )
             }
             return .dispatchToGuestVM
+
+        case .remoteSSH:
+            guard operation == .runStart || operation == .runComplete else {
+                guard remoteSSHForwardedOperations.contains(operation) else {
+                    return .failClosed(
+                        reason: "\(operation.rawValue) is disabled in Remote SSH mode and cannot fall back to Local Mac."
+                    )
+                }
+                guard isRemoteSSHConnected else {
+                    return .failClosed(
+                        reason: "\(RemoteTargetErrorCode.agentUnreachable.rawValue): Remote SSH target is not connected. Never falling back to Local Mac execution."
+                    )
+                }
+                return .dispatchToRemoteSSH
+            }
+            return .executeOnHost
         }
     }
 }

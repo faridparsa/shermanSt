@@ -356,6 +356,25 @@ final class ProjectWorkspaceManager: ObservableObject {
         }
     }
 
+    func setPinnedTarget(projectID: String, targetID: String?) {
+        guard let target = projects.first(where: { $0.id == projectID }) else { return }
+        if let updated = try? store.updateProjectPinnedTarget(slug: target.slug, pinnedTargetID: targetID, in: workspaceRootURL) {
+            projects = (try? store.listProjects(in: workspaceRootURL)) ?? projects
+            if activeProject.id == updated.id {
+                activeProject = updated
+                NotificationCenter.default.post(name: Self.activeProjectDidChangeNotification, object: updated.id)
+            }
+            activityLog.record(
+                transport: .localUI,
+                operation: "project.pin_ssh_target",
+                targetSummary: updated.slug,
+                outcome: .succeeded,
+                detail: targetID.map { "Pinned Remote SSH target \($0) to project '\(updated.name)'." }
+                    ?? "Cleared pinned Remote SSH target from project '\(updated.name)'."
+            )
+        }
+    }
+
     func renameProject(id: String, newName: String) {
         guard let target = projects.first(where: { $0.id == id }) else { return }
         if let updated = try? store.renameProject(slug: target.slug, newName: newName, in: workspaceRootURL) {
@@ -1004,7 +1023,8 @@ final class ProjectWorkspaceManager: ObservableObject {
                 responseSummary: step.responseSummary,
                 errorMessage: step.errorMessage,
                 clickPointX: step.clickPoint.map { Double($0.x) },
-                clickPointY: step.clickPoint.map { Double($0.y) }
+                clickPointY: step.clickPoint.map { Double($0.y) },
+                executionContext: step.executionContext
             )
         }
         let trace = ProjectTraceRecord(
@@ -1208,7 +1228,9 @@ final class ProjectWorkspaceManager: ObservableObject {
                 displayID: nil,
                 maxWidth: 1920,
                 format: "png",
-                sensitivePolicy: SupervisedGUIPolicyStore.shared.currentSensitivePolicy()
+                sensitivePolicy: SupervisedGUIPolicyStore.shared.currentSensitivePolicy(),
+                allowedBundleIdentifiers: AppAllowlistStore.shared.allowedBundleIdentifiers(),
+                redactNonAllowlistedApps: SupervisedGUIPolicyStore.shared.redactNonAllowlistedAppsInScreenshots
             )
             if case let .success(capture) = outcome,
                let data = Data(base64Encoded: capture.base64Data) {
@@ -1221,6 +1243,9 @@ final class ProjectWorkspaceManager: ObservableObject {
         case .agentVM:
             resolvedImage = screenPreviewModel.latestImage
             source = "AGENT VM"
+        case .remoteSSH:
+            resolvedImage = screenPreviewModel.latestImage
+            source = "REMOTE SSH"
         }
 
         guard let image = resolvedImage ?? screenPreviewModel.latestImage,

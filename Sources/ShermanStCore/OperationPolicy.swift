@@ -109,6 +109,7 @@ public enum ApprovalRequirement: Equatable, Sendable {
     case supervisedGUISession(durationSeconds: Int)
     case supervisedTerminalSession(durationSeconds: Int)
     case guiAction(summary: String)
+    case bridgeTransfer(direction: String, targetID: String, targetPath: String, purpose: String)
 }
 
 public enum PolicyDenial: String, Equatable, Sendable {

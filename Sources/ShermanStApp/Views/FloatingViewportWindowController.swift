@@ -126,6 +126,8 @@ final class FloatingViewportWindowController: NSObject, ObservableObject, NSWind
     private let policyStore: SupervisedGUIPolicyStore
     private let themeStore: ShermanStThemeStore
     private let virtualDisplayManager: VirtualDisplayManager
+    private let sshConnectionManager: SSHGuestConnectionManager?
+    private let telemetryModel: ExecutionTelemetryModel?
     #if arch(arm64)
     private let agentVMManager: AgentVMManager
     #endif
@@ -142,6 +144,8 @@ final class FloatingViewportWindowController: NSObject, ObservableObject, NSWind
         hudController: SupervisionHUDController,
         virtualDisplayManager: VirtualDisplayManager,
         agentVMManager: AgentVMManager,
+        sshConnectionManager: SSHGuestConnectionManager? = nil,
+        telemetryModel: ExecutionTelemetryModel? = nil,
         policyStore: SupervisedGUIPolicyStore = .shared,
         themeStore: ShermanStThemeStore = .shared
     ) {
@@ -151,6 +155,8 @@ final class FloatingViewportWindowController: NSObject, ObservableObject, NSWind
         self.hudController = hudController
         self.virtualDisplayManager = virtualDisplayManager
         self.agentVMManager = agentVMManager
+        self.sshConnectionManager = sshConnectionManager
+        self.telemetryModel = telemetryModel
         self.policyStore = policyStore
         self.themeStore = themeStore
         self.screenAlwaysOnTop = preferences.screenAlwaysOnTop
@@ -166,6 +172,8 @@ final class FloatingViewportWindowController: NSObject, ObservableObject, NSWind
         liveTerminalModel: LiveTerminalSessionModel,
         hudController: SupervisionHUDController,
         virtualDisplayManager: VirtualDisplayManager,
+        sshConnectionManager: SSHGuestConnectionManager? = nil,
+        telemetryModel: ExecutionTelemetryModel? = nil,
         policyStore: SupervisedGUIPolicyStore = .shared,
         themeStore: ShermanStThemeStore = .shared
     ) {
@@ -174,6 +182,8 @@ final class FloatingViewportWindowController: NSObject, ObservableObject, NSWind
         self.liveTerminalModel = liveTerminalModel
         self.hudController = hudController
         self.virtualDisplayManager = virtualDisplayManager
+        self.sshConnectionManager = sshConnectionManager
+        self.telemetryModel = telemetryModel
         self.policyStore = policyStore
         self.themeStore = themeStore
         self.screenAlwaysOnTop = preferences.screenAlwaysOnTop
@@ -234,6 +244,8 @@ final class FloatingViewportWindowController: NSObject, ObservableObject, NSWind
             hudController: hudController,
             virtualDisplayManager: virtualDisplayManager,
             agentVMManager: agentVMManager,
+            sshConnectionManager: sshConnectionManager,
+            telemetryModel: telemetryModel,
             themeStore: themeStore,
             policyStore: policyStore
         )
@@ -243,6 +255,8 @@ final class FloatingViewportWindowController: NSObject, ObservableObject, NSWind
             screenPreviewModel: screenPreviewModel,
             hudController: hudController,
             virtualDisplayManager: virtualDisplayManager,
+            sshConnectionManager: sshConnectionManager,
+            telemetryModel: telemetryModel,
             themeStore: themeStore,
             policyStore: policyStore
         )
@@ -442,6 +456,8 @@ private struct FloatingScreenPiPView: View {
     #if arch(arm64)
     @ObservedObject var agentVMManager: AgentVMManager
     #endif
+    let sshConnectionManager: SSHGuestConnectionManager?
+    let telemetryModel: ExecutionTelemetryModel?
     @ObservedObject var themeStore: ShermanStThemeStore
     let policyStore: SupervisedGUIPolicyStore
 
@@ -449,9 +465,9 @@ private struct FloatingScreenPiPView: View {
         VStack(spacing: 0) {
             // Compact PiP header bar
             HStack(spacing: 10) {
-                Image(systemName: policyStore.executionTargetMode == .agentVM ? "desktopcomputer" : "macwindow")
+                Image(systemName: policyStore.executionTargetMode.sfSymbol)
                     .foregroundStyle(.secondary)
-                Text(policyStore.executionTargetMode == .agentVM ? "Agent VM Screen" : "My Mac Preview")
+                Text(policyStore.executionTargetMode.shortLabel)
                     .font(.caption.weight(.semibold))
 
                 if hudController.activeSession != nil {
@@ -554,6 +570,14 @@ private struct FloatingScreenPiPView: View {
                         }
                         .padding()
                     }
+                } else if policyStore.executionTargetMode == .remoteSSH,
+                          let sshConnectionManager,
+                          let telemetryModel {
+                    RemoteSSHLiveViewportCard(
+                        sshConnectionManager: sshConnectionManager,
+                        screenPreviewModel: screenPreviewModel,
+                        telemetryModel: telemetryModel
+                    )
                 } else {
                     hostPreviewBody
                 }
@@ -562,6 +586,14 @@ private struct FloatingScreenPiPView: View {
                     Image(nsImage: liveImg)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
+                } else if policyStore.executionTargetMode == .remoteSSH,
+                          let sshConnectionManager,
+                          let telemetryModel {
+                    RemoteSSHLiveViewportCard(
+                        sshConnectionManager: sshConnectionManager,
+                        screenPreviewModel: screenPreviewModel,
+                        telemetryModel: telemetryModel
+                    )
                 } else {
                     hostPreviewBody
                 }

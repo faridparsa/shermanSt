@@ -320,6 +320,13 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
     private var pendingProtectedReadGrantIDs: Set<String> = []
     private var activeGUISession: SupervisedGUISessionSnapshot?
     private var activeTerminalSession: SupervisedTerminalSessionSnapshot?
+    private var targetSessionGeneration: UInt64 = 0
+    private var activeTargetRoot: (token: TargetRootToken, commitToken: CommitRootToken)?
+    private var currentDisplayGeneration: UInt64 = 1
+    private var currentDisplayDimensions: ExecutionDisplaySize?
+    private var lastCapturedDisplayGeneration: UInt64?
+    private var staleDisplayNeedsRecapture: Bool = false
+    private var hasGUIActivityOnCurrentDisplay: Bool = false
 
     package convenience init(replayLedger: CanonicalReplayLedger = CanonicalReplayLedger()) {
         self.init(
@@ -489,12 +496,13 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
 
     /// Evaluates a GUI/screen operation atomically against:
     /// 1) Mandatory Anti-Self-Approval hard-block (never prompts),
-    /// 2) Per-action escalation for destructive shortcuts and sensitive apps,
+    /// 2) Per-action escalation for destructive shortcuts, sensitive apps, and non-allowlisted open apps,
     /// 3) Active time-boxed supervised GUI session state (active vs. paused vs. none).
     package func evaluateGUIOperation(
         antiSelfApprovalHit: String?,
         destructiveReason: String?,
         sensitiveAppReason: String?,
+        nonAllowlistedAppReason: String? = nil,
         requestedSessionDuration: SupervisedGUISessionDuration = .tenMinutes,
         actionBudgetLimit: Int? = nil,
         consumeActionBudget: Bool = false,
@@ -513,6 +521,10 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
 
         if let sensitiveAppReason, !sensitiveAppReason.isEmpty {
             return .requirePerActionApproval(reason: sensitiveAppReason)
+        }
+
+        if let nonAllowlistedAppReason, !nonAllowlistedAppReason.isEmpty {
+            return .requirePerActionApproval(reason: nonAllowlistedAppReason)
         }
 
         guard let session = activeGUISession else {
@@ -1431,6 +1443,217 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
               grant.value.origin == .localControlPanel,
               now >= grant.value.createdAt, now < grant.value.expiresAt else { return false }
         return true
+    }
+
+    // MARK: - Remote/VM Target Root Generations (I_8, I_11)
+
+    package func activeTargetRootSnapshot() -> TargetRootToken? {
+        lock.lock(); defer { lock.unlock() }
+        return activeTargetRoot?.token
+    }
+
+    package func activeTargetCommitRootToken() -> CommitRootToken? {
+        lock.lock(); defer { lock.unlock() }
+        return activeTargetRoot?.commitToken
+    }
+
+    package func isTargetRootActive(_ token: TargetRootToken) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let current = activeTargetRoot else { return false }
+        return current.token == token && activeRoots[current.commitToken.id] == current.commitToken
+    }
+
+    @discardableResult
+    package func activateTargetRoot(
+        mode: ExecutionTargetMode,
+        targetID: String,
+        displayDimensions: ExecutionDisplaySize? = nil
+    ) -> TargetRootToken? {
+        let trimmedTarget = targetID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTarget.isEmpty, (mode == .remoteSSH || mode == .agentVM) else { return nil }
+
+        lock.lock()
+        var cancelledHandles: [any CanonicalEffectExecutionHandle] = []
+        if let previous = activeTargetRoot {
+            cancelledHandles.append(contentsOf: retireRootLocked(id: previous.commitToken.id, invalidatePendingApprovals: true))
+            activeTargetRoot = nil
+        }
+
+        targetSessionGeneration &+= 1
+        let gen = max(1, targetSessionGeneration)
+        if gen != targetSessionGeneration {
+            targetSessionGeneration = gen
+        }
+        let targetToken = TargetRootToken(mode: mode, targetID: trimmedTarget, sessionGeneration: gen)
+        let descriptor = TargetSessionRootDescriptor(identityFingerprint: "target-root:\(targetToken.rawToken)")
+        let commitToken = CommitRootToken(id: targetToken.rawToken, descriptor: descriptor)
+
+        activeRoots[commitToken.id] = commitToken
+        seenRootIDs.insert(commitToken.id)
+        activeTargetRoot = (token: targetToken, commitToken: commitToken)
+
+        currentDisplayGeneration &+= 1
+        currentDisplayDimensions = displayDimensions
+        if lastCapturedDisplayGeneration != nil || hasGUIActivityOnCurrentDisplay {
+            staleDisplayNeedsRecapture = true
+        }
+        lock.unlock()
+
+        cancelledHandles.forEach { $0.requestCancellation() }
+        return targetToken
+    }
+
+    @discardableResult
+    package func retireCurrentTargetRoot(invalidatePendingApprovals: Bool = true) -> TargetRootToken? {
+        lock.lock()
+        guard let previous = activeTargetRoot else {
+            lock.unlock()
+            return nil
+        }
+        activeTargetRoot = nil
+        let handles = retireRootLocked(id: previous.commitToken.id, invalidatePendingApprovals: invalidatePendingApprovals)
+        currentDisplayGeneration &+= 1
+        currentDisplayDimensions = nil
+        if lastCapturedDisplayGeneration != nil || hasGUIActivityOnCurrentDisplay {
+            staleDisplayNeedsRecapture = true
+        }
+        lock.unlock()
+
+        handles.forEach { $0.requestCancellation() }
+        return previous.token
+    }
+
+    private func retireRootLocked(
+        id retiredRootID: String,
+        invalidatePendingApprovals: Bool
+    ) -> [any CanonicalEffectExecutionHandle] {
+        activeRoots.removeValue(forKey: retiredRootID)
+        let retiringReadPlanIDs = protectedReadPlans.compactMap { operationID, plan in
+            plan.root.id == retiredRootID ? operationID : nil
+        }
+        for operationID in retiringReadPlanIDs {
+            if let plan = protectedReadPlans.removeValue(forKey: operationID) {
+                pendingProtectedReadGrantIDs.remove(plan.grantID)
+            }
+        }
+        for (operationID, var operation) in operations
+        where operation.effect.root.id == retiredRootID && operation.state == .prepared {
+            operation.state = .failed
+            operations[operationID] = operation
+        }
+        var handles: [any CanonicalEffectExecutionHandle] = []
+        for (operationID, var operation) in operations
+        where operation.effect.root.id == retiredRootID && (operation.state == .started || operation.state == .unknown) {
+            operation.state = .cancellationRequested
+            if let handle = operation.executionHandle { handles.append(handle) }
+            operations[operationID] = operation
+        }
+        if invalidatePendingApprovals {
+            for (approvalID, var approval) in approvals
+            where approval.state == .pending || approval.state == .approved {
+                switch approval.challenge.binding {
+                case .bridgeTransfer, .supervisedGUISession, .guiAction, .supervisedTerminalSession:
+                    approval.state = .invalidated
+                    approvals[approvalID] = approval
+                default:
+                    break
+                }
+            }
+        }
+        return handles
+    }
+
+    // MARK: - Monotonic Display Generation & Bounds Guard (I_12)
+
+    package func displayStateSnapshot() -> (
+        generation: UInt64,
+        dimensions: ExecutionDisplaySize?,
+        lastCapturedGeneration: UInt64?,
+        needsRecapture: Bool
+    ) {
+        lock.lock(); defer { lock.unlock() }
+        return (currentDisplayGeneration, currentDisplayDimensions, lastCapturedDisplayGeneration, staleDisplayNeedsRecapture)
+    }
+
+    @discardableResult
+    package func bumpDisplayGeneration(dimensions: ExecutionDisplaySize? = nil) -> UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        currentDisplayGeneration &+= 1
+        currentDisplayDimensions = dimensions
+        if lastCapturedDisplayGeneration != nil || hasGUIActivityOnCurrentDisplay {
+            staleDisplayNeedsRecapture = true
+        }
+        return currentDisplayGeneration
+    }
+
+    package func updateDisplayDimensionsWithoutBump(_ dimensions: ExecutionDisplaySize?) {
+        lock.lock(); defer { lock.unlock() }
+        currentDisplayDimensions = dimensions
+    }
+
+    package func recordScreenCaptureCompleted(
+        displayGeneration: UInt64,
+        dimensions: ExecutionDisplaySize
+    ) {
+        lock.lock(); defer { lock.unlock() }
+        guard displayGeneration == currentDisplayGeneration else { return }
+        currentDisplayDimensions = dimensions
+        lastCapturedDisplayGeneration = displayGeneration
+        staleDisplayNeedsRecapture = false
+        hasGUIActivityOnCurrentDisplay = true
+    }
+
+    package func validateDisplayCoordinates(
+        x: Double,
+        y: Double,
+        expectedDisplayGeneration: UInt64? = nil
+    ) -> DisplayCoordinateValidationResult {
+        lock.lock(); defer { lock.unlock() }
+
+        if staleDisplayNeedsRecapture {
+            let sizeText = currentDisplayDimensions.map { "\($0.width)x\($0.height)" } ?? "unknown"
+            return .failClosed(
+                code: .displayChangedRecaptureRequired,
+                currentGeneration: currentDisplayGeneration,
+                currentDimensions: currentDisplayDimensions,
+                reason: "\(RemoteTargetErrorCode.displayChangedRecaptureRequired.rawValue): Display configuration changed (current generation \(currentDisplayGeneration), size \(sizeText)). Call screen.capture before submitting GUI coordinates."
+            )
+        }
+
+        if let expected = expectedDisplayGeneration, expected != currentDisplayGeneration {
+            let sizeText = currentDisplayDimensions.map { "\($0.width)x\($0.height)" } ?? "unknown"
+            return .failClosed(
+                code: .displayChangedRecaptureRequired,
+                currentGeneration: currentDisplayGeneration,
+                currentDimensions: currentDisplayDimensions,
+                reason: "\(RemoteTargetErrorCode.displayChangedRecaptureRequired.rawValue): Submitted coordinates belong to stale display_generation \(expected) (current generation \(currentDisplayGeneration), size \(sizeText)). Call screen.capture first."
+            )
+        }
+
+        if let dims = currentDisplayDimensions, dims.width > 0, dims.height > 0 {
+            let inBounds = x.isFinite && y.isFinite &&
+                x >= 0 && y >= 0 &&
+                x < Double(dims.width) && y < Double(dims.height)
+            if !inBounds {
+                return .failClosed(
+                    code: .coordinatesOutOfBounds,
+                    currentGeneration: currentDisplayGeneration,
+                    currentDimensions: dims,
+                    reason: "\(RemoteTargetErrorCode.coordinatesOutOfBounds.rawValue): Point (\(Int(x)), \(Int(y))) is outside logical display bounds \(dims.width)x\(dims.height) (display_generation \(currentDisplayGeneration))."
+                )
+            }
+        }
+
+        hasGUIActivityOnCurrentDisplay = true
+        return .valid(generation: currentDisplayGeneration, dimensions: currentDisplayDimensions)
+    }
+}
+
+private final class TargetSessionRootDescriptor: CanonicalRootDescriptor, Sendable {
+    let identityFingerprint: String
+
+    init(identityFingerprint: String) {
+        self.identityFingerprint = identityFingerprint
     }
 }
 

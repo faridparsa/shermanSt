@@ -6,6 +6,7 @@ import ShermanStCore
 @MainActor
 final class AppsSettingsModel: ObservableObject {
     @Published var allowedBundles: [String] = []
+    @Published var allowedRemoteApps: [String] = []
     @Published var newBundleInput: String = ""
     @Published var sensitiveBundles: [String] = []
     @Published var newSensitiveBundleInput: String = ""
@@ -13,6 +14,8 @@ final class AppsSettingsModel: ObservableObject {
     @Published var selectedKillSwitch: EmergencyKillSwitchShortcut = .controlOptionK
     @Published var effectiveKillSwitchSymbol: String = SupervisedGUIPolicyStore.shared.effectiveKillSwitchShortcut.displaySymbol
     @Published var selectedActionBudget: SupervisedGUIActionBudget = .unlimited
+    @Published var redactNonAllowlistedAppsInScreenshots: Bool = false
+    @Published var targetScopedFilesInAgentVM: Bool = true
     @Published var vmHardwareProfile: AgentVMHardwareProfile = AgentVMHardwareProfile()
     @Published var statusMessage: String?
 
@@ -30,22 +33,41 @@ final class AppsSettingsModel: ObservableObject {
 
     func reload() {
         allowedBundles = allowlistStore.allowedBundleIdentifiers()
+        allowedRemoteApps = allowlistStore.allowedTargetAppNames()
         sensitiveBundles = guiPolicyStore.sensitiveBundleIdentifiers()
         selectedDuration = guiPolicyStore.sessionDuration
         selectedKillSwitch = guiPolicyStore.killSwitchShortcut
         effectiveKillSwitchSymbol = guiPolicyStore.effectiveKillSwitchShortcut.displaySymbol
         selectedActionBudget = guiPolicyStore.actionBudget
+        redactNonAllowlistedAppsInScreenshots = guiPolicyStore.redactNonAllowlistedAppsInScreenshots
+        targetScopedFilesInAgentVM = guiPolicyStore.targetScopedFilesInAgentVM
         vmHardwareProfile = guiPolicyStore.vmHardwareProfile
     }
 
     func addAllowedBundleFromInput() {
         let trimmed = newBundleInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard allowlistStore.addBundleIdentifier(trimmed) else {
-            statusMessage = "Enter a valid reverse-DNS bundle identifier (e.g., com.apple.Safari)."
+        guard allowlistStore.addTargetAppIdentifier(trimmed) else {
+            statusMessage = "Enter a valid bundle identifier (e.g., com.apple.Safari) or remote app name (e.g., firefox)."
             return
         }
         newBundleInput = ""
-        statusMessage = "Added '\(trimmed)' to app.open allowlist."
+        statusMessage = "Added '\(trimmed)' to Sherman St allowlist."
+        reload()
+    }
+
+    func updateRedactNonAllowlistedApps(_ enabled: Bool) {
+        guiPolicyStore.redactNonAllowlistedAppsInScreenshots = enabled
+        redactNonAllowlistedAppsInScreenshots = enabled
+    }
+
+    func updateTargetScopedFilesInAgentVM(_ enabled: Bool) {
+        guiPolicyStore.targetScopedFilesInAgentVM = enabled
+        targetScopedFilesInAgentVM = enabled
+    }
+
+    func removeAllowedRemoteApp(_ name: String) {
+        allowlistStore.removeTargetAppIdentifier(name)
+        statusMessage = "Removed '\(name)' from remote/target allowlist."
         reload()
     }
 
@@ -186,8 +208,30 @@ struct AllowedAppsSectionView: View {
                 }
             }
 
+            if !model.allowedRemoteApps.isEmpty {
+                Divider().overlay(Color.white.opacity(0.08))
+                Text("REMOTE / LINUX TARGET APPS")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                ForEach(model.allowedRemoteApps, id: \.self) { appName in
+                    HStack {
+                        Text(appName)
+                            .font(.system(size: 11.5, design: .monospaced))
+                        Spacer()
+                        Button(role: .destructive) {
+                            model.removeAllowedRemoteApp(appName)
+                        } label: {
+                            Image(systemName: "trash")
+                                .foregroundStyle(ObsidianPalette.crimson)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
             HStack(spacing: 8) {
-                TextField("Bundle ID (e.g., com.apple.Safari)", text: $model.newBundleInput)
+                TextField("Bundle ID (e.g., com.apple.Safari) or app name", text: $model.newBundleInput)
                     .textFieldStyle(.obsidian(accent: ObsidianPalette.emerald))
                 Button("Add") {
                     model.addAllowedBundleFromInput()

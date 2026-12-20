@@ -36,6 +36,7 @@ struct ObsidianDesktopView: View {
     let benchStore: PromptTestBenchStore
     let readinessModel: StartupReadinessModel
     let backdropStore: BackdropStudioStore = .shared
+    var sshConnectionManager: SSHGuestConnectionManager? = nil
     let policyStore: SupervisedGUIPolicyStore
     let selectedMode: ExecutionTargetMode
     let screenRecordingGranted: Bool
@@ -69,6 +70,7 @@ struct ObsidianDesktopView: View {
                         onSwitchMode: onSwitchMode,
                         onOpenReadinessChecklist: onOpenReadinessChecklist,
                         connectionPopoverBuilder: connectionPopoverBuilder,
+                        sshConnectionManager: sshConnectionManager,
                         agentVMManager: agentVMManager
                     )
                     .zIndex(15_000)
@@ -211,6 +213,7 @@ struct ObsidianDesktopView: View {
                         onSwitchMode: onSwitchMode,
                         onOpenReadinessChecklist: onOpenReadinessChecklist,
                         connectionPopoverBuilder: connectionPopoverBuilder,
+                        sshConnectionManager: sshConnectionManager,
                         agentVMManager: agentVMManager
                     ).dropdownItems(for: activeBarID)
 
@@ -277,6 +280,7 @@ struct ObsidianDesktopView: View {
                 selectedMode: selectedMode,
                 virtualDisplayManager: virtualDisplayManager,
                 agentVMManager: agentVMManager,
+                sshConnectionManager: sshConnectionManager,
                 screenPreviewModel: screenPreviewModel,
                 floatingController: floatingController,
                 projectWorkspaceManager: projectWorkspaceManager,
@@ -289,6 +293,7 @@ struct ObsidianDesktopView: View {
             LiveScreenFeedContentView(
                 selectedMode: selectedMode,
                 virtualDisplayManager: virtualDisplayManager,
+                sshConnectionManager: sshConnectionManager,
                 screenPreviewModel: screenPreviewModel,
                 floatingController: floatingController,
                 projectWorkspaceManager: projectWorkspaceManager,
@@ -378,6 +383,7 @@ struct ObsidianDesktopView: View {
                 themeStore: themeStore,
                 selectedMode: selectedMode,
                 agentVMManager: agentVMManager,
+                sshConnectionManager: sshConnectionManager,
                 onOpenRunReviewPair: { proj, run in
                     desktopStore.openRunReviewPair(project: proj, run: run)
                 },
@@ -396,6 +402,7 @@ struct ObsidianDesktopView: View {
                 workspaceManager: projectWorkspaceManager,
                 themeStore: themeStore,
                 selectedMode: selectedMode,
+                sshConnectionManager: sshConnectionManager,
                 onOpenRunReviewPair: { proj, run in
                     desktopStore.openRunReviewPair(project: proj, run: run)
                 },
@@ -502,7 +509,8 @@ struct ObsidianDesktopView: View {
                 projectWorkspaceManager: projectWorkspaceManager,
                 taskCompletionMonitor: taskCompletionMonitor,
                 hudController: hudController,
-                agentVMManager: agentVMManager
+                agentVMManager: agentVMManager,
+                sshConnectionManager: sshConnectionManager
             )
             #else
             SettingsAppContentView(
@@ -515,7 +523,8 @@ struct ObsidianDesktopView: View {
                 floatingController: floatingController,
                 projectWorkspaceManager: projectWorkspaceManager,
                 taskCompletionMonitor: taskCompletionMonitor,
-                hudController: hudController
+                hudController: hudController,
+                sshConnectionManager: sshConnectionManager
             )
             #endif
 

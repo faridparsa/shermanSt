@@ -47,11 +47,16 @@ struct ApprovalCenterView: View {
                 } else {
                     LazyVStack(spacing: 10) {
                         ForEach(model.pendingChallenges) { challenge in
+                            let challengeMeta = model.metadata(for: challenge.id)
                             ApprovalPromptView(
                                 challenge: challenge,
+                                metadata: challengeMeta,
                                 onApprove: {
                                     Task { await model.approve(challengeID: challenge.id) }
                                 },
+                                onApproveAndAddToAllowlist: challengeMeta?.addToAllowlistAction != nil ? {
+                                    Task { await model.approveAndAddToAllowlist(challengeID: challenge.id) }
+                                } : nil,
                                 onDecline: {
                                     Task { await model.decline(challengeID: challenge.id) }
                                 }

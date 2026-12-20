@@ -336,6 +336,9 @@ final class SupervisedGUIPolicyStore: @unchecked Sendable {
     static let miniHUDAutoHideWhenIdleDefaultsKey = "miniHUD.autoHideWhenIdle"
     static let miniHUDAutoShowOnActivityDefaultsKey = "miniHUD.autoShowOnActivity"
     static let miniHUDSettingsDidChangeNotification = Notification.Name("ShermanSt.miniHUDSettingsDidChange")
+    static let redactNonAllowlistedAppsDefaultsKey = "gui.redactNonAllowlistedAppsInScreenshots"
+    static let targetScopedFilesInAgentVMDefaultsKey = "vm.targetScopedFilesInAgentVM"
+    static let guiPolicyDidChangeNotification = Notification.Name("ShermanSt.guiPolicyDidChange")
 
     static let shared = SupervisedGUIPolicyStore()
 
@@ -676,6 +679,38 @@ final class SupervisedGUIPolicyStore: @unchecked Sendable {
 
     func currentSensitivePolicy() -> SupervisedGUISensitiveAppPolicy {
         SupervisedGUISensitiveAppPolicy(denylistedBundleIdentifiers: sensitiveBundleIdentifiers())
+    }
+
+    var redactNonAllowlistedAppsInScreenshots: Bool {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            guard defaults.object(forKey: Self.redactNonAllowlistedAppsDefaultsKey) != nil else {
+                return false
+            }
+            return defaults.bool(forKey: Self.redactNonAllowlistedAppsDefaultsKey)
+        }
+        set {
+            lock.lock()
+            defaults.set(newValue, forKey: Self.redactNonAllowlistedAppsDefaultsKey)
+            lock.unlock()
+            NotificationCenter.default.post(name: Self.guiPolicyDidChangeNotification, object: nil)
+        }
+    }
+
+    var targetScopedFilesInAgentVM: Bool {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            guard defaults.object(forKey: Self.targetScopedFilesInAgentVMDefaultsKey) != nil else {
+                return true
+            }
+            return defaults.bool(forKey: Self.targetScopedFilesInAgentVMDefaultsKey)
+        }
+        set {
+            lock.lock()
+            defaults.set(newValue, forKey: Self.targetScopedFilesInAgentVMDefaultsKey)
+            lock.unlock()
+            NotificationCenter.default.post(name: Self.guiPolicyDidChangeNotification, object: nil)
+        }
     }
 
     private func currentDenylistLocked() -> [String] {

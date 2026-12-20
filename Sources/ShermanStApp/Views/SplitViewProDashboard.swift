@@ -70,6 +70,7 @@ struct SplitViewProDashboard: View {
     let mountedVolumeBrowserModel: MountedVolumeBrowserModel?
     @ObservedObject var projectWorkspaceManager: ProjectWorkspaceManager
     @ObservedObject var taskCompletionMonitor: TaskCompletionMonitor
+    var sshConnectionManager: SSHGuestConnectionManager? = nil
     let policyStore: SupervisedGUIPolicyStore
     let selectedMode: ExecutionTargetMode
     let screenRecordingGranted: Bool
@@ -717,6 +718,7 @@ struct SplitViewProDashboard: View {
                     workspaceManager: projectWorkspaceManager,
                     themeStore: themeStore,
                     selectedMode: selectedMode,
+                    sshConnectionManager: sshConnectionManager,
                     onSelectRunForWorkspace: { run in
                         projectWorkspaceManager.loadSelectedRunIntoWorkspace(
                             run: run,

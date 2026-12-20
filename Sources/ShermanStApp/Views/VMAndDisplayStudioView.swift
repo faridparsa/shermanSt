@@ -171,6 +171,7 @@ struct VMAndDisplayStudioView: View {
                         case .hostMac: return "laptopcomputer"
                         case .virtualDisplay: return "display.2"
                         case .agentVM: return "server.rack"
+                        case .remoteSSH: return "network"
                         }
                     }()
                     Button {

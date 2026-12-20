@@ -68,6 +68,7 @@ final class SettingsWindowController: NSObject, ObservableObject {
     private let projectWorkspaceManager: ProjectWorkspaceManager
     private let taskCompletionMonitor: TaskCompletionMonitor
     private let hudController: SupervisionHUDController
+    private var sshConnectionManager: SSHGuestConnectionManager?
     #if arch(arm64)
     private let agentVMManager: AgentVMManager
     #endif
@@ -85,7 +86,8 @@ final class SettingsWindowController: NSObject, ObservableObject {
         projectWorkspaceManager: ProjectWorkspaceManager,
         taskCompletionMonitor: TaskCompletionMonitor,
         hudController: SupervisionHUDController,
-        agentVMManager: AgentVMManager
+        agentVMManager: AgentVMManager,
+        sshConnectionManager: SSHGuestConnectionManager? = nil
     ) {
         self.themeStore = themeStore
         self.layoutStore = layoutStore
@@ -97,6 +99,7 @@ final class SettingsWindowController: NSObject, ObservableObject {
         self.taskCompletionMonitor = taskCompletionMonitor
         self.hudController = hudController
         self.agentVMManager = agentVMManager
+        self.sshConnectionManager = sshConnectionManager
         super.init()
     }
     #else
@@ -109,7 +112,8 @@ final class SettingsWindowController: NSObject, ObservableObject {
         floatingController: FloatingViewportWindowController,
         projectWorkspaceManager: ProjectWorkspaceManager,
         taskCompletionMonitor: TaskCompletionMonitor,
-        hudController: SupervisionHUDController
+        hudController: SupervisionHUDController,
+        sshConnectionManager: SSHGuestConnectionManager? = nil
     ) {
         self.themeStore = themeStore
         self.layoutStore = layoutStore
@@ -120,6 +124,7 @@ final class SettingsWindowController: NSObject, ObservableObject {
         self.projectWorkspaceManager = projectWorkspaceManager
         self.taskCompletionMonitor = taskCompletionMonitor
         self.hudController = hudController
+        self.sshConnectionManager = sshConnectionManager
         super.init()
     }
     #endif
@@ -159,7 +164,8 @@ final class SettingsWindowController: NSObject, ObservableObject {
             projectWorkspaceManager: projectWorkspaceManager,
             taskCompletionMonitor: taskCompletionMonitor,
             hudController: hudController,
-            agentVMManager: agentVMManager
+            agentVMManager: agentVMManager,
+            sshConnectionManager: sshConnectionManager
         )
         #else
         let rootView = SettingsAppContentView(
@@ -172,7 +178,8 @@ final class SettingsWindowController: NSObject, ObservableObject {
             floatingController: floatingController,
             projectWorkspaceManager: projectWorkspaceManager,
             taskCompletionMonitor: taskCompletionMonitor,
-            hudController: hudController
+            hudController: hudController,
+            sshConnectionManager: sshConnectionManager
         )
         #endif
 
@@ -197,6 +204,7 @@ struct SettingsAppContentView: View {
     #if arch(arm64)
     @ObservedObject var agentVMManager: AgentVMManager
     #endif
+    var sshConnectionManager: SSHGuestConnectionManager? = nil
 
     @StateObject private var tunnelModel = TunnelConnectionSettingsModel()
     @StateObject private var securityModel = SecuritySettingsModel()
@@ -1139,6 +1147,61 @@ struct SettingsAppContentView: View {
                             label: { $0.displayName },
                             tint: ObsidianPalette.cyan
                         )
+                    }
+
+                    Divider().overlay(Color.white.opacity(0.08))
+
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Redact non-allowlisted apps in screenshots")
+                                .font(.caption.weight(.semibold))
+                            Text("Automatically excludes windows outside Allowed Apps when capturing Host Mac & Virtual Display.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        ObsidianToggleSwitch(
+                            isOn: Binding(
+                                get: { appsModel.redactNonAllowlistedAppsInScreenshots },
+                                set: { appsModel.updateRedactNonAllowlistedApps($0) }
+                            ),
+                            tint: ObsidianPalette.cyan
+                        )
+                    }
+
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Target-scoped files in Agent VM")
+                                .font(.caption.weight(.semibold))
+                            Text("Routes file.* operations strictly to the active Agent VM guest root instead of host Mac.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        ObsidianToggleSwitch(
+                            isOn: Binding(
+                                get: { appsModel.targetScopedFilesInAgentVM },
+                                set: { appsModel.updateTargetScopedFilesInAgentVM($0) }
+                            ),
+                            tint: ObsidianPalette.emerald
+                        )
+                    }
+
+                    if let sshManager = sshConnectionManager {
+                        Divider().overlay(Color.white.opacity(0.08))
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Remote SSH Targets (\(sshManager.profiles.count))")
+                                    .font(.caption.weight(.semibold))
+                                Text(sshManager.selectedProfile.map { "Selected: \($0.alias) (\($0.userAtHost)) · root: \($0.pinnedRemoteRoot)" } ?? "No Remote SSH target onboarded yet.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            ObsidianActionButton(title: "Add / Onboarding…", symbol: "network.badge.shield.half.filled", tint: ObsidianPalette.emerald, compact: true) {
+                                sshManager.openOnboarding(editing: nil)
+                            }
+                        }
                     }
 
                     Text(appsModel.selectedDuration.isSessionModeEnabled

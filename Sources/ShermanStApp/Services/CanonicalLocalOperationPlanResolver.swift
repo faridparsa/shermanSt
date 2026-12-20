@@ -305,9 +305,10 @@ actor CanonicalLocalOperationPlanResolver {
             payloadValues = ["file.list", rootID, path]
         case let .appOpen(bundleIdentifier):
             payloadValues = ["app.open", bundleIdentifier]
-        case .fileRead, .fileMoveToTrash, .filePermanentDelete, .terminalRun,
+        case .fileRead, .fileWrite, .fileMoveToTrash, .filePermanentDelete, .terminalRun,
              .screenCapture, .guiClick, .guiType, .guiHotkey, .guiScroll,
-             .runStart, .runComplete:
+             .runStart, .runComplete,
+             .bridgePushToTarget, .bridgePullFromTarget, .sessionWait:
             payloadValues = [request.operation.rawValue]
         }
         let values = [

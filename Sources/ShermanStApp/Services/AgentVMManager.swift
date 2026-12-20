@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Darwin
 import Foundation
 import ShermanStCore
@@ -431,6 +432,26 @@ final class AgentVMVsockHostBroker: @unchecked Sendable {
         let continuation: CheckedContinuation<AgentVMVsockResponse, Error>
     }
 
+    private struct PendingUploadAck {
+        let onProgress: (@Sendable (UInt64) -> Void)?
+        let continuation: CheckedContinuation<AgentVMFileAckPayload, Error>
+    }
+
+    private final class DownloadBuffer {
+        var data = Data()
+        var hasher = SHA256()
+        let onProgress: (@Sendable (UInt64) -> Void)?
+        let continuation: CheckedContinuation<(data: Data, sha256: String), Error>
+
+        init(
+            onProgress: (@Sendable (UInt64) -> Void)?,
+            continuation: CheckedContinuation<(data: Data, sha256: String), Error>
+        ) {
+            self.onProgress = onProgress
+            self.continuation = continuation
+        }
+    }
+
     private final class VsockConnectionBox: @unchecked Sendable {
         let connection: VZVirtioSocketConnection
         let identifier: ObjectIdentifier
@@ -453,6 +474,9 @@ final class AgentVMVsockHostBroker: @unchecked Sendable {
     private var retainedConnection: VsockConnectionBox?
     private var fileDescriptor: Int32 = -1
     private var pendingCalls: [String: PendingCall] = [:]
+    private var pendingUploads: [UInt32: PendingUploadAck] = [:]
+    private var activeDownloads: [UInt32: DownloadBuffer] = [:]
+    private var nextStreamCounter: UInt32 = 100
     private var writeLock = NSLock()
     private var onStateChange: (@Sendable (Bool) -> Void)?
 
@@ -475,18 +499,23 @@ final class AgentVMVsockHostBroker: @unchecked Sendable {
         lock.lock()
         let oldCalls = pendingCalls
         pendingCalls.removeAll()
+        let oldUploads = pendingUploads
+        pendingUploads.removeAll()
+        let oldDownloads = activeDownloads
+        activeDownloads.removeAll()
         retainedConnection = box
         fileDescriptor = fd
         let stateCallback = onStateChange
         lock.unlock()
 
-        for (_, call) in oldCalls {
-            call.continuation.resume(throwing: NSError(
-                domain: "ShermanSt.AgentVM",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Guest agent vsock connection was replaced."]
-            ))
-        }
+        let replacedError = NSError(
+            domain: "ShermanSt.AgentVM",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "Guest agent vsock connection was replaced."]
+        )
+        for (_, call) in oldCalls { call.continuation.resume(throwing: replacedError) }
+        for (_, up) in oldUploads { up.continuation.resume(throwing: replacedError) }
+        for (_, dl) in oldDownloads { dl.continuation.resume(throwing: replacedError) }
         stateCallback?(true)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -501,17 +530,22 @@ final class AgentVMVsockHostBroker: @unchecked Sendable {
         fileDescriptor = -1
         let calls = pendingCalls
         pendingCalls.removeAll()
+        let uploads = pendingUploads
+        pendingUploads.removeAll()
+        let downloads = activeDownloads
+        activeDownloads.removeAll()
         let stateCallback = onStateChange
         lock.unlock()
 
         connBox?.closeOnMain()
-        for (_, call) in calls {
-            call.continuation.resume(throwing: NSError(
-                domain: "ShermanSt.AgentVM",
-                code: 2,
-                userInfo: [NSLocalizedDescriptionKey: reason]
-            ))
-        }
+        let err = NSError(
+            domain: "ShermanSt.AgentVM",
+            code: 2,
+            userInfo: [NSLocalizedDescriptionKey: reason]
+        )
+        for (_, call) in calls { call.continuation.resume(throwing: err) }
+        for (_, up) in uploads { up.continuation.resume(throwing: err) }
+        for (_, dl) in downloads { dl.continuation.resume(throwing: err) }
         stateCallback?(false)
     }
 
@@ -567,6 +601,143 @@ final class AgentVMVsockHostBroker: @unchecked Sendable {
         }
     }
 
+    func sendCancel(operationID: String, reason: String = "kill-switch") {
+        let cancelPayload = AgentVMCancelPayload(operationID: operationID, reason: reason)
+        guard case .success(let wire) = AgentVMVsockFrameCodec.encodeV2JSON(cancelPayload, kind: .rpcCancel, streamID: 0) else {
+            return
+        }
+        lock.lock()
+        let fd = fileDescriptor
+        lock.unlock()
+        guard fd >= 0 else { return }
+        writeLock.lock()
+        _ = Self.writeAll(wire, to: fd)
+        writeLock.unlock()
+    }
+
+    private func withStateLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
+    private func withWriteLock<T>(_ body: () -> T) -> T {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        return body()
+    }
+
+    func pushBinaryData(
+        _ data: Data,
+        transferID: String,
+        targetPath: String,
+        expectedSHA256: String,
+        onProgress: (@Sendable (UInt64) -> Void)? = nil
+    ) async throws -> AgentVMFileAckPayload {
+        let streamID = withStateLock { () -> UInt32 in
+            nextStreamCounter &+= 1
+            if nextStreamCounter < 100 { nextStreamCounter = 100 }
+            return nextStreamCounter
+        }
+
+        let req = AgentVMVsockRequest(
+            id: UUID().uuidString.lowercased(),
+            method: "bridge.begin_upload",
+            arguments: [
+                "transfer_id": .string(transferID),
+                "stream_id": .int(Int(streamID)),
+                "target_path": .string(targetPath),
+                "expected_size": .int(data.count),
+                "expected_sha256": .string(expectedSHA256)
+            ]
+        )
+        let beginResp = try await send(request: req, timeoutSeconds: 30) { _ in }
+        guard beginResp.ok else {
+            throw NSError(domain: "ShermanSt.AgentVM", code: 30, userInfo: [NSLocalizedDescriptionKey: beginResp.errorMessage ?? "VM bridge.begin_upload failed."])
+        }
+
+        let ack: AgentVMFileAckPayload = try await withCheckedThrowingContinuation { continuation in
+            let canQueue = withStateLock { () -> Bool in
+                let fd = fileDescriptor
+                guard fd >= 0, retainedConnection != nil else { return false }
+                pendingUploads[streamID] = PendingUploadAck(onProgress: onProgress, continuation: continuation)
+                return true
+            }
+            guard canQueue else {
+                continuation.resume(throwing: NSError(domain: "ShermanSt.AgentVM", code: 4, userInfo: [NSLocalizedDescriptionKey: "VM vsock disconnected."]))
+                return
+            }
+
+            Task.detached { [weak self] in
+                guard let self else { return }
+                var offset = 0
+                let chunkLimit = AgentVMVsockFrameCodec.maximumFileChunkBytes
+                while offset < data.count {
+                    let end = min(offset + chunkLimit, data.count)
+                    let chunk = Data(data[offset..<end])
+                    guard case .success(let wire) = AgentVMVsockFrameCodec.encodeV2Frame(AgentVMFrame(kind: .fileChunk, streamID: streamID, payload: chunk)) else {
+                        break
+                    }
+                    let currentFD = self.withStateLock { self.fileDescriptor }
+                    guard currentFD >= 0 else { break }
+                    let ok = self.withWriteLock { Self.writeAll(wire, to: currentFD) }
+                    if !ok {
+                        let removed = self.withStateLock { self.pendingUploads.removeValue(forKey: streamID) }
+                        removed?.continuation.resume(throwing: NSError(domain: "ShermanSt.AgentVM", code: 31, userInfo: [NSLocalizedDescriptionKey: "Failed streaming chunk over vsock."]))
+                        return
+                    }
+                    offset = end
+                    onProgress?(UInt64(offset))
+                }
+            }
+        }
+        guard ack.committed else {
+            throw NSError(domain: "ShermanSt.AgentVM", code: 32, userInfo: [NSLocalizedDescriptionKey: ack.errorMessage ?? "VM upload SHA-256 commit failed."])
+        }
+        return ack
+    }
+
+    func pullBinaryData(
+        transferID: String,
+        targetPath: String,
+        onProgress: (@Sendable (UInt64) -> Void)? = nil
+    ) async throws -> (data: Data, sha256: String) {
+        let streamID = withStateLock { () -> UInt32 in
+            nextStreamCounter &+= 1
+            if nextStreamCounter < 100 { nextStreamCounter = 100 }
+            return nextStreamCounter
+        }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            withStateLock {
+                activeDownloads[streamID] = DownloadBuffer(onProgress: onProgress, continuation: continuation)
+            }
+
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    let req = AgentVMVsockRequest(
+                        id: UUID().uuidString.lowercased(),
+                        method: "bridge.begin_download",
+                        arguments: [
+                            "transfer_id": .string(transferID),
+                            "stream_id": .int(Int(streamID)),
+                            "target_path": .string(targetPath)
+                        ]
+                    )
+                    let resp = try await self.send(request: req, timeoutSeconds: 60) { _ in }
+                    if !resp.ok {
+                        let dl = self.withStateLock { self.activeDownloads.removeValue(forKey: streamID) }
+                        dl?.continuation.resume(throwing: NSError(domain: "ShermanSt.AgentVM", code: 33, userInfo: [NSLocalizedDescriptionKey: resp.errorMessage ?? "VM bridge.begin_download failed."]))
+                    }
+                } catch {
+                    let dl = self.withStateLock { self.activeDownloads.removeValue(forKey: streamID) }
+                    dl?.continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     private func failTimedOutCall(id: String, timeoutSeconds: Int) {
         lock.lock()
         let call = pendingCalls.removeValue(forKey: id)
@@ -581,22 +752,72 @@ final class AgentVMVsockHostBroker: @unchecked Sendable {
     private func readLoop(expectedConnectionID: ObjectIdentifier, fd: Int32) {
         while true {
             guard case .success(let header) = Self.readExact(count: AgentVMVsockFrameCodec.headerByteCount, from: fd),
-                  case .success(let length) = AgentVMVsockFrameCodec.payloadLength(fromHeader: header),
-                  case .success(let payload) = Self.readExact(count: length, from: fd),
-                  case .success(let response) = AgentVMVsockFrameCodec.decodePayload(AgentVMVsockResponse.self, from: payload) else {
+                  case .success(let length) = AgentVMVsockFrameCodec.v2BodyLength(fromHeader: header),
+                  case .success(let body) = Self.readExact(count: length, from: fd),
+                  case .success(let frame) = AgentVMVsockFrameCodec.decodeV2Frame(fromBody: body, legacyDefaultKind: .rpcResponse) else {
                 break
             }
 
-            if response.kind == .stdoutChunk || response.kind == .stderrChunk {
+            switch frame.kind {
+            case .rpcResponse, .rpcEvent:
+                guard case .success(let response) = AgentVMVsockFrameCodec.decodePayload(AgentVMVsockResponse.self, from: frame.payload) else {
+                    continue
+                }
+                if response.kind == .stdoutChunk || response.kind == .stderrChunk {
+                    lock.lock()
+                    let call = pendingCalls[response.id]
+                    lock.unlock()
+                    call?.onChunk(response)
+                } else {
+                    lock.lock()
+                    let call = pendingCalls.removeValue(forKey: response.id)
+                    lock.unlock()
+                    call?.continuation.resume(returning: response)
+                }
+
+            case .fileChunk:
                 lock.lock()
-                let call = pendingCalls[response.id]
+                let dl = activeDownloads[frame.streamID]
                 lock.unlock()
-                call?.onChunk(response)
-            } else {
+                if let dl {
+                    dl.data.append(frame.payload)
+                    dl.hasher.update(data: frame.payload)
+                    dl.onProgress?(UInt64(dl.data.count))
+                }
+
+            case .fileAck:
+                guard case .success(let ack) = AgentVMVsockFrameCodec.decodePayload(AgentVMFileAckPayload.self, from: frame.payload) else {
+                    continue
+                }
                 lock.lock()
-                let call = pendingCalls.removeValue(forKey: response.id)
+                let uploadPending = (ack.committed || ack.errorMessage != nil)
+                    ? pendingUploads.removeValue(forKey: frame.streamID)
+                    : pendingUploads[frame.streamID]
+                let downloadBuffer = (ack.committed || ack.errorMessage != nil)
+                    ? activeDownloads.removeValue(forKey: frame.streamID)
+                    : nil
                 lock.unlock()
-                call?.continuation.resume(returning: response)
+
+                if let uploadPending {
+                    if ack.committed || ack.errorMessage != nil {
+                        uploadPending.continuation.resume(returning: ack)
+                    } else {
+                        uploadPending.onProgress?(ack.ackedOffset)
+                    }
+                }
+                if let downloadBuffer {
+                    let computedSHA = Data(downloadBuffer.hasher.finalize()).map { String(format: "%02x", $0) }.joined()
+                    if !ack.committed {
+                        downloadBuffer.continuation.resume(throwing: NSError(domain: "ShermanSt.AgentVM", code: 34, userInfo: [NSLocalizedDescriptionKey: ack.errorMessage ?? "VM bridge pull aborted."]))
+                    } else if let expected = ack.sha256?.lowercased(), expected != computedSHA {
+                        downloadBuffer.continuation.resume(throwing: NSError(domain: "ShermanSt.AgentVM", code: 35, userInfo: [NSLocalizedDescriptionKey: "SHA256_MISMATCH on pulled VM file."]))
+                    } else {
+                        downloadBuffer.continuation.resume(returning: (downloadBuffer.data, computedSHA))
+                    }
+                }
+
+            case .rpcRequest, .rpcCancel:
+                continue
             }
         }
 
@@ -1444,6 +1665,7 @@ final class AgentVMManager: NSObject, ObservableObject {
     }
 
     func dispatchGuestTool(
+        id: String = UUID().uuidString.lowercased(),
         method: String,
         arguments: [String: AgentVMJSONValue],
         timeoutSeconds: Int,
@@ -1466,7 +1688,7 @@ final class AgentVMManager: NSObject, ObservableObject {
         }
 
         let request = AgentVMVsockRequest(
-            id: UUID().uuidString,
+            id: id,
             method: method,
             arguments: arguments
         )
@@ -1478,6 +1700,40 @@ final class AgentVMManager: NSObject, ObservableObject {
                 onStderrChunk?(text)
             }
         }
+    }
+
+    func pushBinaryData(
+        _ data: Data,
+        transferID: String,
+        targetPath: String,
+        expectedSHA256: String,
+        onProgress: (@Sendable (UInt64) -> Void)? = nil
+    ) async throws -> AgentVMFileAckPayload {
+        guard vmState == .running, guestAgentConnected else {
+            throw NSError(domain: "ShermanSt.AgentVM", code: 21, userInfo: [NSLocalizedDescriptionKey: "Agent VM guest agent is not connected."])
+        }
+        return try await broker.pushBinaryData(
+            data,
+            transferID: transferID,
+            targetPath: targetPath,
+            expectedSHA256: expectedSHA256,
+            onProgress: onProgress
+        )
+    }
+
+    func pullBinaryData(
+        transferID: String,
+        targetPath: String,
+        onProgress: (@Sendable (UInt64) -> Void)? = nil
+    ) async throws -> (data: Data, sha256: String) {
+        guard vmState == .running, guestAgentConnected else {
+            throw NSError(domain: "ShermanSt.AgentVM", code: 21, userInfo: [NSLocalizedDescriptionKey: "Agent VM guest agent is not connected."])
+        }
+        return try await broker.pullBinaryData(transferID: transferID, targetPath: targetPath, onProgress: onProgress)
+    }
+
+    func cancelGuestOperation(operationID: String, reason: String = "kill-switch") {
+        broker.sendCancel(operationID: operationID, reason: reason)
     }
 
     // MARK: - Configuration & Helpers

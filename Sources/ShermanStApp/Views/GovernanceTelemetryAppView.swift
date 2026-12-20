@@ -264,6 +264,7 @@ struct GovernanceTelemetryAppView: View {
                         case .hostMac: return "Local Mac"
                         case .virtualDisplay: return "Virtual"
                         case .agentVM: return "Agent VM"
+                        case .remoteSSH: return "Remote SSH"
                         }
                     },
                     tint: policyStore.executionTargetMode.modeAccentColor,

@@ -475,7 +475,7 @@ struct MCPStdioServer {
         [
             "io.modelcontextprotocol/serverInfo": [
                 "name": "Sherman St",
-                "version": "1.0.0"
+                "version": "1.1.0"
             ]
         ]
     }

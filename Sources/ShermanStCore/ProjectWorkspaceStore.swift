@@ -23,6 +23,7 @@ public struct ShermanProject: Codable, Equatable, Identifiable, Sendable {
     public let createdAt: Date
     public var updatedAt: Date
     public var pinnedVMID: String?
+    public var pinnedTargetID: String?
 
     public init(
         id: String = UUID().uuidString.lowercased(),
@@ -31,7 +32,8 @@ public struct ShermanProject: Codable, Equatable, Identifiable, Sendable {
         description: String = "",
         createdAt: Date = Date(),
         updatedAt: Date = Date(),
-        pinnedVMID: String? = nil
+        pinnedVMID: String? = nil,
+        pinnedTargetID: String? = nil
     ) {
         self.id = id
         self.slug = slug
@@ -40,6 +42,7 @@ public struct ShermanProject: Codable, Equatable, Identifiable, Sendable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.pinnedVMID = pinnedVMID
+        self.pinnedTargetID = pinnedTargetID
     }
 }
 
@@ -125,6 +128,24 @@ public struct SanitizedTraceStep: Codable, Equatable, Identifiable, Sendable {
     public let errorMessage: String?
     public let clickPointX: Double?
     public let clickPointY: Double?
+    public let executionContext: ExecutionContextMetadata?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case timestamp
+        case operation
+        case targetSummary
+        case transport
+        case mode
+        case status
+        case durationMs
+        case sanitizedArguments
+        case responseSummary
+        case errorMessage
+        case clickPointX
+        case clickPointY
+        case executionContext = "execution_context"
+    }
 
     public init(
         id: String,
@@ -139,7 +160,8 @@ public struct SanitizedTraceStep: Codable, Equatable, Identifiable, Sendable {
         responseSummary: String? = nil,
         errorMessage: String? = nil,
         clickPointX: Double? = nil,
-        clickPointY: Double? = nil
+        clickPointY: Double? = nil,
+        executionContext: ExecutionContextMetadata? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -157,6 +179,7 @@ public struct SanitizedTraceStep: Codable, Equatable, Identifiable, Sendable {
         self.errorMessage = errorMessage
         self.clickPointX = clickPointX
         self.clickPointY = clickPointY
+        self.executionContext = executionContext
     }
 }
 
@@ -471,6 +494,26 @@ public final class ProjectWorkspaceStore: @unchecked Sendable {
         var project = try readJSONLocked(ShermanProject.self, rootFD: rootFD, components: slugComponents)
         let normalized = pinnedVMID?.trimmingCharacters(in: .whitespacesAndNewlines)
         project.pinnedVMID = (normalized?.isEmpty == false) ? normalized : nil
+        project.updatedAt = Date()
+        try writeJSONLocked(project, rootFD: rootFD, components: slugComponents)
+        return project
+    }
+
+    public func updateProjectPinnedTarget(
+        slug: String,
+        pinnedTargetID: String?,
+        in rootURL: URL
+    ) throws -> ShermanProject {
+        lock.lock(); defer { lock.unlock() }
+        guard let slugComponents = ProjectWorkspaceSecurity.validatedRelativeComponents("projects/\(slug)/project.json") else {
+            throw ProjectWorkspaceFSError.invalidRelativePath
+        }
+        let rootFD = try openPinnedRootDirectory(at: rootURL)
+        defer { _ = Darwin.close(rootFD) }
+
+        var project = try readJSONLocked(ShermanProject.self, rootFD: rootFD, components: slugComponents)
+        let normalized = pinnedTargetID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        project.pinnedTargetID = (normalized?.isEmpty == false) ? normalized : nil
         project.updatedAt = Date()
         try writeJSONLocked(project, rootFD: rootFD, components: slugComponents)
         return project

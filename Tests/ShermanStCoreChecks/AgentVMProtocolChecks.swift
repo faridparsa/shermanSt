@@ -141,10 +141,10 @@ func runAgentVMProtocolChecks() -> Int {
     }
     count += 4
 
-    // 5. Three-tier ExecutionTargetMode: Virtual Extended Display routing
+    // 5. Four-tier ExecutionTargetMode: Virtual Extended Display & Remote SSH routing
     require(
-        ExecutionTargetMode.allCases == [.hostMac, .virtualDisplay, .agentVM],
-        "ExecutionTargetMode exposes hostMac, virtualDisplay, and agentVM in 3-tier order"
+        ExecutionTargetMode.allCases == [.hostMac, .virtualDisplay, .agentVM, .remoteSSH],
+        "ExecutionTargetMode exposes hostMac, virtualDisplay, agentVM, and remoteSSH in 4-tier order"
     )
     let vdisplayOps: [RemoteOperation] = [.screenCapture, .guiClick, .guiType, .guiHotkey, .guiScroll, .appOpen]
     for op in vdisplayOps {
@@ -212,6 +212,142 @@ func runAgentVMProtocolChecks() -> Int {
         require(false, "clipboard.set vsock frame encodes cleanly")
     }
     count += 4
+
+    // 7. Protocol v2 framing (rpcCancel 0x04, fileChunk 0x10 <= 256 KiB, fileAck 0x11, v1 backward compat)
+    let cancelPayload = AgentVMCancelPayload(operationID: "op-cancel-99", reason: "kill-switch")
+    if case let .success(cancelWire) = AgentVMVsockFrameCodec.encodeV2JSON(cancelPayload, kind: .rpcCancel, streamID: 7) {
+        let header = Data(cancelWire.prefix(AgentVMVsockFrameCodec.headerByteCount))
+        let body = Data(cancelWire.dropFirst(AgentVMVsockFrameCodec.headerByteCount))
+        require(
+            AgentVMVsockFrameCodec.v2BodyLength(fromHeader: header) == .success(body.count),
+            "v2BodyLength decodes rpcCancel frame length"
+        )
+        if case let .success(decodedFrame) = AgentVMVsockFrameCodec.decodeV2Frame(fromBody: body),
+           case let .success(decodedCancel) = AgentVMVsockFrameCodec.decodePayload(AgentVMCancelPayload.self, from: decodedFrame.payload) {
+            require(decodedFrame.kind == .rpcCancel && decodedFrame.streamID == 7 && decodedCancel == cancelPayload, "rpcCancel v2 frame round-trips cleanly")
+        } else {
+            require(false, "rpcCancel v2 frame should decode")
+        }
+    } else {
+        require(false, "rpcCancel v2 frame should encode")
+    }
+    count += 2
+
+    let rawBinary = Data((0..<4096).map { UInt8($0 % 251) })
+    let chunkFrame = AgentVMFrame(kind: .fileChunk, streamID: 42, payload: rawBinary)
+    if case let .success(chunkWire) = AgentVMVsockFrameCodec.encodeV2Frame(chunkFrame) {
+        let body = Data(chunkWire.dropFirst(AgentVMVsockFrameCodec.headerByteCount))
+        if case let .success(decodedChunk) = AgentVMVsockFrameCodec.decodeV2Frame(fromBody: body) {
+            require(decodedChunk.kind == .fileChunk && decodedChunk.streamID == 42 && decodedChunk.payload == rawBinary, "fileChunk 0x10 preserves raw binary bytes with zero base64")
+        } else {
+            require(false, "fileChunk 0x10 should decode cleanly")
+        }
+    } else {
+        require(false, "fileChunk 0x10 should encode cleanly")
+    }
+    let oversizedChunk = AgentVMFrame(
+        kind: .fileChunk,
+        streamID: 42,
+        payload: Data(repeating: 0xAA, count: AgentVMVsockFrameCodec.maximumFileChunkBytes + 1)
+    )
+    require(
+        AgentVMVsockFrameCodec.encodeV2Frame(oversizedChunk) == .failure(.payloadTooLarge),
+        "fileChunk 0x10 enforces 256 KiB bound"
+    )
+    let ackPayload = AgentVMFileAckPayload(
+        transferID: "xfer-1",
+        streamID: 42,
+        ackedOffset: 4096,
+        totalBytes: 4096,
+        sha256: String(repeating: "a", count: 64),
+        committed: true
+    )
+    if case let .success(ackWire) = AgentVMVsockFrameCodec.encodeV2JSON(ackPayload, kind: .fileAck, streamID: 42),
+       case let .success(decodedAckFrame) = AgentVMVsockFrameCodec.decodeV2Frame(fromBody: Data(ackWire.dropFirst(4))),
+       case let .success(decodedAck) = AgentVMVsockFrameCodec.decodePayload(AgentVMFileAckPayload.self, from: decodedAckFrame.payload) {
+        require(decodedAck == ackPayload && decodedAckFrame.kind == .fileAck, "fileAck 0x11 round-trips commit SHA-256 and offset")
+    } else {
+        require(false, "fileAck 0x11 should round-trip cleanly")
+    }
+    if case let .success(v1Wire) = AgentVMVsockFrameCodec.encodeFrame(req),
+       case let .success(v1Wrapped) = AgentVMVsockFrameCodec.decodeV2Frame(fromBody: Data(v1Wire.dropFirst(4)), legacyDefaultKind: .rpcRequest) {
+        require(v1Wrapped.kind == .rpcRequest && v1Wrapped.streamID == 0, "v2 decoder accepts v1.0 legacy JSON frames seamlessly")
+    } else {
+        require(false, "v2 decoder must retain v1.0 compatibility")
+    }
+    let unknownKindBody = Data([0x7F, 0x00, 0x00, 0x00, 0x01, 0x01])
+    require(
+        AgentVMVsockFrameCodec.decodeV2Frame(fromBody: unknownKindBody) == .failure(.unknownFrameKind),
+        "unknown v2 frame kind fails closed"
+    )
+    count += 5
+
+    // 8. Remote SSH & target-scoped file routing (zero local fallback invariant I_8)
+    for remoteOp in [RemoteOperation.fileList, .fileRead, .fileWrite, .fileMoveToTrash, .terminalRun, .screenCapture, .guiClick, .appOpen] {
+        require(
+            AgentVMRoutingPolicy.evaluate(
+                operation: remoteOp,
+                mode: .remoteSSH,
+                isVMRunning: false,
+                isGuestAgentConnected: false,
+                isRemoteSSHConnected: true
+            ) == .dispatchToRemoteSSH,
+            "remoteSSH routes \(remoteOp.rawValue) exclusively to SSH transport when connected"
+        )
+        if case let .failClosed(reason) = AgentVMRoutingPolicy.evaluate(
+            operation: remoteOp,
+            mode: .remoteSSH,
+            isVMRunning: true,
+            isGuestAgentConnected: true,
+            isRemoteSSHConnected: false
+        ) {
+            require(reason.contains(RemoteTargetErrorCode.agentUnreachable.rawValue), "disconnected remoteSSH reports AGENT_UNREACHABLE without host fallback for \(remoteOp.rawValue)")
+        } else {
+            require(false, "disconnected remoteSSH must never fall back to executeOnHost for \(remoteOp.rawValue)")
+        }
+    }
+    require(
+        AgentVMRoutingPolicy.evaluate(
+            operation: .fileRead,
+            mode: .agentVM,
+            isVMRunning: true,
+            isGuestAgentConnected: true,
+            targetScopedFilesInAgentVM: true
+        ) == .dispatchToGuestVM,
+        "target-scoped Agent VM routes file.read inside VM when enabled"
+    )
+    require(
+        AgentVMRoutingPolicy.evaluate(
+            operation: .bridgePushToTarget,
+            mode: .remoteSSH,
+            isVMRunning: false,
+            isGuestAgentConnected: false,
+            isRemoteSSHConnected: true
+        ) == .dispatchToRemoteSSH,
+        "bridge.push_to_target routes via SSH when Remote SSH is active"
+    )
+    if case .failClosed = AgentVMRoutingPolicy.evaluate(
+        operation: .bridgePullFromTarget,
+        mode: .hostMac,
+        isVMRunning: false,
+        isGuestAgentConnected: false,
+        isRemoteSSHConnected: false
+    ) {
+        // fail-closed verified
+    } else {
+        require(false, "bridge tools must fail closed in hostMac mode")
+    }
+    require(
+        AgentVMRoutingPolicy.evaluate(
+            operation: .sessionWait,
+            mode: .remoteSSH,
+            isVMRunning: false,
+            isGuestAgentConnected: false,
+            isRemoteSSHConnected: false
+        ) == .executeOnHost,
+        "session.wait stays local orchestrator wait regardless of target mode"
+    )
+    count += (8 * 2) + 4
 
     return count
 }

@@ -1031,5 +1031,119 @@ func runCanonicalCommitAuthorityChecks() -> Int {
 
     let expired = makeApproval(id: "approval-expired", requestID: "operation-expired", fingerprint: "expired-intent", now: now, expiresAt: now)
     check(!authority.issueApproval(expired, now: now), "zero-lifetime typed approval is rejected")
+
+    // MARK: - v1.1 TargetRootToken, DisplayGeneration (I_12), Non-Allowlisted App Escalation (I_13), and Bridge Transfer Binding (I_11)
+
+    let targetStarter = RecordingCommitStarter()
+    let targetHandle = RecordingCancellationHandle()
+    targetStarter.result = .started(targetHandle)
+    let v11Authority = CanonicalCommitAuthority(effectStarter: targetStarter, protectedReadAdapter: RecordingReadAdapter())
+    guard let sshToken1 = v11Authority.activateTargetRoot(mode: .remoteSSH, targetID: "target-box-1", displayDimensions: ExecutionDisplaySize(width: 1920, height: 1080)) else {
+        check(false, "activateTargetRoot creates valid remote-ssh TargetRootToken")
+        return checks
+    }
+    check(sshToken1.rawToken == "remote-ssh:target-box-1:1" && v11Authority.isTargetRootActive(sshToken1), "TargetRootToken format matches remote-ssh:<id>:<gen> and is active")
+    let sshCommitToken1 = v11Authority.activeTargetCommitRootToken()!
+    let sshEffect = makeEffect(operationID: "ssh-op-1", intentFingerprint: "ssh-intent-1", root: sshCommitToken1, kind: .terminalSpawn)
+    check(v11Authority.prepare(sshEffect, authorization: CanonicalOperationAuthorization()), "target-bound operation prepares on active TargetRootToken")
+    check(v11Authority.commit(operationID: sshEffect.operationID, now: now) == .started, "target-bound operation starts")
+
+    let shaHex = String(repeating: "a", count: 64)
+    let bridgeBinding = ApprovalBinding.bridgeTransfer(
+        direction: "push",
+        sourceSHA256: shaHex,
+        sourceSize: 4096,
+        targetID: "target-box-1",
+        targetPath: "inputs/data.bin",
+        purpose: "Upload training file"
+    )
+    let bridgeChallenge = ApprovalChallenge(
+        id: "bridge-app-1",
+        requestID: "bridge-req-1",
+        requirement: .bridgeTransfer(direction: "push", targetID: "target-box-1", targetPath: "inputs/data.bin", purpose: "Upload training file"),
+        binding: bridgeBinding,
+        issuedAt: now,
+        expiresAt: now.addingTimeInterval(60)
+    )
+    check(v11Authority.issueApproval(bridgeChallenge, now: now), "bridgeTransfer challenge issues cleanly")
+    let bridgeTamperedSHA = ApprovalBinding.bridgeTransfer(
+        direction: "push",
+        sourceSHA256: String(repeating: "b", count: 64),
+        sourceSize: 4096,
+        targetID: "target-box-1",
+        targetPath: "inputs/data.bin",
+        purpose: "Upload training file"
+    )
+    check(v11Authority.approveLocally(id: bridgeChallenge.id, requestID: bridgeChallenge.requestID, binding: bridgeBinding, now: now), "exact bridgeTransfer challenge approves locally")
+    check(!v11Authority.consumeApproval(id: bridgeChallenge.id, requestID: bridgeChallenge.requestID, binding: bridgeTamperedSHA, now: now.addingTimeInterval(1)), "I_11: SHA-256 mismatch cannot consume bridge approval")
+    check(v11Authority.consumeApproval(id: bridgeChallenge.id, requestID: bridgeChallenge.requestID, binding: bridgeBinding, now: now.addingTimeInterval(1)), "exact bridgeTransfer approval consumes once")
+    check(!v11Authority.consumeApproval(id: bridgeChallenge.id, requestID: bridgeChallenge.requestID, binding: bridgeBinding, now: now.addingTimeInterval(2)), "bridgeTransfer approval is strictly one-use")
+
+    let pendingBridge = ApprovalChallenge(
+        id: "bridge-app-2",
+        requestID: "bridge-req-2",
+        requirement: .bridgeTransfer(direction: "pull", targetID: "target-box-1", targetPath: "out.log", purpose: "Inspect"),
+        binding: .bridgeTransfer(direction: "pull", sourceSHA256: shaHex, sourceSize: 128, targetID: "target-box-1", targetPath: "out.log", purpose: "Inspect"),
+        issuedAt: now,
+        expiresAt: now.addingTimeInterval(60)
+    )
+    check(v11Authority.issueApproval(pendingBridge, now: now), "pending bridgeTransfer issues before disconnect")
+    let retired = v11Authority.retireCurrentTargetRoot(invalidatePendingApprovals: true)
+    check(retired == sshToken1 && !v11Authority.isTargetRootActive(sshToken1), "retireCurrentTargetRoot atomically retires TargetRootToken")
+    check(targetHandle.requests == 1, "target root retirement cancels active remote operation")
+    check(!v11Authority.approveLocally(id: pendingBridge.id, requestID: pendingBridge.requestID, binding: pendingBridge.binding, now: now), "target root retirement invalidates pending bridge approvals")
+
+    // Display generation & coordinate bounds integrity (I_12)
+    let genAuthority = CanonicalCommitAuthority()
+    let g1 = genAuthority.displayStateSnapshot().generation
+    genAuthority.recordScreenCaptureCompleted(displayGeneration: g1, dimensions: ExecutionDisplaySize(width: 1920, height: 1080))
+    check(
+        genAuthority.validateDisplayCoordinates(x: 960, y: 540, expectedDisplayGeneration: g1) == .valid(generation: g1, dimensions: ExecutionDisplaySize(width: 1920, height: 1080)),
+        "I_12: in-bounds click on current display generation succeeds"
+    )
+    if case let .failClosed(code, _, _, _) = genAuthority.validateDisplayCoordinates(x: 1920, y: 540, expectedDisplayGeneration: g1) {
+        check(code == .coordinatesOutOfBounds, "I_12: coordinate equal to logical width fails closed with COORDINATES_OUT_OF_BOUNDS")
+    } else {
+        check(false, "I_12: out-of-bounds point must fail closed")
+    }
+    let g2 = genAuthority.bumpDisplayGeneration(dimensions: ExecutionDisplaySize(width: 1280, height: 720))
+    check(g2 > g1, "bumpDisplayGeneration increments generation monotonically")
+    if case let .failClosed(code, curGen, curDims, _) = genAuthority.validateDisplayCoordinates(x: 500, y: 400, expectedDisplayGeneration: g1) {
+        check(code == .displayChangedRecaptureRequired && curGen == g2 && curDims == ExecutionDisplaySize(width: 1280, height: 720), "I_12: stale display click fails closed with DISPLAY_CHANGED_RECAPTURE_REQUIRED and new dimensions")
+    } else {
+        check(false, "I_12: click after display change must fail closed until screen.capture")
+    }
+    genAuthority.recordScreenCaptureCompleted(displayGeneration: g2, dimensions: ExecutionDisplaySize(width: 1280, height: 720))
+    check(
+        genAuthority.validateDisplayCoordinates(x: 500, y: 400, expectedDisplayGeneration: g2) == .valid(generation: g2, dimensions: ExecutionDisplaySize(width: 1280, height: 720)),
+        "I_12: fresh screen.capture clears recapture requirement on new generation"
+    )
+
+    // Non-allowlisted open-app GUI escalation (I_13)
+    _ = genAuthority.startLocalGUISession(duration: .tenMinutes, actionBudget: 10, now: now)
+    let nonAllowlistedDecision = genAuthority.evaluateGUIOperation(
+        antiSelfApprovalHit: nil,
+        destructiveReason: nil,
+        sensitiveAppReason: nil,
+        nonAllowlistedAppReason: "App 'Calculator' is not on the Allowed Apps list",
+        consumeActionBudget: true,
+        now: now
+    )
+    check(
+        nonAllowlistedDecision == .requirePerActionApproval(reason: "App 'Calculator' is not on the Allowed Apps list"),
+        "I_13: non-allowlisted open app forces per-action approval even during active GUI session"
+    )
+    let antiSelfWithNonAllowlisted = genAuthority.evaluateGUIOperation(
+        antiSelfApprovalHit: "Blocked by Anti-Self-Approval invariant",
+        destructiveReason: nil,
+        sensitiveAppReason: nil,
+        nonAllowlistedAppReason: "Non-allowlisted",
+        now: now
+    )
+    check(
+        antiSelfWithNonAllowlisted == .hardBlocked(reason: "Blocked by Anti-Self-Approval invariant"),
+        "Anti-Self-Approval still hard-blocks ahead of non-allowlisted escalation"
+    )
+
     return checks
 }

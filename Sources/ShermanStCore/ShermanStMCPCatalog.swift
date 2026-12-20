@@ -1,7 +1,7 @@
 import Foundation
 
 /// Single source of truth for Sherman St's MCP protocol version, instructions,
-/// and 13 active governed tool definitions (plus disabled `file.permanent_delete` policy).
+/// and 16 active governed tool definitions (plus disabled `file.permanent_delete` policy).
 ///
 /// Consumed by both `ShermanStMCPServer` (stdio/tunnel) and `LocalHTTPMCPServer` (loopback HTTP).
 public enum ShermanStMCPCatalog {
@@ -15,14 +15,14 @@ public enum ShermanStMCPCatalog {
     ]
 
     public static let permanentDeleteDisabledMessage =
-        "file.permanent_delete is disabled in Sherman St v1.0: macOS APFS public APIs lack an atomic expected-identity unlink primitive. Use file.move_to_trash instead."
+        "file.permanent_delete is disabled in Sherman St v1.1: macOS APFS public APIs lack an atomic expected-identity unlink primitive. Use file.move_to_trash instead."
 
     public static let localInstructions =
-        "Sherman St enforces local Mac authorization via CanonicalCommitAuthority. Call run.start at the beginning of a user task with a clear title and the user's prompt/goal, and call run.complete when finished with a concise result summary and outcome so the user can review it directly in Sherman St. Sensitive file reads require an active 30-day local grant and per-secret approval; permanent deletion is disabled due to macOS APFS atomic expected-identity unlink limitations."
+        "Sherman St enforces local Mac authorization via CanonicalCommitAuthority across Local Mac, Virtual Display, Agent VM, and Remote SSH modes. Call run.start at the beginning of a user task with a clear title and the user's prompt/goal, use session.wait(seconds: 1...30) for bounded polling pauses, use bridge.push_to_target / bridge.pull_from_target to transfer files across the host <-> target boundary with local user approval, and call run.complete when finished. Sensitive file reads require an active 30-day local grant and per-secret approval; permanent deletion is disabled."
 
     public static let serverInfo: [String: String] = [
         "name": "Sherman St",
-        "version": "1.0.0"
+        "version": "1.1.0"
     ]
 
     public static func initializeResult(requestedVersion: String?) -> [String: Any] {
@@ -229,6 +229,48 @@ public enum ShermanStMCPCatalog {
                             "description": "Optional key bullet points/findings (up to 12 items, max 400 chars each)"
                         ],
                         "mark_completed": ["type": "boolean", "description": "Whether to mark the run status completed (default true)"]
+                    ]
+                ]
+            ],
+            [
+                "name": "bridge.push_to_target",
+                "description": "Transfer a specific descriptor-pinned file from the host Mac ('workspace', 'project', or 'home') into the active Remote SSH or Agent VM pinned root after mandatory one-use local user approval bound to exact file SHA-256 and target path.",
+                "inputSchema": [
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["source_root", "relative_path", "target_path", "purpose"],
+                    "properties": [
+                        "source_root": ["type": "string", "enum": ["workspace", "project", "home"], "description": "Host Mac source root"],
+                        "relative_path": ["type": "string", "description": "Relative path on host Mac inside source_root (no '..' or leading '/')"],
+                        "target_path": ["type": "string", "description": "Relative destination path inside the target's pinned root (no '..' or leading '/')"],
+                        "purpose": ["type": "string", "description": "Human-readable reason shown in the local approval card (1-512 chars)"]
+                    ]
+                ]
+            ],
+            [
+                "name": "bridge.pull_from_target",
+                "description": "Pull a specific descriptor-pinned file from the active Remote SSH or Agent VM pinned root into the host Mac ('workspace' or 'project') after mandatory one-use local user approval and SHA-256 verification.",
+                "inputSchema": [
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["target_path", "destination_root", "relative_path", "purpose"],
+                    "properties": [
+                        "target_path": ["type": "string", "description": "Relative path inside the target's pinned root (no '..' or leading '/')"],
+                        "destination_root": ["type": "string", "enum": ["workspace", "project"], "description": "Host Mac destination root"],
+                        "relative_path": ["type": "string", "description": "Relative destination path inside destination_root (no '..' or leading '/')"],
+                        "purpose": ["type": "string", "description": "Human-readable reason shown in the local approval card (1-512 chars)"]
+                    ]
+                ]
+            ],
+            [
+                "name": "session.wait",
+                "description": "Read-only, approval-free bounded wait (1-30 seconds) for long-running downloads, installs, or builds instead of invoking shell sleep commands.",
+                "inputSchema": [
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["seconds"],
+                    "properties": [
+                        "seconds": ["type": "integer", "description": "Number of seconds to wait cleanly (1 to 30)"]
                     ]
                 ]
             ]

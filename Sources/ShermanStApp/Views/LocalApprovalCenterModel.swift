@@ -3,6 +3,30 @@ import LocalAuthentication
 import Observation
 import ShermanStCore
 
+/// Non-authoritative display hints attached to a pending `ApprovalChallenge`
+/// so the local UI clearly shows which target & open app triggered it (`I_13`).
+struct ApprovalChallengeUIMetadata: Sendable {
+    let executionTargetBadge: String
+    let executionTargetTintKey: String
+    let nonAllowlistedIdentifier: String?
+    let nonAllowlistedAppName: String?
+    let addToAllowlistAction: (@Sendable () -> Void)?
+
+    init(
+        executionTargetBadge: String,
+        executionTargetTintKey: String = "amber",
+        nonAllowlistedIdentifier: String? = nil,
+        nonAllowlistedAppName: String? = nil,
+        addToAllowlistAction: (@Sendable () -> Void)? = nil
+    ) {
+        self.executionTargetBadge = executionTargetBadge
+        self.executionTargetTintKey = executionTargetTintKey
+        self.nonAllowlistedIdentifier = nonAllowlistedIdentifier
+        self.nonAllowlistedAppName = nonAllowlistedAppName
+        self.addToAllowlistAction = addToAllowlistAction
+    }
+}
+
 /// Main-actor bridge for the local approval queue. Approval records a decision
 /// only; this model has no reference to any operation executor.
 @MainActor
@@ -13,6 +37,7 @@ final class LocalApprovalCenterModel {
     private let coordinator: LocalApprovalCoordinator
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let biometricAuthenticator: @Sendable (String) async -> Bool
+    @ObservationIgnored private var uiMetadataByChallengeID: [String: ApprovalChallengeUIMetadata] = [:]
 
     private(set) var pendingChallenges: [ApprovalChallenge] = []
     private(set) var isRefreshing = false
@@ -140,10 +165,15 @@ final class LocalApprovalCenterModel {
         return consumed
     }
 
+    func metadata(for challengeID: String) -> ApprovalChallengeUIMetadata? {
+        uiMetadataByChallengeID[challengeID]
+    }
+
     func requestOperationApproval(
         requestID: String,
         requirement: ApprovalRequirement,
-        binding: ApprovalBinding
+        binding: ApprovalBinding,
+        uiMetadata: ApprovalChallengeUIMetadata? = nil
     ) async -> ApprovalChallenge? {
         let now = Date()
         let challenge = await coordinator.requestApproval(
@@ -153,11 +183,20 @@ final class LocalApprovalCenterModel {
             now: now,
             expiresAt: now.addingTimeInterval(OneUseApprovalLedger.maximumChallengeLifetime)
         )
+        if let challenge, let uiMetadata {
+            uiMetadataByChallengeID[challenge.id] = uiMetadata
+        }
         statusMessage = challenge == nil
             ? "An approval request is already pending or could not be issued."
             : "A local approval request is waiting for your decision."
         pendingChallenges = await coordinator.pendingChallenges(now: now)
         return challenge
+    }
+
+    func approveAndAddToAllowlist(challengeID: String) async {
+        let meta = uiMetadataByChallengeID[challengeID]
+        meta?.addToAllowlistAction?()
+        await approve(challengeID: challengeID)
     }
 
     func decisionStatus(challengeID: String) async -> ApprovalDecisionStatus {
