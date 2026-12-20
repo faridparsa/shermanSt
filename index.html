@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Sherman St — Native macOS Authorization Control Plane &amp; MCP Host</title>
-  <meta name="description" content="Sherman St is a native macOS authorization control plane and MCP host for supervising AI agents across your local Mac, a virtual display, and isolated macOS or ARM64 Linux VMs." />
+  <meta name="description" content="Sherman St is a native macOS authorization control plane, per-(Connection x Target) permission firewall, and MCP host for supervising AI agents across your local Mac, a virtual display, isolated macOS or ARM64 Linux VMs, and Remote SSH hosts." />
   <link rel="icon" type="image/png" href="img/app-icon.png" />
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -14,7 +14,7 @@
       <a class="brand" href="#">
         <img src="img/app-icon.png" alt="Sherman St app icon" />
         <span>Sherman St</span>
-        <span class="version-pill">v1.0.0</span>
+        <span class="version-pill">v1.2.1</span>
       </a>
       <nav class="nav-links" aria-label="Primary navigation">
         <a class="hide-sm" href="#security">Security</a>
@@ -22,7 +22,7 @@
         <a class="hide-sm" href="#tools">Tools</a>
         <a class="hide-sm" href="#install">Install</a>
         <a href="https://github.com/faridparsa/shermanSt">GitHub</a>
-        <a class="nav-cta" href="https://github.com/faridparsa/shermanSt/releases/download/v1.0.0/ShermanSt-v1.0.0-arm64.dmg">Download DMG</a>
+        <a class="nav-cta" href="https://github.com/faridparsa/shermanSt/releases">Download v1.2.1</a>
       </nav>
     </div>
   </header>
@@ -35,10 +35,10 @@
       </div>
       <h1>Supervise AI agents on macOS without giving away the keys.</h1>
       <p class="hero-lead">
-        Sherman St is a native macOS authorization control plane and MCP host. It lets AI models inspect files, edit documents, run terminal commands, and operate apps or isolated virtual machines while every local and remote tool call passes through one synchronized authority.
+        Sherman St is a native macOS authorization control plane, per-<code>(Connection &times; Target)</code> permission firewall, and MCP host. It lets AI models inspect files, edit documents, run terminal commands, and operate apps, virtual displays, isolated VMs, or Remote SSH machines while every tool call passes through one synchronized authority.
       </p>
       <div class="hero-actions">
-        <a class="btn btn-primary" href="https://github.com/faridparsa/shermanSt/releases/download/v1.0.0/ShermanSt-v1.0.0-arm64.dmg">Download v1.0.0 (.dmg)</a>
+        <a class="btn btn-primary" href="https://github.com/faridparsa/shermanSt/releases">Download v1.2.1</a>
         <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt">View source on GitHub</a>
         <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">Read user guide</a>
       </div>
@@ -123,12 +123,12 @@
             <p>Reading classified files such as PEM private keys or credentials requires both a locally created folder grant and a one-use approval bound to that exact file revision and purpose.</p>
           </article>
           <article class="card">
-            <h3>Safe deletion &amp; terminal isolation</h3>
-            <p>Permanent deletion is disabled in v1.0 because macOS APFS has no atomic expected-identity unlink primitive; <code>file.move_to_trash</code> handles removable files. Terminal runs use scrubbed environments, capped output, and isolated temporary directories.</p>
+            <h3>Per-(Connection &times; Target) firewall</h3>
+            <p>Each AI client and execution target pair gets its own isolated posture&mdash;folders, projects, mounted volumes, app allowlist, and budgets&mdash;with Pinned or Agent-Switchable target routing.</p>
           </article>
           <article class="card">
-            <h3>Supervised GUI &amp; anti-self-approval</h3>
-            <p>Screen capture and input require a time-boxed local session. Destructive shortcuts and sensitive apps escalate per action, and synthetic input cannot reach Sherman St itself or macOS security dialogs.</p>
+            <h3>Zero-interruption GUI &amp; anti-self-approval</h3>
+            <p>Background per-PID input and Virtual Display isolation keep your mouse, keyboard, and clipboard free. Destructive shortcuts and sensitive apps escalate per action, and synthetic input cannot reach Sherman St or macOS security dialogs.</p>
           </article>
           <article class="card">
             <h3>Verified MCP transports</h3>
@@ -141,25 +141,30 @@
     <section id="modes">
       <div class="container">
         <p class="section-label">Execution modes &amp; clients</p>
-        <h2>Three execution targets, one control plane</h2>
+        <h2>Four execution targets, one control plane</h2>
         <p class="section-intro">
           Switch where an agent runs without changing your MCP client configuration. Every mode keeps the same approval rules, live supervision controls, takeover shortcut (<code>&#8984;&#8679;H</code>), and global kill-switch (default <code>&#8963;&#8997;K</code>).
         </p>
-        <div class="grid-3">
+        <div class="grid-2">
           <article class="card">
             <span class="mode-tag mode-local">LOCAL MAC</span>
-            <h3>Primary desktop</h3>
-            <p>Direct supervised assistance in apps on your Mac, protected by allowlists, per-action escalation on sensitive apps, and anti-self-approval blocks.</p>
+            <h3>Primary desktop (zero-interruption)</h3>
+            <p>Bind an app on your Mac with background per-PID keyboard and mouse dispatch, optional Hide Completely mode, per-action escalation on sensitive apps, and anti-self-approval blocks.</p>
           </article>
           <article class="card">
             <span class="mode-tag mode-virtual">VIRTUAL DISPLAY</span>
-            <h3>Off-screen display</h3>
-            <p>Creates a dedicated off-screen virtual display for visual tasks so the agent works in its own space while your physical screen stays clear.</p>
+            <h3>Off-screen virtual monitor</h3>
+            <p>Creates a dedicated 1920&times;1080 off-screen virtual display with live 30&nbsp;FPS streaming, verified window placement, and decoupled cursor snap-back so your physical screen stays clear.</p>
           </article>
           <article class="card">
             <span class="mode-tag mode-vm">AGENT VM</span>
             <h3>macOS &amp; ARM64 Linux VMs</h3>
             <p>Runs terminal and GUI sessions inside isolated Apple Silicon macOS or Linux VMs over zero-network <code>AF_VSOCK</code> with APFS snapshots and manual host&ndash;VM clipboard controls.</p>
+          </article>
+          <article class="card">
+            <span class="mode-tag mode-virtual">REMOTE SSH</span>
+            <h3>macOS, Linux &amp; Windows hosts</h3>
+            <p>Connects to remote machines over unified <code>GuestTransport</code> with Bonjour LAN discovery, Wake-on-LAN, live H.264 screen streaming, target-scoped files, and cross-target file bridging.</p>
           </article>
         </div>
 
@@ -182,7 +187,7 @@
         <p class="section-label">Governed tools</p>
         <h2>Explicit tool boundary</h2>
         <p class="section-intro">
-          Models only see the 13 active MCP tools below. Permanent deletion stays disabled in v1.0.
+          Models only see the 20 active MCP tools below. Permanent deletion stays disabled in v1.x.
         </p>
         <div class="table-wrap">
           <table>
@@ -217,12 +222,12 @@
               <tr>
                 <td><code>app.open</code></td>
                 <td><span class="gate-pill">Allowlist</span></td>
-                <td>Opens allowlisted apps on the host or inside the active Agent VM.</td>
+                <td>Opens allowlisted apps on the host, Virtual Display, Agent VM, or Remote SSH target.</td>
               </tr>
               <tr>
-                <td><code>terminal.run</code></td>
+                <td><code>terminal.run</code>, <code>terminal.cancel</code></td>
                 <td><span class="gate-pill">Classified &amp; approved</span></td>
-                <td>Read-only commands run directly; mutating commands prompt; destructive deletes block.</td>
+                <td>Read-only commands run directly; mutating commands prompt; destructive deletes block; supports cancellation.</td>
               </tr>
               <tr>
                 <td><code>screen.capture</code></td>
@@ -230,19 +235,29 @@
                 <td>Captures a bounded screenshot that excludes Sherman St and sensitive apps, with optional project saving.</td>
               </tr>
               <tr>
-                <td><code>gui.click</code>, <code>gui.type</code>, <code>gui.hotkey</code>, <code>gui.scroll</code></td>
+                <td><code>gui.click</code>, <code>gui.drag</code>, <code>gui.type</code>, <code>gui.hotkey</code>, <code>gui.scroll</code></td>
                 <td><span class="gate-pill">Supervised &amp; guarded</span></td>
-                <td>Display-bounded input with per-action escalation on destructive shortcuts and sensitive apps.</td>
+                <td>Display-bounded background/virtual input with per-action escalation on destructive shortcuts and sensitive apps.</td>
               </tr>
               <tr>
-                <td><code>run.start</code>, <code>run.complete</code></td>
+                <td><code>target.list</code>, <code>target.select</code></td>
+                <td><span class="gate-pill">Routing-scoped</span></td>
+                <td>Lists authorized targets for the active connection and switches targets when Agent-Switchable routing is enabled.</td>
+              </tr>
+              <tr>
+                <td><code>bridge.push_to_target</code>, <code>bridge.pull_from_target</code></td>
+                <td><span class="gate-pill">Workspace-scoped</span></td>
+                <td>Transfers files between the host project workspace and an Agent VM or Remote SSH target.</td>
+              </tr>
+              <tr>
+                <td><code>run.start</code>, <code>run.complete</code>, <code>session.wait</code></td>
                 <td><span class="gate-pill">Project-scoped</span></td>
-                <td>Starts and summarizes structured runs in the active project with saved logs and redacted traces.</td>
+                <td>Starts and summarizes structured runs in the active project and waits cleanly for async UI or process state.</td>
               </tr>
               <tr>
                 <td><code>file.permanent_delete</code></td>
                 <td><span class="gate-pill gate-disabled">Disabled</span></td>
-                <td>Disabled in v1.0; use <code>file.move_to_trash</code>.</td>
+                <td>Disabled in v1.x; use <code>file.move_to_trash</code>.</td>
               </tr>
             </tbody>
           </table>
@@ -259,14 +274,14 @@
         </p>
         <div class="grid-2">
           <div class="card">
-            <h3>Download release DMG</h3>
-            <p>Open <code>ShermanSt-v1.0.0-arm64.dmg</code>, drag <code>Sherman St.app</code> to <code>Applications</code>, and verify the download with SHA-256:</p>
+            <h3>Download release archive</h3>
+            <p>Unzip <code>ShermanSt-v1.2.1-arm64.zip</code>, drag <code>Sherman St.app</code> to <code>Applications</code>, and verify the download with SHA-256:</p>
             <div class="code-block">
-              <pre id="cmd-sha">shasum -a 256 ShermanSt-v1.0.0-arm64.dmg</pre>
+              <pre id="cmd-sha">shasum -a 256 ShermanSt-v1.2.1-arm64.zip</pre>
               <button class="copy-btn" data-copy="cmd-sha">Copy</button>
             </div>
             <p class="checksum-note">
-              Expected SHA-256: <code>147e6664487b8786a55de60b53c76e64a01cb954d3798d02b84e401bd9446e89</code>
+              Expected SHA-256: <code>bfc04993f24c8295e7838e55cabc13b5a93257e86c50cf9223c3a7df5a66d349</code>
             </p>
           </div>
 
@@ -287,7 +302,7 @@ bash scripts/build-app.sh</pre>
           <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">User Guide</a>
           <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/02-first-launch-gatekeeper-and-permissions.md">First Launch &amp; Gatekeeper</a>
           <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/blob/main/docs/LINUX_VM_SETUP.md">Linux Agent VM Setup</a>
-          <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/releases/tag/v1.0.0">Release v1.0.0</a>
+          <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/releases">Releases (v1.2.1)</a>
         </div>
       </div>
     </section>
@@ -305,7 +320,7 @@ bash scripts/build-app.sh</pre>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Sherman St v1.0.0 &middot; Apache License 2.0 &middot; Farid Parsa</span>
+      <span>Sherman St v1.2.1 &middot; Apache License 2.0 &middot; Farid Parsa</span>
       <div class="footer-links">
         <a href="https://github.com/faridparsa/shermanSt">Repository</a>
         <a href="https://github.com/faridparsa/shermanSt/releases">Releases</a>
