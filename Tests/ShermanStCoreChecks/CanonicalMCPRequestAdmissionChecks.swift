@@ -155,7 +155,7 @@ func runCanonicalMCPRequestAdmissionChecks() -> Int {
     check(CanonicalMCPRequestAdmission.validate(toolCall(name: "app.open", arguments: ["bundle_identifier": "not a bundle"])) == .failure(.invalidArguments), "malformed app bundle identifiers are rejected")
 
     if case let .success(terminal) = CanonicalMCPRequestAdmission.validate(toolCall(name: "terminal.run", arguments: ["command": "pwd", "working_directory": "/Users/tester"])) {
-        check(terminal.payload == .terminalRun(command: "pwd", workingDirectory: "/Users/tester"), "terminal.run decodes a bounded command and optional working directory")
+        check(terminal.payload == .terminalRun(command: "pwd", workingDirectory: "/Users/tester", idempotencyKey: nil), "terminal.run decodes a bounded command and optional working directory")
     } else {
         check(false, "valid terminal.run request validates")
     }
@@ -193,7 +193,7 @@ func runCanonicalMCPRequestAdmissionChecks() -> Int {
     check(CanonicalMCPRequestAdmission.validate(toolCall(name: "run.complete", arguments: ["summary": "Done", "outcome": "unknown"])) == .failure(.invalidArguments), "run.complete rejects unsupported outcome enum")
 
     if case let .success(click) = CanonicalMCPRequestAdmission.validate(toolCall(name: "gui.click", arguments: ["x": 640, "y": 420, "button": "double", "modifiers": ["cmd", "shift"]])) {
-        check(click.payload == .guiClick(x: 640, y: 420, button: "double", modifiers: ["cmd", "shift"]), "gui.click decodes coordinates, button, and modifiers")
+        check(click.payload == .guiClick(x: 640, y: 420, button: "double", modifiers: ["cmd", "shift"], coordinateSpace: "logical", displayGeneration: nil), "gui.click decodes coordinates, button, and modifiers")
     } else {
         check(false, "valid gui.click request validates")
     }
@@ -215,7 +215,7 @@ func runCanonicalMCPRequestAdmissionChecks() -> Int {
     check(CanonicalMCPRequestAdmission.validate(toolCall(name: "gui.hotkey", arguments: ["keys": [String]()])) == .failure(.invalidArguments), "gui.hotkey rejects empty keys array")
 
     if case let .success(scroll) = CanonicalMCPRequestAdmission.validate(toolCall(name: "gui.scroll", arguments: ["x": 300, "y": 400, "delta_y": -120])) {
-        check(scroll.payload == .guiScroll(x: 300, y: 400, deltaX: 0, deltaY: -120), "gui.scroll decodes coordinates and delta_y with delta_x=0 default")
+        check(scroll.payload == .guiScroll(x: 300, y: 400, deltaX: 0, deltaY: -120, coordinateSpace: "logical", displayGeneration: nil), "gui.scroll decodes coordinates and delta_y with delta_x=0 default")
     } else {
         check(false, "valid gui.scroll request validates")
     }
@@ -359,6 +359,108 @@ func runCanonicalMCPRequestAdmissionChecks() -> Int {
     } else {
         check(false, "valid session.wait must validate")
     }
+
+    // v1.1.1: gui.click & gui.scroll coordinate_space + display_generation, gui.drag, terminal.cancel, commandTooLong
+    for space in ["logical", "image", "normalized_1000"] {
+        if case let .success(clickSpace) = CanonicalMCPRequestAdmission.validate(
+            toolCall(name: "gui.click", arguments: ["x": 100, "y": 200, "coordinate_space": space])
+        ) {
+            check(clickSpace.payload == .guiClick(x: 100, y: 200, button: "left", modifiers: [], coordinateSpace: space, displayGeneration: nil), "gui.click accepts coordinate_space=\(space)")
+        } else {
+            check(false, "gui.click must accept coordinate_space=\(space)")
+        }
+        if case let .success(scrollSpace) = CanonicalMCPRequestAdmission.validate(
+            toolCall(name: "gui.scroll", arguments: ["x": 100, "y": 200, "delta_y": -50, "coordinate_space": space, "display_generation": 42])
+        ) {
+            check(scrollSpace.payload == .guiScroll(x: 100, y: 200, deltaX: 0, deltaY: -50, coordinateSpace: space, displayGeneration: 42), "gui.scroll accepts coordinate_space=\(space) + display_generation")
+        } else {
+            check(false, "gui.scroll must accept coordinate_space=\(space) + display_generation")
+        }
+    }
+    if case let .success(clickGenOnly) = CanonicalMCPRequestAdmission.validate(
+        toolCall(name: "gui.click", arguments: ["x": 10, "y": 20, "display_generation": 7])
+    ) {
+        check(clickGenOnly.payload == .guiClick(x: 10, y: 20, button: "left", modifiers: [], coordinateSpace: "logical", displayGeneration: 7), "gui.click accepts display_generation alone")
+    } else {
+        check(false, "gui.click must accept display_generation alone")
+    }
+    check(
+        CanonicalMCPRequestAdmission.validate(
+            toolCall(name: "gui.click", arguments: ["x": 10, "y": 20, "coordinate_space": "invalid_space"])
+        ) == .failure(.invalidArguments),
+        "gui.click rejects invalid coordinate_space"
+    )
+    check(
+        CanonicalMCPRequestAdmission.validate(
+            toolCall(name: "gui.scroll", arguments: ["x": 10, "y": 20, "delta_y": -10, "display_generation": -1])
+        ) == .failure(.invalidArguments),
+        "gui.scroll rejects negative display_generation"
+    )
+    if case let .success(dragReq) = CanonicalMCPRequestAdmission.validate(
+        toolCall(name: "gui.drag", arguments: [
+            "start_x": 100, "start_y": 150, "end_x": 400, "end_y": 350,
+            "button": "left", "duration_ms": 300,
+            "coordinate_space": "image", "display_generation": 5
+        ])
+    ) {
+        check(dragReq.payload == .guiDrag(startX: 100, startY: 150, endX: 400, endY: 350, button: "left", durationMs: 300, coordinateSpace: "image", displayGeneration: 5), "gui.drag validates all fields cleanly")
+    } else {
+        check(false, "valid gui.drag must validate")
+    }
+    check(
+        CanonicalMCPRequestAdmission.validate(
+            toolCall(name: "gui.drag", arguments: ["start_x": 0, "start_y": 0, "end_x": 100, "end_y": 100, "duration_ms": 10_000])
+        ) == .failure(.invalidArguments),
+        "gui.drag rejects out-of-range duration_ms"
+    )
+    if case let .success(cancelReq) = CanonicalMCPRequestAdmission.validate(
+        toolCall(name: "terminal.cancel", arguments: ["operation_id": "op-123"])
+    ) {
+        check(cancelReq.payload == .terminalCancel(operationID: "op-123"), "terminal.cancel validates operation_id")
+    } else {
+        check(false, "valid terminal.cancel must validate")
+    }
+    if case let .success(idemTerminal) = CanonicalMCPRequestAdmission.validate(
+        toolCall(name: "terminal.run", arguments: ["command": "echo hi", "idempotency_key": "idem-term-1"])
+    ) {
+        check(idemTerminal.payload == .terminalRun(command: "echo hi", workingDirectory: nil, idempotencyKey: "idem-term-1"), "terminal.run preserves optional idempotency_key")
+    } else {
+        check(false, "terminal.run with idempotency_key must validate")
+    }
+    check(
+        CanonicalMCPRequestAdmission.validate(
+            toolCall(name: "terminal.run", arguments: ["command": String(repeating: "a", count: 16_385)])
+        ) == .failure(.commandTooLong),
+        "terminal.run > 16384 chars fails closed with .commandTooLong"
+    )
+
+    // v1.2: target.list and target.select
+    if case let .success(listTargets) = CanonicalMCPRequestAdmission.validate(
+        toolCall(name: "target.list", arguments: [:])
+    ) {
+        check(listTargets.payload == .targetList, "target.list validates with empty arguments")
+    } else {
+        check(false, "target.list must validate")
+    }
+    check(
+        CanonicalMCPRequestAdmission.validate(
+            toolCall(name: "target.list", arguments: ["extra": true])
+        ) == .failure(.invalidArguments),
+        "target.list rejects unknown arguments"
+    )
+    if case let .success(selectTarget) = CanonicalMCPRequestAdmission.validate(
+        toolCall(name: "target.select", arguments: ["target_id": "remoteSSH:dev-ubuntu-box"])
+    ) {
+        check(selectTarget.payload == .targetSelect(targetID: "remoteSSH:dev-ubuntu-box"), "target.select validates valid target_id")
+    } else {
+        check(false, "valid target.select must validate")
+    }
+    check(
+        CanonicalMCPRequestAdmission.validate(
+            toolCall(name: "target.select", arguments: ["target_id": "not-a-valid-target"])
+        ) == .failure(.invalidArguments),
+        "target.select rejects malformed target_id"
+    )
 
     return checks
 }

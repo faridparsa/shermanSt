@@ -141,14 +141,14 @@ final class SettingsWindowController: NSObject, ObservableObject {
         }
 
         let newWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1020, height: 700),
+            contentRect: NSRect(x: 0, y: 0, width: 1080, height: 720),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         newWindow.title = "Sherman St Settings"
         newWindow.appearance = NSAppearance(named: .darkAqua)
-        newWindow.minSize = NSSize(width: 820, height: 560)
+        newWindow.minSize = NSSize(width: 900, height: 600)
         newWindow.isReleasedWhenClosed = false
         newWindow.center()
 
@@ -165,7 +165,8 @@ final class SettingsWindowController: NSObject, ObservableObject {
             taskCompletionMonitor: taskCompletionMonitor,
             hudController: hudController,
             agentVMManager: agentVMManager,
-            sshConnectionManager: sshConnectionManager
+            sshConnectionManager: sshConnectionManager,
+            dockBottomClearance: 24
         )
         #else
         let rootView = SettingsAppContentView(
@@ -179,7 +180,8 @@ final class SettingsWindowController: NSObject, ObservableObject {
             projectWorkspaceManager: projectWorkspaceManager,
             taskCompletionMonitor: taskCompletionMonitor,
             hudController: hudController,
-            sshConnectionManager: sshConnectionManager
+            sshConnectionManager: sshConnectionManager,
+            dockBottomClearance: 24
         )
         #endif
 
@@ -205,6 +207,7 @@ struct SettingsAppContentView: View {
     @ObservedObject var agentVMManager: AgentVMManager
     #endif
     var sshConnectionManager: SSHGuestConnectionManager? = nil
+    var dockBottomClearance: CGFloat = 96
 
     @StateObject private var tunnelModel = TunnelConnectionSettingsModel()
     @StateObject private var securityModel = SecuritySettingsModel()
@@ -271,6 +274,7 @@ struct SettingsAppContentView: View {
                         .shadow(color: isSelected ? themeStore.accentColor.opacity(0.22) : .clear, radius: 8, y: 2)
                     }
                     .buttonStyle(.plain)
+                    .focusEffectDisabled()
                 }
 
                 Spacer()
@@ -288,6 +292,7 @@ struct SettingsAppContentView: View {
                             .foregroundStyle(ObsidianPalette.emerald)
                         Text("System Readiness…")
                             .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .lineLimit(1)
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
@@ -297,6 +302,7 @@ struct SettingsAppContentView: View {
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ObsidianPalette.emerald.opacity(0.28), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
                 .padding(.horizontal, 6)
 
                 HStack(spacing: 8) {
@@ -312,7 +318,7 @@ struct SettingsAppContentView: View {
                 .padding(.bottom, 14)
             }
             .padding(.horizontal, 10)
-            .frame(width: 214)
+            .frame(width: 228)
             .frame(maxHeight: .infinity)
             .background(ObsidianPalette.canvas.opacity(0.86))
             .background(.ultraThinMaterial)
@@ -342,6 +348,7 @@ struct SettingsAppContentView: View {
                     }
                 }
                 .padding(24)
+                .padding(.bottom, dockBottomClearance)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -936,12 +943,30 @@ struct SettingsAppContentView: View {
                 subtitle: "1-Click setup for Claude, Codex, Gemini, Cursor, VS Code, Windsurf, Local Streamable HTTP MCP, and OpenAI Secure Tunnel."
             )
 
+            #if arch(arm64)
             AIConnectionsHubView(
                 connectionManager: connectionManager,
                 connector: connectionManager.aiConnector,
                 tunnelModel: tunnelModel,
-                themeStore: themeStore
-            )
+                themeStore: themeStore,
+                sshConnectionManager: sshConnectionManager,
+                agentVMManager: agentVMManager,
+                defaultProjectSlug: projectWorkspaceManager.activeProject.slug
+            ) { _ in
+                contentState.selectedSection = .guiAndVM
+            }
+            #else
+            AIConnectionsHubView(
+                connectionManager: connectionManager,
+                connector: connectionManager.aiConnector,
+                tunnelModel: tunnelModel,
+                themeStore: themeStore,
+                sshConnectionManager: sshConnectionManager,
+                defaultProjectSlug: projectWorkspaceManager.activeProject.slug
+            ) { _ in
+                contentState.selectedSection = .guiAndVM
+            }
+            #endif
         }
     }
 
@@ -952,8 +977,103 @@ struct SettingsAppContentView: View {
             sectionHeader(
                 codeTag: "// PROJECTS, ARTIFACTS & ALERTS",
                 title: "Projects & AI Completion Alerts",
-                subtitle: "Configure Workspace Root storage (internal or external volume), per-session Run creation, and idle completion notifications."
+                subtitle: "Configure per-pair Project access, Workspace Root storage, per-session Run creation, and idle completion notifications."
             )
+
+            scopeBarView
+
+            ThemedSurfaceCard(themeStore: themeStore) {
+                VStack(alignment: .leading, spacing: 10) {
+                    let _ = scopeStore.revision
+                    let scopeID = scopeState.selectedScopeID
+                    let pairProfile = scopeStore.profile(for: scopeID)
+                    HStack {
+                        TintedIconBadge(systemName: "folder.badge.person.crop", color: ObsidianPalette.teal, size: 28)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Pair Project Access")
+                                .font(.headline)
+                            Text("Select which Sherman St projects \(scopeStore.shortDisplayName(for: scopeID.connectionID)) can read/write on \(scopeStore.shortDisplayName(for: scopeID.targetID)).")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if !pairProfile.isProjectAllowed(projectWorkspaceManager.activeProject.slug) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(ObsidianPalette.amber)
+                            Text("Current top-bar project '\(projectWorkspaceManager.activeProject.name)' is not enabled for this pair.")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .foregroundStyle(ObsidianPalette.amber)
+                            Spacer()
+                            ObsidianActionButton(title: "Allow Current Project", tint: ObsidianPalette.amber, filled: true, compact: true) {
+                                let activeSlug = projectWorkspaceManager.activeProject.slug
+                                scopeStore.mutateProfile(for: scopeID) { p in
+                                    if !p.allowedProjectSlugs.contains(activeSlug) {
+                                        p.allowedProjectSlugs.append(activeSlug)
+                                    }
+                                    p.activeProjectSlug = activeSlug
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(ObsidianPalette.amber.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(ObsidianPalette.amber.opacity(0.32), lineWidth: 1))
+                    }
+
+                    ForEach(projectWorkspaceManager.projects) { project in
+                        let isAllowed = pairProfile.isProjectAllowed(project.slug)
+                        let isActive = pairProfile.activeProjectSlug == project.slug
+                        HStack(spacing: 8) {
+                            Text(project.name)
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("(\(project.slug))")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if isAllowed && isActive {
+                                Text("ACTIVE")
+                                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(ObsidianPalette.emerald)
+                            } else if isAllowed {
+                                ObsidianActionButton(title: "Set Active", tint: ObsidianPalette.cyan, compact: true) {
+                                    scopeStore.mutateProfile(for: scopeID) { $0.activeProjectSlug = project.slug }
+                                }
+                            }
+                            ObsidianToggleSwitch(
+                                isOn: Binding(
+                                    get: { isAllowed },
+                                    set: { enabled in
+                                        scopeStore.mutateProfile(for: scopeID) { p in
+                                            if enabled {
+                                                if !p.allowedProjectSlugs.contains(project.slug) {
+                                                    p.allowedProjectSlugs.append(project.slug)
+                                                }
+                                                if p.activeProjectSlug == nil {
+                                                    p.activeProjectSlug = project.slug
+                                                }
+                                            } else {
+                                                p.allowedProjectSlugs.removeAll { $0 == project.slug }
+                                                if p.activeProjectSlug == project.slug {
+                                                    p.activeProjectSlug = p.allowedProjectSlugs.first
+                                                }
+                                            }
+                                        }
+                                    }
+                                ),
+                                tint: ObsidianPalette.emerald
+                            )
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 7))
+                    }
+                }
+            }
 
             ThemedSurfaceCard(themeStore: themeStore) {
                 VStack(alignment: .leading, spacing: 12) {
@@ -1069,14 +1189,59 @@ struct SettingsAppContentView: View {
         )
     }
 
+    @ObservedObject private var scopeStore = ScopedProfileStore.shared
+    @ObservedObject private var scopeState = ProfileScopeUIState.shared
+
+    @ViewBuilder
+    private var scopeBarView: some View {
+        #if arch(arm64)
+        ProfileScopeSelectorBar(
+            scopeState: scopeState,
+            scopeStore: scopeStore,
+            connectionManager: connectionManager,
+            sshConnectionManager: sshConnectionManager,
+            agentVMManager: agentVMManager,
+            defaultProjectSlug: projectWorkspaceManager.activeProject.slug,
+            compact: false,
+            showLifecycleActions: true
+        )
+        #else
+        ProfileScopeSelectorBar(
+            scopeState: scopeState,
+            scopeStore: scopeStore,
+            connectionManager: connectionManager,
+            sshConnectionManager: sshConnectionManager,
+            defaultProjectSlug: projectWorkspaceManager.activeProject.slug,
+            compact: false,
+            showLifecycleActions: true
+        )
+        #endif
+    }
+
     // MARK: - 6. Terminal Supervision
 
     private var terminalSupervisionContent: some View {
-        TerminalSupervisionSettingsContainer(
-            themeStore: themeStore,
-            securityModel: securityModel,
-            hudController: hudController
-        )
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(alignment: .top) {
+                sectionHeader(
+                    codeTag: "// SUPERVISED TERMINAL EXECUTION",
+                    title: "Terminal Supervision",
+                    subtitle: "Configure pair-scoped terminal access, time-boxed leases, command budget guardrails, shell startup files, denied patterns, and SSH agent forwarding."
+                )
+                Spacer()
+                ObsidianActionButton(title: "Startup Readiness…", symbol: "checkmark.shield.fill", tint: ObsidianPalette.emerald, compact: true) {
+                    NotificationCenter.default.post(name: SpatialCommandNotifications.openStartupReadiness, object: nil)
+                }
+            }
+
+            scopeBarView
+
+            TerminalSupervisionSettingsContainer(
+                themeStore: themeStore,
+                securityModel: securityModel,
+                hudController: hudController
+            )
+        }
     }
 
     // MARK: - 7. GUI Supervision
@@ -1087,7 +1252,7 @@ struct SettingsAppContentView: View {
                 sectionHeader(
                     codeTag: "// SUPERVISED GUI GUARDRAILS",
                     title: "GUI Supervision",
-                    subtitle: "Configure GUI supervision leases, per-session action budgets, and global emergency kill-switch shortcuts. Manage Sensitive-App Denylist in Access Control and VM storage/hardware in VM & Display Studio."
+                    subtitle: "Configure per-pair screen capture, GUI input leases, per-session action budgets, and host-wide emergency kill-switch shortcuts."
                 )
                 Spacer()
                 ObsidianActionButton(title: "Startup Readiness…", symbol: "checkmark.shield.fill", tint: ObsidianPalette.emerald, compact: true) {
@@ -1095,12 +1260,40 @@ struct SettingsAppContentView: View {
                 }
             }
 
+            scopeBarView
+
             ThemedSurfaceCard(themeStore: themeStore) {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack {
                         TintedIconBadge(systemName: "hand.raised.shield.fill", color: .orange, size: 28)
-                        Text("Supervised GUI Controls")
+                        Text("Supervised GUI Controls (Active Pair)")
                             .font(.headline)
+                    }
+
+                    HStack(spacing: 20) {
+                        HStack(spacing: 8) {
+                            Text("Enable Screen Capture")
+                                .font(.caption.weight(.semibold))
+                            ObsidianToggleSwitch(
+                                isOn: Binding(
+                                    get: { appsModel.screenCaptureEnabled },
+                                    set: { appsModel.setScreenCaptureEnabled($0) }
+                                ),
+                                tint: ObsidianPalette.cyan
+                            )
+                        }
+                        HStack(spacing: 8) {
+                            Text("Enable GUI Input")
+                                .font(.caption.weight(.semibold))
+                            ObsidianToggleSwitch(
+                                isOn: Binding(
+                                    get: { appsModel.guiInputEnabled },
+                                    set: { appsModel.setGUIInputEnabled($0) }
+                                ),
+                                tint: ObsidianPalette.amber
+                            )
+                        }
+                        Spacer()
                     }
 
                     VStack(alignment: .leading, spacing: 6) {
@@ -1225,7 +1418,7 @@ struct SettingsAppContentView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Relocated Workspace Boundaries & Sandboxes")
                             .font(.subheadline.weight(.semibold))
-                        Text("Manage Sensitive-App Denylist in the Access Control app and Agent VM Storage/Hardware in VM & Display Studio.")
+                        Text("Manage Sensitive-App Denylist in the Access Control app and Agent VM / SSH Targets in VM, SSH & Display Studio.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1392,28 +1585,17 @@ private struct TerminalSupervisionSettingsContainer: View {
     @ObservedObject var themeStore: ShermanStThemeStore
     @ObservedObject var securityModel: SecuritySettingsModel
     @ObservedObject var hudController: SupervisionHUDController
-    @AppStorage("terminal.loadUserZshStartupFiles")
-    private var loadUserZshStartupFiles = false
+    @ObservedObject private var scopeState = ProfileScopeUIState.shared
+    @ObservedObject private var scopeStore = ScopedProfileStore.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("// SUPERVISED TERMINAL EXECUTION")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(ObsidianPalette.teal)
-                Text("Terminal Supervision")
-                    .font(.title2.weight(.semibold))
-                Text("Configure time-boxed terminal leases, command budget guardrails, shell startup files, and scrubbed SSH agent forwarding.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-
             ThemedSurfaceCard(themeStore: themeStore) {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
                         TintedIconBadge(systemName: "bolt.shield.fill", color: ObsidianPalette.teal, size: 28)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Supervised Terminal Controls")
+                            Text("Supervised Terminal Controls (Active Pair)")
                                 .font(.headline)
                             Text("Approve once per session instead of every command. Permanent deletion stays hard-blocked and critical security changes always prompt.")
                                 .font(.caption)
@@ -1421,13 +1603,45 @@ private struct TerminalSupervisionSettingsContainer: View {
                         }
                     }
 
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Enable terminal.run for Active Pair")
+                                .font(.caption.weight(.semibold))
+                            Text("When off, all terminal.run requests on \(scopeStore.shortScopeLabel(for: scopeState.selectedScopeID)) are denied.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        ObsidianToggleSwitch(
+                            isOn: Binding(
+                                get: { securityModel.terminalEnabled },
+                                set: { securityModel.setTerminalEnabled($0) }
+                            ),
+                            tint: ObsidianPalette.emerald
+                        )
+                    }
+
+                    Divider().overlay(Color.white.opacity(0.08))
+
+                    Toggle(
+                        "Require local approval for non-routine commands",
+                        isOn: Binding(
+                            get: { securityModel.terminalApprovalRequired },
+                            set: { securityModel.setTerminalApprovalRequired($0) }
+                        )
+                    )
+                    .toggleStyle(.obsidian(tint: ObsidianPalette.amber))
+
                     VStack(alignment: .leading, spacing: 6) {
                         Text("SESSION DURATION")
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                             .foregroundStyle(.secondary)
                         ObsidianRadioGroup(
                             options: SupervisedTerminalSessionDuration.allCases,
-                            selection: $securityModel.terminalSessionDuration,
+                            selection: Binding(
+                                get: { securityModel.terminalSessionDuration },
+                                set: { securityModel.setTerminalSessionDuration($0) }
+                            ),
                             label: { $0.displayName },
                             tint: ObsidianPalette.teal
                         )
@@ -1439,7 +1653,10 @@ private struct TerminalSupervisionSettingsContainer: View {
                             .foregroundStyle(.secondary)
                         ObsidianRadioGroup(
                             options: SupervisedTerminalCommandBudget.allCases,
-                            selection: $securityModel.terminalCommandBudget,
+                            selection: Binding(
+                                get: { securityModel.terminalCommandBudget },
+                                set: { securityModel.setTerminalCommandBudget($0) }
+                            ),
                             label: { $0.displayName },
                             tint: ObsidianPalette.cyan
                         )
@@ -1469,15 +1686,15 @@ private struct TerminalSupervisionSettingsContainer: View {
                             Spacer()
                             if hudController.isTerminalPaused {
                                 ObsidianActionButton(title: "Resume", tint: ObsidianPalette.emerald, filled: true, compact: true) {
-                                    hudController.resumeTerminalSession()
+                                    hudController.resumeTerminalSession(scopeID: scopeState.selectedScopeID)
                                 }
                             } else {
                                 ObsidianActionButton(title: "Pause", tint: ObsidianPalette.amber, compact: true) {
-                                    hudController.pauseTerminalSession()
+                                    hudController.pauseTerminalSession(scopeID: scopeState.selectedScopeID)
                                 }
                             }
                             ObsidianActionButton(title: "Stop", tint: ObsidianPalette.crimson, compact: true) {
-                                hudController.stopTerminalSession()
+                                hudController.stopTerminalSession(scopeID: scopeState.selectedScopeID)
                             }
                         } else {
                             Circle()
@@ -1494,7 +1711,7 @@ private struct TerminalSupervisionSettingsContainer: View {
                                 filled: true,
                                 compact: true
                             ) {
-                                hudController.startLocalTerminalSession()
+                                hudController.startLocalTerminalSession(scopeID: scopeState.selectedScopeID)
                             }
                         }
                     }
@@ -1505,15 +1722,21 @@ private struct TerminalSupervisionSettingsContainer: View {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
                         TintedIconBadge(systemName: "terminal.fill", color: .teal, size: 28)
-                        Text("Shell Execution & SSH Agent")
+                        Text("Shell Execution & SSH Agent (Active Pair)")
                             .font(.headline)
                     }
 
-                    Toggle("Load user Zsh environment (.zshenv)", isOn: $loadUserZshStartupFiles)
-                        .toggleStyle(.obsidian(tint: ObsidianPalette.teal))
-                        .accessibilityIdentifier("terminalSettings.loadUserZshStartupFiles")
+                    Toggle(
+                        "Load user Zsh environment (.zshenv)",
+                        isOn: Binding(
+                            get: { securityModel.loadUserZshStartupFiles },
+                            set: { securityModel.setLoadUserZshStartupFiles($0) }
+                        )
+                    )
+                    .toggleStyle(.obsidian(tint: ObsidianPalette.teal))
+                    .accessibilityIdentifier("terminalSettings.loadUserZshStartupFiles")
 
-                    Text(loadUserZshStartupFiles
+                    Text(securityModel.loadUserZshStartupFiles
                          ? "Sherman St will run your .zshenv before supervised commands (arbitrary user code can modify PATH or functions)."
                          : "Default: /bin/zsh -f with a clean constructed environment (.zshenv skipped).")
                         .font(.caption)
@@ -1523,7 +1746,10 @@ private struct TerminalSupervisionSettingsContainer: View {
 
                     Toggle(
                         "Forward macOS SSH agent (SSH_AUTH_SOCK) to approved terminal commands",
-                        isOn: $securityModel.forwardSSHAgentSocket
+                        isOn: Binding(
+                            get: { securityModel.forwardSSHAgentSocket },
+                            set: { securityModel.setForwardSSHAgentSocket($0) }
+                        )
                     )
                     .toggleStyle(.obsidian(tint: ObsidianPalette.amber))
                     .accessibilityIdentifier("terminalSettings.forwardSSHAgentSocket")
@@ -1533,6 +1759,41 @@ private struct TerminalSupervisionSettingsContainer: View {
                          : "Default (off): SSH_AUTH_SOCK is scrubbed from supervised terminal subprocesses.")
                         .font(.caption)
                         .foregroundStyle(securityModel.forwardSSHAgentSocket ? .orange : .secondary)
+                }
+            }
+
+            ThemedSurfaceCard(themeStore: themeStore) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        TintedIconBadge(systemName: "xmark.shield.fill", color: ObsidianPalette.crimson, size: 28)
+                        Text("Denied Command Patterns (Active Pair)")
+                            .font(.headline)
+                    }
+                    Text("Any terminal.run command matching these substrings or wildcards is blocked before execution on this pair.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    ForEach(securityModel.deniedCommandPatterns, id: \.self) { pattern in
+                        HStack {
+                            Text(pattern)
+                                .font(.system(size: 11, design: .monospaced))
+                            Spacer()
+                            ObsidianActionButton(title: "Remove", symbol: "trash", tint: ObsidianPalette.crimson, compact: true) {
+                                securityModel.removeDeniedCommandPattern(pattern)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 7))
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField("Pattern (e.g., curl *|sh or sudo rm)", text: $securityModel.newDeniedCommandPatternDraft)
+                            .textFieldStyle(.obsidian(accent: ObsidianPalette.crimson))
+                        ObsidianActionButton(title: "Block Pattern", symbol: "plus", tint: ObsidianPalette.crimson, filled: true, compact: true) {
+                            securityModel.addDeniedCommandPattern()
+                        }
+                    }
                 }
             }
         }

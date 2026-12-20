@@ -248,7 +248,8 @@ public enum ProjectWorkspaceFSError: Error, Equatable, Sendable {
 
 public enum ProjectWorkspaceSecurity {
     public static let maximumPathLength = 4_096
-    public static let maximumFileBytes = 32 * 1_048_576
+    public static let maximumFileBytes = 64 * 1_048_576
+    public static let maximumBridgeTransferBytes = maximumFileBytes
     private static let redactedKeys: Set<String> = [
         "password", "passwd", "secret", "token", "api_key", "apikey",
         "private_key", "privatekey", "authorization", "credentials", "ssh_auth_sock"
@@ -1164,6 +1165,9 @@ public final class ProjectWorkspaceStore: @unchecked Sendable {
         }
 
         let wroteAll = Self.writeAll(data, to: tempFD)
+        if wroteAll {
+            _ = Darwin.fsync(tempFD)
+        }
         _ = Darwin.close(tempFD)
         guard wroteAll else {
             _ = tempName.withCString { unlinkat(parentFD, $0, 0) }
@@ -1179,6 +1183,51 @@ public final class ProjectWorkspaceStore: @unchecked Sendable {
             let err = errno
             _ = tempName.withCString { unlinkat(parentFD, $0, 0) }
             throw ProjectWorkspaceFSError.writeFailed(err)
+        }
+        _ = Darwin.fsync(parentFD)
+    }
+
+    /// Removes orphaned `.shermanst-tmp-*` files older than `maxAgeSeconds` inside the pinned root subtree.
+    public func cleanupStaleTemporaryFiles(
+        in rootURL: URL,
+        olderThanSeconds maxAgeSeconds: TimeInterval = 3_600
+    ) {
+        lock.lock(); defer { lock.unlock() }
+        guard let rootFD = try? openPinnedRootDirectory(at: rootURL) else { return }
+        defer { _ = Darwin.close(rootFD) }
+        cleanupStaleTemporaryFilesLocked(dirFD: rootFD, cutoffTimestamp: Date().timeIntervalSince1970 - maxAgeSeconds)
+    }
+
+    private func cleanupStaleTemporaryFilesLocked(dirFD: Int32, cutoffTimestamp: TimeInterval) {
+        let dupFD = dup(dirFD)
+        guard dupFD >= 0, let stream = fdopendir(dupFD) else {
+            if dupFD >= 0 { _ = Darwin.close(dupFD) }
+            return
+        }
+        defer { closedir(stream) }
+        let streamFD = dirfd(stream)
+        while let rawEntry = readdir(stream) {
+            var entry = rawEntry.pointee
+            let nameLength = Int(entry.d_namlen)
+            let name = withUnsafePointer(to: &entry.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: nameLength + 1) { String(cString: $0) }
+            }
+            if name == "." || name == ".." { continue }
+            var st = stat()
+            guard name.withCString({ fstatat(streamFD, $0, &st, AT_SYMLINK_NOFOLLOW) }) == 0 else { continue }
+            let fileType = st.st_mode & S_IFMT
+            if fileType == S_IFREG && name.hasPrefix(".shermanst-tmp-") {
+                let mtime = TimeInterval(st.st_mtimespec.tv_sec)
+                if mtime <= cutoffTimestamp {
+                    _ = name.withCString { unlinkat(streamFD, $0, 0) }
+                }
+            } else if fileType == S_IFDIR {
+                let subFD = name.withCString { openat(streamFD, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
+                if subFD >= 0 {
+                    cleanupStaleTemporaryFilesLocked(dirFD: subFD, cutoffTimestamp: cutoffTimestamp)
+                    _ = Darwin.close(subFD)
+                }
+            }
         }
     }
 

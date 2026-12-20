@@ -243,6 +243,7 @@ struct ObsidianMenuPanelView: View {
                 )
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
             .disabled(isDisabled)
             .onHover { hovering in
                 if hovering {
@@ -293,11 +294,13 @@ struct ObsidianContextMenuOverlay: View {
 private struct ObsidianRightClickModifier: ViewModifier {
     @ObservedObject var controller: ObsidianMenuOverlayController
     let title: String?
+    let isEnabled: Bool
     let itemsBuilder: @MainActor () -> [ObsidianContextMenuItem]
 
     func body(content: Content) -> some View {
         content.overlay(
             ObsidianRightClickNSView(
+                isEnabled: isEnabled,
                 onRightClick: { event in
                     let items = itemsBuilder()
                     guard !items.isEmpty else { return }
@@ -314,22 +317,27 @@ private struct ObsidianRightClickModifier: ViewModifier {
 }
 
 private struct ObsidianRightClickNSView: NSViewRepresentable {
+    let isEnabled: Bool
     let onRightClick: @MainActor (NSEvent) -> Void
 
     func makeNSView(context: Context) -> RightClickCatcherNSView {
         let view = RightClickCatcherNSView()
+        view.isEnabled = isEnabled
         view.onRightClick = onRightClick
         return view
     }
 
     func updateNSView(_ nsView: RightClickCatcherNSView, context: Context) {
+        nsView.isEnabled = isEnabled
         nsView.onRightClick = onRightClick
     }
 
     final class RightClickCatcherNSView: NSView {
+        var isEnabled: Bool = true
         var onRightClick: (@MainActor (NSEvent) -> Void)?
 
         override func hitTest(_ point: NSPoint) -> NSView? {
+            guard isEnabled else { return nil }
             guard bounds.contains(convert(point, from: superview)) else { return nil }
             guard let event = NSApp.currentEvent else { return nil }
             let isSecondary = event.type == .rightMouseDown
@@ -380,9 +388,10 @@ extension View {
     func obsidianContextMenu(
         controller: ObsidianMenuOverlayController,
         title: String? = nil,
+        isEnabled: Bool = true,
         items: @escaping @MainActor () -> [ObsidianContextMenuItem]
     ) -> some View {
-        modifier(ObsidianRightClickModifier(controller: controller, title: title, itemsBuilder: items))
+        modifier(ObsidianRightClickModifier(controller: controller, title: title, isEnabled: isEnabled, itemsBuilder: items))
     }
 }
 
@@ -421,6 +430,7 @@ struct ObsidianActionButton: View {
             )
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
     }
 }
 
@@ -453,6 +463,7 @@ struct ObsidianToggleSwitch: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
     }
 }
 
@@ -469,6 +480,7 @@ struct ObsidianButtonStyle: ButtonStyle {
             prominent: prominent,
             compact: compact
         )
+        .focusEffectDisabled()
     }
 
     private struct ObsidianStyledButtonBody: View {
@@ -515,6 +527,176 @@ extension ButtonStyle where Self == ObsidianButtonStyle {
     }
 }
 
+/// Captures clicks anywhere inside a padded Obsidian TextField rounded box (even outside text glyphs),
+/// forwards focus directly to the enclosed `NSTextField`, and renders the active focus border via AppKit CALayer.
+private struct ObsidianTextFieldClickFocusOverlay: NSViewRepresentable {
+    let accent: Color
+    let cornerRadius: CGFloat
+
+    func makeNSView(context: Context) -> FieldFocusHelperNSView {
+        let view = FieldFocusHelperNSView()
+        view.accentColor = NSColor(accent)
+        view.boxCornerRadius = cornerRadius
+        view.updateLayerBorder(focused: false)
+        return view
+    }
+
+    func updateNSView(_ nsView: FieldFocusHelperNSView, context: Context) {
+        nsView.accentColor = NSColor(accent)
+        nsView.boxCornerRadius = cornerRadius
+        nsView.syncFocusBorderFromResponder()
+    }
+
+    final class FieldFocusHelperNSView: NSView {
+        var accentColor: NSColor = .systemCyan
+        var boxCornerRadius: CGFloat = 8
+        private weak var trackedTextField: NSTextField?
+        private var observersInstalled = false
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            layer?.backgroundColor = NSColor.clear.cgColor
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow == nil && observersInstalled {
+                NotificationCenter.default.removeObserver(self, name: NSControl.textDidBeginEditingNotification, object: nil)
+                NotificationCenter.default.removeObserver(self, name: NSControl.textDidEndEditingNotification, object: nil)
+                observersInstalled = false
+            }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil && !observersInstalled {
+                NotificationCenter.default.addObserver(
+                    self,
+                    selector: #selector(handleTextDidBegin(_:)),
+                    name: NSControl.textDidBeginEditingNotification,
+                    object: nil
+                )
+                NotificationCenter.default.addObserver(
+                    self,
+                    selector: #selector(handleTextDidEnd(_:)),
+                    name: NSControl.textDidEndEditingNotification,
+                    object: nil
+                )
+                observersInstalled = true
+            }
+            syncFocusBorderFromResponder()
+        }
+
+        @objc private func handleTextDidBegin(_ notification: Notification) {
+            let target = resolveSiblingTextField()
+            if let obj = notification.object as? NSTextField, obj === target {
+                updateLayerBorder(focused: true)
+            }
+        }
+
+        @objc private func handleTextDidEnd(_ notification: Notification) {
+            if let obj = notification.object as? NSTextField, obj === trackedTextField {
+                updateLayerBorder(focused: false)
+            }
+        }
+
+        func syncFocusBorderFromResponder() {
+            guard let window else {
+                updateLayerBorder(focused: false)
+                return
+            }
+            let target = resolveSiblingTextField()
+            let focused: Bool
+            if let target {
+                if window.firstResponder === target {
+                    focused = true
+                } else if let textView = window.firstResponder as? NSTextView,
+                          textView.delegate as AnyObject? === target {
+                    focused = true
+                } else {
+                    focused = false
+                }
+            } else {
+                focused = false
+            }
+            updateLayerBorder(focused: focused)
+        }
+
+        func updateLayerBorder(focused: Bool) {
+            wantsLayer = true
+            layer?.cornerRadius = boxCornerRadius
+            layer?.cornerCurve = .continuous
+            layer?.borderWidth = focused ? 1.25 : 1.0
+            layer?.borderColor = accentColor.withAlphaComponent(focused ? 0.80 : 0.32).cgColor
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            let local = convert(point, from: superview)
+            guard bounds.contains(local) else { return nil }
+            if let tf = resolveSiblingTextField() {
+                let ptInTF = tf.convert(point, from: superview)
+                if tf.bounds.contains(ptInTF) {
+                    return nil
+                }
+                return self
+            }
+            return nil
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            if let tf = resolveSiblingTextField() {
+                tf.window?.makeFirstResponder(tf)
+                if let editor = tf.currentEditor() as? NSTextView {
+                    let len = (editor.string as NSString).length
+                    editor.setSelectedRange(NSRange(location: len, length: 0))
+                }
+                updateLayerBorder(focused: true)
+            } else {
+                super.mouseDown(with: event)
+            }
+        }
+
+        private func resolveSiblingTextField() -> NSTextField? {
+            if let trackedTextField, trackedTextField.window != nil {
+                return trackedTextField
+            }
+            guard window != nil else { return nil }
+            let boxRectInWin = convert(bounds, to: nil)
+            var container: NSView? = superview
+            for _ in 0..<4 {
+                guard let current = container else { break }
+                if let found = findBestTextField(in: current, boxRectInWindow: boxRectInWin) {
+                    trackedTextField = found
+                    return found
+                }
+                container = current.superview
+            }
+            return nil
+        }
+
+        private func findBestTextField(in root: NSView, boxRectInWindow: NSRect) -> NSTextField? {
+            if let tf = root as? NSTextField, tf.isEditable {
+                let tfRect = tf.convert(tf.bounds, to: nil)
+                if tfRect.intersects(boxRectInWindow) {
+                    return tf
+                }
+            }
+            for child in root.subviews {
+                if let found = findBestTextField(in: child, boxRectInWindow: boxRectInWindow) {
+                    return found
+                }
+            }
+            return nil
+        }
+    }
+}
+
 /// Obsidian TextFieldStyle replacing `.roundedBorder` across TextField & SecureField.
 struct ObsidianTextFieldStyle: TextFieldStyle {
     var accent: Color = ObsidianPalette.cyan
@@ -529,13 +711,17 @@ struct ObsidianTextFieldStyle: TextFieldStyle {
             .foregroundStyle(.white.opacity(0.94))
             .padding(.horizontal, compact ? 8 : 10)
             .padding(.vertical, compact ? 5 : 6.5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
             .background(
                 RoundedRectangle(cornerRadius: compact ? 7 : 8, style: .continuous)
                     .fill(ObsidianPalette.terminalBg.opacity(0.95))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: compact ? 7 : 8, style: .continuous)
-                    .stroke(accent.opacity(0.32), lineWidth: 1)
+                ObsidianTextFieldClickFocusOverlay(
+                    accent: accent,
+                    cornerRadius: compact ? 7 : 8
+                )
             )
     }
 }
@@ -552,19 +738,22 @@ extension TextFieldStyle where Self == ObsidianTextFieldStyle {
 }
 
 /// Obsidian ToggleStyle replacing default gray macOS switches.
+/// Makes the entire toggle row (label + switch) one full-width clickable target with single-line text.
 struct ObsidianToggleStyle: ToggleStyle {
     var tint: Color = ObsidianPalette.cyan
 
     func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 10) {
-            configuration.label
-                .foregroundStyle(.primary.opacity(0.92))
-            Spacer(minLength: 8)
-            Button {
-                withAnimation(.spring(response: 0.20, dampingFraction: 0.80)) {
-                    configuration.isOn.toggle()
-                }
-            } label: {
+        Button {
+            withAnimation(.spring(response: 0.20, dampingFraction: 0.80)) {
+                configuration.isOn.toggle()
+            }
+        } label: {
+            HStack(spacing: 10) {
+                configuration.label
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .foregroundStyle(.primary.opacity(0.92))
+                Spacer(minLength: 8)
                 ZStack(alignment: configuration.isOn ? .trailing : .leading) {
                     Capsule(style: .continuous)
                         .fill(configuration.isOn ? tint.opacity(0.28) : Color.white.opacity(0.08))
@@ -580,10 +769,12 @@ struct ObsidianToggleStyle: ToggleStyle {
                         .padding(.horizontal, 3)
                         .shadow(color: configuration.isOn ? tint.opacity(0.55) : .clear, radius: 4)
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
     }
 }
 
@@ -633,6 +824,7 @@ struct ObsidianRadioGroup<Option: Hashable>: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
 
                 if index < options.count - 1 {
                     Rectangle()
@@ -716,6 +908,7 @@ struct ObsidianSegmentedControl<Option: Hashable>: View {
                 )
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
     }
 }
 
@@ -796,6 +989,7 @@ struct ObsidianDropdownMenuButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .popover(isPresented: $model.isPresented, arrowEdge: .bottom) {
             ObsidianMenuPanelView(
                 title: menuTitle,

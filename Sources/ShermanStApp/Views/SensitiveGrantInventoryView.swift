@@ -22,6 +22,8 @@ private final class NewGrantSheetModel: ObservableObject {
 struct SensitiveGrantInventoryView: View {
     let model: SensitiveGrantInventoryModel
     @StateObject private var sheetModel = NewGrantSheetModel()
+    @ObservedObject private var scopeStore = ScopedProfileStore.shared
+    @ObservedObject private var scopeState = ProfileScopeUIState.shared
 
     var body: some View {
         ScrollView {
@@ -97,6 +99,44 @@ struct SensitiveGrantInventoryView: View {
                     }
                 }
 
+                let activeScope = scopeState.selectedScopeID
+                let pairGrants = scopeStore.profile(for: activeScope).sensitiveDataGrants
+                ObsidianGroupCard(title: "Active Pair Scoped Sensitive Grants (\(pairGrants.count))", tint: ObsidianPalette.teal) {
+                    Text("30-day sensitive folder grants bound strictly to \(activeScope.connectionID.displayName) → \(activeScope.targetID.displayName). Other connections and targets stay locked.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if pairGrants.isEmpty {
+                        Text("No pair-scoped sensitive grants configured.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(pairGrants) { item in
+                            HStack(spacing: 8) {
+                                Image(systemName: item.revoked ? "xmark.shield" : "key.horizontal.fill")
+                                    .foregroundStyle(item.revoked ? ObsidianPalette.crimson : ObsidianPalette.emerald)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("\(item.rootIdentifier):/\(item.pathComponents.joined(separator: "/")) · \(item.category.rawValue)")
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    Text("\(item.purpose) · expires \(item.expiresAt.formatted(date: .abbreviated, time: .shortened))")
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                ObsidianActionButton(title: "Revoke", symbol: "trash", tint: ObsidianPalette.crimson, compact: true) {
+                                    scopeStore.mutateProfile(for: activeScope) { profile in
+                                        profile.sensitiveDataGrants.removeAll { $0.id == item.id }
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 7))
+                        }
+                    }
+                }
+
                 if let statusMessage = model.statusMessage {
                     HStack(spacing: 6) {
                         Image(systemName: "info.circle")
@@ -113,6 +153,7 @@ struct SensitiveGrantInventoryView: View {
                 }
             }
             .padding(12)
+            .padding(.bottom, 76)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(ObsidianPalette.terminalBg.opacity(0.45))
@@ -181,6 +222,22 @@ struct SensitiveGrantInventoryView: View {
                                 purpose: purpose,
                                 durationDays: days
                             )
+                            let comps = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+                            if !comps.isEmpty {
+                                let now = Date()
+                                let clampedDays = min(max(1, days), 30)
+                                let scopedEntry = PersistedSensitiveGrant(
+                                    category: category,
+                                    rootIdentifier: rootID.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    pathComponents: comps,
+                                    purpose: purpose.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    createdAt: now,
+                                    expiresAt: now.addingTimeInterval(Double(clampedDays) * 86_400)
+                                )
+                                scopeStore.mutateProfile(for: scopeState.selectedScopeID) { profile in
+                                    profile.sensitiveDataGrants.append(scopedEntry)
+                                }
+                            }
                             if ok {
                                 sheetModel.isPresented = false
                             }

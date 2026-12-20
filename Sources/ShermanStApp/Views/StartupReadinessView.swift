@@ -54,6 +54,7 @@ enum StartupOnboardingTab: String, CaseIterable {
 final class StartupReadinessModel: ObservableObject {
     static let suppressWhenReadyKey = "startup.readiness.suppressWhenReady"
     static let hideSetupGuideOnStartupKey = "startup.setupGuide.hideOnStartup"
+    static let hasShownFirstLaunchReadinessKey = "startup.readiness.hasShownFirstLaunch"
 
     @Published var snapshot: StartupReadinessSnapshot = StartupReadinessSnapshot()
     @Published var isPresented: Bool = false
@@ -92,7 +93,9 @@ final class StartupReadinessModel: ObservableObject {
             guard let self else { return }
             if !self.didEvaluateLaunch {
                 self.didEvaluateLaunch = true
-                if !self.hideSetupGuideOnStartup && fresh.shouldAutoPresentOnLaunch(suppressWhenReady: self.suppressWhenReady) {
+                let isVeryFirstLaunch = !self.defaults.bool(forKey: Self.hasShownFirstLaunchReadinessKey)
+                if isVeryFirstLaunch || (!self.hideSetupGuideOnStartup && fresh.shouldAutoPresentOnLaunch(suppressWhenReady: self.suppressWhenReady)) {
+                    self.defaults.set(true, forKey: Self.hasShownFirstLaunchReadinessKey)
                     self.preferredOnboardingTab = .setupGuide
                     self.isPresented = true
                 }

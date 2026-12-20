@@ -154,6 +154,7 @@ struct SecurityMonitorAppView: View {
                         }
                     }
                     .padding(10)
+                    .padding(.bottom, 76)
                 }
             }
         }
@@ -281,12 +282,16 @@ struct SecurityMonitorAppView: View {
                 } label: {
                     Text(f.rawValue)
                         .font(.system(size: 10, weight: selected ? .bold : .regular, design: .monospaced))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
+                        .contentShape(Rectangle())
                         .background(selected ? ObsidianPalette.crimson.opacity(0.20) : Color.white.opacity(0.04), in: Capsule())
                         .overlay(Capsule().strokeBorder(selected ? ObsidianPalette.crimson.opacity(0.55) : Color.white.opacity(0.10), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
             }
             Spacer()
         }

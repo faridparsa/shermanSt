@@ -318,9 +318,9 @@ struct MenuBarActiveVMPill: View {
             HStack(spacing: 8) {
                 Button {
                     popoverState.isPresented = false
-                    _ = desktopStore.openOrFocusApp(.vmAndDisplayStudio)
+                    desktopStore.openStudio(tab: .vms)
                 } label: {
-                    Label("Open VM Studio", systemImage: "server.rack")
+                    Label("Open Studio", systemImage: "server.rack")
                         .font(.caption2.weight(.semibold))
                 }
                 .buttonStyle(.obsidian(tint: ObsidianPalette.cyan, compact: true))

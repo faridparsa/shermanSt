@@ -166,16 +166,37 @@ final class DarwinLocalMCPPeerListener: @unchecked Sendable {
         adjustClientCount(+1)
         defer { adjustClientCount(-1) }
 
+        var clientConnectionID: ConnectionID = .genericDefault
+        var receivedRequest = false
+
         while isRunning {
             guard let requestFrame = readControlFrame(from: fd) else { break }
+            if requestFrame.kind == .clientIdentity {
+                guard !receivedRequest,
+                      requestFrame.payload.count <= 256,
+                      let rawIdentity = String(data: requestFrame.payload, encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                      let parsed = ConnectionID.parse(rawIdentity),
+                      parsed.kind != .chatGPTTunnel else {
+                    break
+                }
+                clientConnectionID = parsed
+                continue
+            }
             guard requestFrame.kind == .request else { break }
+            receivedRequest = true
 
             let semaphore = DispatchSemaphore(value: 0)
             let responseBox = ResponseBox()
             let payload = requestFrame.payload
             let dispatcher = self.dispatcher
+            let resolvedConnectionID = clientConnectionID
             Task {
-                let result = await dispatcher.dispatchRawToolCall(payload, transport: .localStdio)
+                let result = await dispatcher.dispatchRawToolCall(
+                    payload,
+                    transport: .localStdio,
+                    connectionID: resolvedConnectionID
+                )
                 responseBox.set(result.encodeJSON())
                 semaphore.signal()
             }

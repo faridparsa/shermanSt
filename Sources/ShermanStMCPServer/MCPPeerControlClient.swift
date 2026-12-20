@@ -44,6 +44,35 @@ final class MCPPeerControlClient {
         }
     }
 
+    func sendClientIdentity(_ connectionID: String, timeoutMilliseconds: Int32 = 5_000) -> Result<Void, MCPPeerControlClientFailure> {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        readLock.lock()
+        defer { readLock.unlock() }
+        guard !isFailed else { return .failure(.closed) }
+        guard nextWriteSequence < UInt64.max, nextReadSequence < UInt64.max else {
+            markFailed()
+            return .failure(.closed)
+        }
+        let payload = Data(connectionID.utf8)
+        let frame = TunnelPeerControlFrame(kind: .clientIdentity, sequence: nextWriteSequence, payload: payload)
+        let encoded: Data
+        switch TunnelPeerControlFrameCodec.encode(frame) {
+        case let .success(value): encoded = value
+        case let .failure(error): return .failure(.invalidFrame(error))
+        }
+        let deadline = Self.deadline(afterMilliseconds: timeoutMilliseconds)
+        switch writeAll(encoded, deadline: deadline) {
+        case .success:
+            nextWriteSequence += 1
+            nextReadSequence += 1
+            return .success(())
+        case let .failure(error):
+            markFailed()
+            return .failure(error)
+        }
+    }
+
     func sendRequest(_ payload: Data, timeoutMilliseconds: Int32 = 10_000) -> Result<UInt64, MCPPeerControlClientFailure> {
         writeLock.lock()
         defer { writeLock.unlock() }

@@ -27,6 +27,10 @@ struct ExecutionTimelineStep: Identifiable, Equatable, Sendable {
     let clickPoint: CGPoint?
     let logicalDisplaySize: CGSize?
     var executionContext: ExecutionContextMetadata? = nil
+    var connectionIDRaw: String? = nil
+    var connectionDisplayName: String? = nil
+    var targetIDRaw: String? = nil
+    var targetDisplayName: String? = nil
 
     func toExportDictionary() -> [String: Any] {
         var dict: [String: Any] = [
@@ -38,6 +42,10 @@ struct ExecutionTimelineStep: Identifiable, Equatable, Sendable {
             "mode": mode.rawValue,
             "status": status.rawValue
         ]
+        if let connectionIDRaw { dict["connection_id"] = connectionIDRaw }
+        if let connectionDisplayName { dict["connection_name"] = connectionDisplayName }
+        if let targetIDRaw { dict["target_id"] = targetIDRaw }
+        if let targetDisplayName { dict["target_name"] = targetDisplayName }
         if let executionContext {
             dict["execution_context"] = executionContext.asJSONDictionary()
         }
@@ -140,7 +148,11 @@ final class ExecutionTelemetryModel: ObservableObject {
         requestArgumentsJSON: String? = nil,
         clickPoint: CGPoint? = nil,
         logicalDisplaySize: CGSize? = nil,
-        executionContext: ExecutionContextMetadata? = nil
+        executionContext: ExecutionContextMetadata? = nil,
+        connectionIDRaw: String? = nil,
+        connectionDisplayName: String? = nil,
+        targetIDRaw: String? = nil,
+        targetDisplayName: String? = nil
     ) -> UUID {
         if inspectedRunTitle != nil {
             exitRunInspection()
@@ -161,7 +173,11 @@ final class ExecutionTelemetryModel: ObservableObject {
             mode: mode,
             clickPoint: clickPoint,
             logicalDisplaySize: logicalDisplaySize,
-            executionContext: executionContext
+            executionContext: executionContext,
+            connectionIDRaw: connectionIDRaw ?? executionContext?.connectionID,
+            connectionDisplayName: connectionDisplayName,
+            targetIDRaw: targetIDRaw ?? executionContext?.targetID,
+            targetDisplayName: targetDisplayName
         )
         steps.insert(step, at: 0)
         if steps.count > Self.maximumSteps {

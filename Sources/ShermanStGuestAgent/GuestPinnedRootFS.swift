@@ -82,18 +82,18 @@ final class GuestPinnedRootFS: @unchecked Sendable {
 
     static func validateRelativeComponents(_ rawPath: String, allowRootDot: Bool) throws -> [String] {
         guard !rawPath.contains("\0") else {
-            throw GuestPinnedFSError.invalidPath("Path contains null byte.")
+            throw GuestPinnedFSError.invalidPath("INVALID_ARGUMENT: Path contains null byte.")
         }
         if rawPath == "." || rawPath.isEmpty {
             if allowRootDot { return [] }
-            throw GuestPinnedFSError.invalidPath("Relative path cannot be empty.")
+            throw GuestPinnedFSError.invalidPath("INVALID_ARGUMENT: Relative path cannot be empty.")
         }
         guard !rawPath.hasPrefix("/") else {
-            throw GuestPinnedFSError.invalidPath("Absolute paths are forbidden inside pinned root.")
+            throw GuestPinnedFSError.invalidPath("PATH_TRAVERSAL_BLOCKED: Absolute paths are forbidden inside pinned root.")
         }
         let parts = rawPath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         for part in parts where part.isEmpty || part == "." || part == ".." {
-            throw GuestPinnedFSError.invalidPath("Invalid path component '\(part)'.")
+            throw GuestPinnedFSError.invalidPath("PATH_TRAVERSAL_BLOCKED: Invalid path component '\(part)'.")
         }
         return parts
     }
@@ -117,17 +117,23 @@ final class GuestPinnedRootFS: @unchecked Sendable {
                     }
                 }
                 if nextFD < 0 {
-                    if errno == ELOOP || errno == ENOTDIR {
-                        throw GuestPinnedFSError.symlinkOrEscape("Symlink or non-directory rejected at '\(component)'.")
+                    if errno == ELOOP || errno == EMLINK || errno == ENOTDIR {
+                        throw GuestPinnedFSError.symlinkOrEscape("SYMLINK_BLOCKED: Symlink or non-directory rejected at '\(component)'.")
                     }
-                    throw GuestPinnedFSError.ioFailure("Directory '\(component)' unavailable (errno=\(errno)).")
+                    if errno == ENOENT {
+                        throw GuestPinnedFSError.ioFailure("PATH_NOT_FOUND: Directory '\(component)' not found inside pinned root.")
+                    }
+                    if errno == EACCES || errno == EPERM {
+                        throw GuestPinnedFSError.ioFailure("PERMISSION_DENIED: Access denied opening '\(component)' (errno=\(errno)).")
+                    }
+                    throw GuestPinnedFSError.ioFailure("PATH_NOT_FOUND: Directory '\(component)' unavailable (errno=\(errno)).")
                 }
                 var st = stat()
                 guard Darwin.fstat(nextFD, &st) == 0,
                       (st.st_mode & S_IFMT) == S_IFDIR,
                       st.st_dev == rootDev else {
                     _ = Darwin.close(nextFD)
-                    throw GuestPinnedFSError.symlinkOrEscape("Cross-device or symlink directory escape rejected at '\(component)'.")
+                    throw GuestPinnedFSError.symlinkOrEscape("SYMLINK_BLOCKED: Cross-device or symlink directory escape rejected at '\(component)'.")
                 }
                 _ = Darwin.close(currentFD)
                 currentFD = nextFD
@@ -199,10 +205,16 @@ final class GuestPinnedRootFS: @unchecked Sendable {
         let leaf = comps.last!
         let fileFD = leaf.withCString { Darwin.openat(parentFD, $0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) }
         guard fileFD >= 0 else {
-            if errno == ELOOP {
-                throw GuestPinnedFSError.symlinkOrEscape("Symbolic links cannot be read inside pinned root.")
+            if errno == ELOOP || errno == EMLINK {
+                throw GuestPinnedFSError.symlinkOrEscape("SYMLINK_BLOCKED: Symbolic links cannot be read inside pinned root.")
             }
-            throw GuestPinnedFSError.ioFailure("Unable to open '\(rawPath)' (errno=\(errno)).")
+            if errno == ENOENT {
+                throw GuestPinnedFSError.ioFailure("PATH_NOT_FOUND: File '\(rawPath)' not found inside pinned root.")
+            }
+            if errno == EACCES || errno == EPERM {
+                throw GuestPinnedFSError.ioFailure("PERMISSION_DENIED: Cannot read '\(rawPath)' (errno=\(errno)).")
+            }
+            throw GuestPinnedFSError.ioFailure("PATH_NOT_FOUND: Unable to open '\(rawPath)' (errno=\(errno)).")
         }
         defer { _ = Darwin.close(fileFD) }
 
@@ -210,10 +222,10 @@ final class GuestPinnedRootFS: @unchecked Sendable {
         guard Darwin.fstat(fileFD, &st) == 0,
               (st.st_mode & S_IFMT) == S_IFREG,
               st.st_dev == rootDev else {
-            throw GuestPinnedFSError.symlinkOrEscape("Target must be a regular file inside pinned root.")
+            throw GuestPinnedFSError.symlinkOrEscape("SYMLINK_BLOCKED: Target must be a regular file inside pinned root.")
         }
         guard st.st_size <= maxBytes else {
-            throw GuestPinnedFSError.sizeExceeded("File exceeds \(maxBytes) byte limit.")
+            throw GuestPinnedFSError.sizeExceeded("PAYLOAD_TOO_LARGE: File exceeds \(maxBytes) byte limit.")
         }
 
         var raw = Data()
@@ -228,7 +240,7 @@ final class GuestPinnedRootFS: @unchecked Sendable {
             raw.append(contentsOf: buffer.prefix(n))
         }
         guard raw.count <= maxBytes else {
-            throw GuestPinnedFSError.sizeExceeded("File exceeded \(maxBytes) byte read bound.")
+            throw GuestPinnedFSError.sizeExceeded("PAYLOAD_TOO_LARGE: File exceeded \(maxBytes) byte read bound.")
         }
         let b64 = raw.base64EncodedString()
         let digest = SHA256.hash(data: raw).map { String(format: "%02x", $0) }.joined()
@@ -245,7 +257,7 @@ final class GuestPinnedRootFS: @unchecked Sendable {
 
     func writeFileAtomic(_ rawPath: String, data: Data) throws -> [String: AgentVMJSONValue] {
         guard data.count <= AgentVMVsockFrameCodec.maximumPayloadBytes else {
-            throw GuestPinnedFSError.sizeExceeded("file.write exceeds 1 MiB limit.")
+            throw GuestPinnedFSError.sizeExceeded("PAYLOAD_TOO_LARGE: file.write exceeds 1 MiB limit.")
         }
         let comps = try Self.validateRelativeComponents(rawPath, allowRootDot: false)
         let parentFD = try openDirectoryChain(Array(comps.dropLast()), createMissing: true)
@@ -255,7 +267,7 @@ final class GuestPinnedRootFS: @unchecked Sendable {
         var st = stat()
         if leaf.withCString({ Darwin.fstatat(parentFD, $0, &st, AT_SYMLINK_NOFOLLOW) }) == 0,
            (st.st_mode & S_IFMT) == S_IFLNK {
-            throw GuestPinnedFSError.symlinkOrEscape("Refused to overwrite a symbolic link.")
+            throw GuestPinnedFSError.symlinkOrEscape("SYMLINK_BLOCKED: Refused to overwrite a symbolic link.")
         }
 
         let tmpName = ".shermanst.tmp.\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString.prefix(8))"
@@ -291,6 +303,7 @@ final class GuestPinnedRootFS: @unchecked Sendable {
             guard renameRC == 0 else {
                 throw GuestPinnedFSError.ioFailure("Atomic renameat failed (errno=\(errno)).")
             }
+            _ = Darwin.fsync(parentFD)
         } catch {
             if !closed { _ = Darwin.close(tmpFD) }
             _ = tmpName.withCString { Darwin.unlinkat(parentFD, $0, 0) }
@@ -308,7 +321,7 @@ final class GuestPinnedRootFS: @unchecked Sendable {
     func moveToTrash(_ rawPath: String) throws -> [String: AgentVMJSONValue] {
         let comps = try Self.validateRelativeComponents(rawPath, allowRootDot: false)
         guard comps.first != ".shermanst-trash" else {
-            throw GuestPinnedFSError.invalidPath("Items already inside .shermanst-trash cannot be trashed again.")
+            throw GuestPinnedFSError.invalidPath("INVALID_ARGUMENT: Items already inside .shermanst-trash cannot be trashed again.")
         }
         let parentFD = try openDirectoryChain(Array(comps.dropLast()), createMissing: false)
         defer { _ = Darwin.close(parentFD) }
@@ -316,10 +329,10 @@ final class GuestPinnedRootFS: @unchecked Sendable {
         let leaf = comps.last!
         var st = stat()
         guard leaf.withCString({ Darwin.fstatat(parentFD, $0, &st, AT_SYMLINK_NOFOLLOW) }) == 0 else {
-            throw GuestPinnedFSError.ioFailure("Target '\(rawPath)' not found.")
+            throw GuestPinnedFSError.ioFailure("PATH_NOT_FOUND: Target '\(rawPath)' not found.")
         }
         guard st.st_dev == rootDev else {
-            throw GuestPinnedFSError.symlinkOrEscape("Cross-device item rejected.")
+            throw GuestPinnedFSError.symlinkOrEscape("SYMLINK_BLOCKED: Cross-device item rejected.")
         }
 
         let trashFD = try openDirectoryChain([".shermanst-trash"], createMissing: true)
@@ -332,8 +345,10 @@ final class GuestPinnedRootFS: @unchecked Sendable {
             }
         }
         guard rc == 0 else {
-            throw GuestPinnedFSError.ioFailure("Failed moving item to .shermanst-trash (errno=\(errno)).")
+            throw GuestPinnedFSError.ioFailure("PERMISSION_DENIED: Failed moving item to .shermanst-trash (errno=\(errno)).")
         }
+        _ = Darwin.fsync(parentFD)
+        _ = Darwin.fsync(trashFD)
         return [
             "trashed_path": .string(comps.joined(separator: "/")),
             "trash_entry": .string(".shermanst-trash/\(stamp)")
@@ -347,6 +362,9 @@ final class GuestPinnedRootFS: @unchecked Sendable {
         expectedSize: UInt64,
         expectedSHA256: String
     ) throws -> AgentVMFileAckPayload? {
+        guard expectedSize <= UInt64(ProjectWorkspaceSecurity.maximumBridgeTransferBytes) else {
+            throw GuestPinnedFSError.sizeExceeded("PAYLOAD_TOO_LARGE: Transfer size (\(expectedSize) bytes) exceeds \(ProjectWorkspaceSecurity.maximumBridgeTransferBytes) byte bridge limit.")
+        }
         let comps = try Self.validateRelativeComponents(targetPath, allowRootDot: false)
         let parentFD = try openDirectoryChain(Array(comps.dropLast()), createMissing: true)
         let leaf = comps.last!
@@ -354,7 +372,7 @@ final class GuestPinnedRootFS: @unchecked Sendable {
         if leaf.withCString({ Darwin.fstatat(parentFD, $0, &st, AT_SYMLINK_NOFOLLOW) }) == 0,
            (st.st_mode & S_IFMT) == S_IFLNK {
             _ = Darwin.close(parentFD)
-            throw GuestPinnedFSError.symlinkOrEscape("Refused to overwrite a symbolic link.")
+            throw GuestPinnedFSError.symlinkOrEscape("SYMLINK_BLOCKED: Refused to overwrite a symbolic link.")
         }
         let tmpName = ".shermanst.upload.\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString.prefix(8))"
         let tmpFD = tmpName.withCString {
@@ -477,6 +495,9 @@ final class GuestPinnedRootFS: @unchecked Sendable {
                     Darwin.renameat(upload.parentFD, srcPtr, upload.parentFD, dstPtr)
                 }
             }
+            if rc == 0 {
+                _ = Darwin.fsync(upload.parentFD)
+            }
             _ = Darwin.close(upload.parentFD)
             return AgentVMFileAckPayload(
                 transferID: upload.transferID,
@@ -513,14 +534,23 @@ final class GuestPinnedRootFS: @unchecked Sendable {
         let leaf = comps.last!
         let fileFD = leaf.withCString { Darwin.openat(parentFD, $0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) }
         guard fileFD >= 0 else {
-            throw GuestPinnedFSError.ioFailure("Unable to open '\(rawPath)' for bridge pull.")
+            if errno == ELOOP || errno == EMLINK {
+                throw GuestPinnedFSError.symlinkOrEscape("SYMLINK_BLOCKED: Symbolic links cannot be pulled inside pinned root.")
+            }
+            if errno == ENOENT {
+                throw GuestPinnedFSError.ioFailure("PATH_NOT_FOUND: File '\(rawPath)' not found inside pinned root.")
+            }
+            if errno == EACCES || errno == EPERM {
+                throw GuestPinnedFSError.ioFailure("PERMISSION_DENIED: Cannot open '\(rawPath)' for bridge pull (errno=\(errno)).")
+            }
+            throw GuestPinnedFSError.ioFailure("PATH_NOT_FOUND: Unable to open '\(rawPath)' for bridge pull (errno=\(errno)).")
         }
         var st = stat()
         guard Darwin.fstat(fileFD, &st) == 0,
               (st.st_mode & S_IFMT) == S_IFREG,
               st.st_dev == rootDev else {
             _ = Darwin.close(fileFD)
-            throw GuestPinnedFSError.symlinkOrEscape("Download target must be a regular file inside pinned root.")
+            throw GuestPinnedFSError.symlinkOrEscape("SYMLINK_BLOCKED: Download target must be a regular file inside pinned root.")
         }
         return (fileFD, UInt64(max(0, st.st_size)), comps.joined(separator: "/"))
     }

@@ -254,6 +254,7 @@ struct ObsidianDockView: View {
                     .offset(y: metrics.liftY)
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
 
             Circle()
                 .fill(indicatorVisible ? accent : Color.clear)

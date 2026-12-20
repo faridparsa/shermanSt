@@ -1,3 +1,4 @@
+import Combine
 import ShermanStCore
 import SwiftUI
 
@@ -12,27 +13,17 @@ final class SecuritySettingsModel: ObservableObject {
         }
     }
 
-    @Published var forwardSSHAgentSocket: Bool {
-        didSet {
-            UserDefaults.standard.set(
-                forwardSSHAgentSocket,
-                forKey: TerminalExecutionPolicy.forwardSSHAgentSocketKey
-            )
-        }
-    }
+    // Scoped to selected (ConnectionID, TargetID) pair
+    @Published var terminalEnabled: Bool = false
+    @Published var terminalApprovalRequired: Bool = true
+    @Published var loadUserZshStartupFiles: Bool = false
+    @Published var forwardSSHAgentSocket: Bool = false
+    @Published var terminalSessionDuration: SupervisedTerminalSessionDuration = .perCommand
+    @Published var terminalCommandBudget: SupervisedTerminalCommandBudget = .twentyFive
+    @Published var deniedCommandPatterns: [String] = []
+    @Published var newDeniedCommandPatternDraft: String = ""
 
-    @Published var terminalSessionDuration: SupervisedTerminalSessionDuration {
-        didSet {
-            SupervisedGUIPolicyStore.shared.terminalSessionDuration = terminalSessionDuration
-        }
-    }
-
-    @Published var terminalCommandBudget: SupervisedTerminalCommandBudget {
-        didSet {
-            SupervisedGUIPolicyStore.shared.terminalCommandBudget = terminalCommandBudget
-        }
-    }
-
+    // Host-wide UI & notification controls
     @Published var approvalNotificationsEnabled: Bool {
         didSet {
             SupervisedGUIPolicyStore.shared.approvalNotificationsEnabled = approvalNotificationsEnabled
@@ -69,15 +60,19 @@ final class SecuritySettingsModel: ObservableObject {
     @Published var effectiveMiniHUDHotkeySymbol: String
     @Published var miniHUDConflictWarning: String?
 
-    init() {
+    private let scopeStore: ScopedProfileStore
+    private let scopeState: ProfileScopeUIState
+    private var cancellables: Set<AnyCancellable> = []
+
+    init(
+        scopeStore: ScopedProfileStore = .shared,
+        scopeState: ProfileScopeUIState = .shared
+    ) {
+        self.scopeStore = scopeStore
+        self.scopeState = scopeState
         self.requireBiometricApproval = UserDefaults.standard.bool(
             forKey: LocalApprovalCenterModel.requireBiometricApprovalKey
         )
-        self.forwardSSHAgentSocket = UserDefaults.standard.bool(
-            forKey: TerminalExecutionPolicy.forwardSSHAgentSocketKey
-        )
-        self.terminalSessionDuration = SupervisedGUIPolicyStore.shared.terminalSessionDuration
-        self.terminalCommandBudget = SupervisedGUIPolicyStore.shared.terminalCommandBudget
         self.approvalNotificationsEnabled = SupervisedGUIPolicyStore.shared.approvalNotificationsEnabled
         self.autoShowMiniHUDOnApproval = SupervisedGUIPolicyStore.shared.autoShowMiniHUDOnApproval
         self.miniHUDAutoShowOnActivity = SupervisedGUIPolicyStore.shared.miniHUDAutoShowOnActivity
@@ -85,6 +80,96 @@ final class SecuritySettingsModel: ObservableObject {
         self.miniHUDHotkeyShortcut = SupervisedGUIPolicyStore.shared.miniHUDHotkeyShortcut
         self.effectiveMiniHUDHotkeySymbol = SupervisedGUIPolicyStore.shared.effectiveMiniHUDHotkeySymbol
         refreshMiniHUDConflictWarning()
+
+        NotificationCenter.default.publisher(for: ScopedProfileStore.didChangeNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.reloadScopedFields()
+            }
+            .store(in: &cancellables)
+
+        scopeState.$selectedConnectionID
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.reloadScopedFields()
+            }
+            .store(in: &cancellables)
+
+        scopeState.$selectedTargetID
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.reloadScopedFields()
+            }
+            .store(in: &cancellables)
+
+        reloadScopedFields()
+    }
+
+    func reloadScopedFields() {
+        let profile = scopeStore.profile(for: scopeState.selectedScopeID)
+        terminalEnabled = profile.terminalEnabled
+        terminalApprovalRequired = profile.terminalApprovalRequired
+        loadUserZshStartupFiles = profile.loadUserZshStartupFiles
+        forwardSSHAgentSocket = profile.forwardSSHAgentSocket
+        terminalSessionDuration = SupervisedTerminalSessionDuration(rawValue: profile.terminalSessionDuration) ?? .perCommand
+        terminalCommandBudget = SupervisedTerminalCommandBudget(rawValue: profile.terminalCommandBudget) ?? .twentyFive
+        deniedCommandPatterns = profile.deniedCommandPatterns
+    }
+
+    func setTerminalEnabled(_ enabled: Bool) {
+        scopeStore.mutateProfile(for: scopeState.selectedScopeID) { $0.terminalEnabled = enabled }
+        terminalEnabled = enabled
+    }
+
+    func setTerminalApprovalRequired(_ required: Bool) {
+        scopeStore.mutateProfile(for: scopeState.selectedScopeID) { $0.terminalApprovalRequired = required }
+        terminalApprovalRequired = required
+    }
+
+    func setLoadUserZshStartupFiles(_ enabled: Bool) {
+        scopeStore.mutateProfile(for: scopeState.selectedScopeID) { $0.loadUserZshStartupFiles = enabled }
+        loadUserZshStartupFiles = enabled
+    }
+
+    func setForwardSSHAgentSocket(_ enabled: Bool) {
+        scopeStore.mutateProfile(for: scopeState.selectedScopeID) { $0.forwardSSHAgentSocket = enabled }
+        forwardSSHAgentSocket = enabled
+    }
+
+    func setTerminalSessionDuration(_ duration: SupervisedTerminalSessionDuration) {
+        scopeStore.mutateProfile(for: scopeState.selectedScopeID) {
+            $0.terminalSessionDuration = duration.rawValue
+            $0.terminalApprovalRequired = (duration == .perCommand) || $0.terminalApprovalRequired
+        }
+        terminalSessionDuration = duration
+    }
+
+    func setTerminalCommandBudget(_ budget: SupervisedTerminalCommandBudget) {
+        scopeStore.mutateProfile(for: scopeState.selectedScopeID) {
+            $0.terminalCommandBudget = budget.rawValue
+        }
+        terminalCommandBudget = budget
+    }
+
+    func addDeniedCommandPattern() {
+        let trimmed = newDeniedCommandPatternDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        scopeStore.mutateProfile(for: scopeState.selectedScopeID) { profile in
+            if !profile.deniedCommandPatterns.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                profile.deniedCommandPatterns.append(trimmed)
+            }
+        }
+        newDeniedCommandPatternDraft = ""
+        reloadScopedFields()
+    }
+
+    func removeDeniedCommandPattern(_ pattern: String) {
+        scopeStore.mutateProfile(for: scopeState.selectedScopeID) { profile in
+            profile.deniedCommandPatterns.removeAll { $0 == pattern }
+        }
+        reloadScopedFields()
     }
 
     func updateCustomMiniHUDHotkey(_ recorded: CustomRecordedShortcut) {
@@ -120,45 +205,58 @@ final class SecuritySettingsModel: ObservableObject {
 }
 
 struct TerminalSettingsView: View {
-    @AppStorage("terminal.loadUserZshStartupFiles")
-    private var loadUserZshStartupFiles = false
     @StateObject private var securityModel = SecuritySettingsModel()
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                ObsidianGroupCard(title: "Terminal", tint: ObsidianPalette.cyan) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Toggle("Load user Zsh environment (.zshenv)", isOn: $loadUserZshStartupFiles)
-                            .toggleStyle(.obsidian(tint: ObsidianPalette.cyan))
-                            .accessibilityIdentifier("terminalSettings.loadUserZshStartupFiles")
+                ProfileScopeSelectorBar()
 
-                        Text(loadUserZshStartupFiles
-                             ? "When Terminal execution is connected, Sherman St will run your .zshenv before each command. This is arbitrary user code: it can perform unrelated side effects, change PATH, or define functions that shadow commands. Command classification cannot verify what a shadowing function will do. Non-interactive commands do not load .zprofile, .zshrc, or .zlogin."
-                             : "Default: use /bin/zsh -f with an explicitly constructed environment. User .zshenv is skipped.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                ObsidianGroupCard(title: "Terminal (Active Pair)", tint: ObsidianPalette.cyan) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Toggle(
+                            "Enable terminal.run for active (Connection, Target) pair",
+                            isOn: Binding(
+                                get: { securityModel.terminalEnabled },
+                                set: { securityModel.setTerminalEnabled($0) }
+                            )
+                        )
+                        .toggleStyle(.obsidian(tint: ObsidianPalette.emerald))
+
+                        Toggle(
+                            "Require local approval for non-routine commands",
+                            isOn: Binding(
+                                get: { securityModel.terminalApprovalRequired },
+                                set: { securityModel.setTerminalApprovalRequired($0) }
+                            )
+                        )
+                        .toggleStyle(.obsidian(tint: ObsidianPalette.amber))
+
+                        Toggle(
+                            "Load user Zsh environment (.zshenv)",
+                            isOn: Binding(
+                                get: { securityModel.loadUserZshStartupFiles },
+                                set: { securityModel.setLoadUserZshStartupFiles($0) }
+                            )
+                        )
+                        .toggleStyle(.obsidian(tint: ObsidianPalette.cyan))
+                        .accessibilityIdentifier("terminalSettings.loadUserZshStartupFiles")
 
                         Divider().overlay(Color.white.opacity(0.08))
 
                         Toggle(
                             "Forward macOS SSH agent (SSH_AUTH_SOCK) to approved terminal commands",
-                            isOn: $securityModel.forwardSSHAgentSocket
+                            isOn: Binding(
+                                get: { securityModel.forwardSSHAgentSocket },
+                                set: { securityModel.setForwardSSHAgentSocket($0) }
+                            )
                         )
                         .toggleStyle(.obsidian(tint: ObsidianPalette.amber))
                         .accessibilityIdentifier("terminalSettings.forwardSSHAgentSocket")
-
-                        Text(securityModel.forwardSSHAgentSocket
-                             ? "Warning: Commands run via terminal.run will receive SSH_AUTH_SOCK and can use keys unlocked in your macOS ssh-agent for remote git/SSH authentication (private key bytes remain in ssh-agent). Control-plane API keys remain scrubbed."
-                             : "Default (off): SSH_AUTH_SOCK is scrubbed from supervised terminal subprocesses.")
-                            .font(.callout)
-                            .foregroundStyle(securityModel.forwardSSHAgentSocket ? ObsidianPalette.amber : .secondary)
-                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
 
-                ObsidianGroupCard(title: "Security", tint: ObsidianPalette.emerald) {
+                ObsidianGroupCard(title: "Host-Wide Security & Mini HUD", tint: ObsidianPalette.emerald) {
                     VStack(alignment: .leading, spacing: 10) {
                         Toggle(
                             "Require Touch ID / macOS authentication to approve requests",
@@ -167,17 +265,6 @@ struct TerminalSettingsView: View {
                         .toggleStyle(.obsidian(tint: ObsidianPalette.emerald))
                         .accessibilityIdentifier("securitySettings.requireBiometricApproval")
 
-                        Text(securityModel.requireBiometricApproval
-                             ? "Approving sensitive-data disclosures or non-routine terminal commands in Approvals requires Touch ID or your macOS account password via LocalAuthentication."
-                             : "Default: local approvals in Sherman St confirm on click without prompting for Touch ID or your macOS account password.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-
-                ObsidianGroupCard(title: "Approval Notifications & Mini HUD", tint: ObsidianPalette.teal) {
-                    VStack(alignment: .leading, spacing: 10) {
                         Toggle("Show macOS notification banners when an approval is pending", isOn: $securityModel.approvalNotificationsEnabled)
                             .toggleStyle(.obsidian(tint: ObsidianPalette.teal))
                         Toggle("Auto-show Mini HUD on AI activity & approvals", isOn: $securityModel.miniHUDAutoShowOnActivity)
@@ -201,22 +288,17 @@ struct TerminalSettingsView: View {
                             onReset: { securityModel.resetMiniHUDHotkeyToDefault() },
                             onClear: { securityModel.clearMiniHUDHotkey() }
                         )
-                        if let conflict = securityModel.miniHUDConflictWarning {
-                            Text(conflict)
-                                .font(.callout)
-                                .foregroundStyle(ObsidianPalette.amber)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
                     }
                 }
             }
             .padding(20)
+            .padding(.bottom, 76)
         }
+        .frame(maxWidth: 660)
         .background(ObsidianPalette.canvas)
         .preferredColorScheme(.dark)
-        .onReceive(NotificationCenter.default.publisher(for: SupervisedGUIPolicyStore.killSwitchDidChangeNotification)) { _ in
-            securityModel.refreshMiniHUDConflictWarning()
+        .onAppear {
+            securityModel.reloadScopedFields()
         }
-        .frame(width: 520)
     }
 }

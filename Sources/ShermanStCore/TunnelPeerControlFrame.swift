@@ -6,6 +6,7 @@ import Foundation
 public enum TunnelPeerControlFrameKind: UInt8, Equatable, Sendable {
     case request = 1
     case admission = 2
+    case clientIdentity = 3
 }
 
 public struct TunnelPeerControlFrame: Equatable, Sendable {

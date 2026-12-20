@@ -932,7 +932,16 @@ private struct MiniSupervisionHUDView: View {
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
                 }
                 Spacer()
-                if let badge = uiMeta?.executionTargetBadge {
+                if let connName = uiMeta?.connectionDisplayName, !connName.isEmpty {
+                    let targetLabel = uiMeta?.executionTargetBadge ?? "TARGET"
+                    Text("\(connName) → \(targetLabel)")
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(ObsidianPalette.cyan)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(ObsidianPalette.cyan.opacity(0.14), in: Capsule())
+                        .lineLimit(1)
+                } else if let badge = uiMeta?.executionTargetBadge {
                     Text(badge)
                         .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                         .foregroundStyle(ObsidianPalette.cyan)
@@ -1181,8 +1190,14 @@ private struct MiniSupervisionHUDView: View {
                         Circle()
                             .fill(isPaused ? ObsidianPalette.amber : ObsidianPalette.emerald)
                             .frame(width: 6, height: 6)
-                        Text(mode.displayName.uppercased())
-                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        if let scope = hudController.activeScopeID {
+                            Text("\(scope.connectionID.displayName) → \(scope.targetID.displayName)".uppercased())
+                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .lineLimit(1)
+                        } else {
+                            Text(mode.displayName.uppercased())
+                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        }
                         Text(isPaused ? "PAUSED · \(remainingTime)" : remainingTime)
                             .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(.secondary)
@@ -1269,6 +1284,15 @@ private struct MiniSupervisionHUDView: View {
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                     .lineLimit(1)
                     .truncationMode(.tail)
+                if let termScope = hudController.activeTerminalScopeID {
+                    Text("\(termScope.connectionID.displayName) → \(termScope.targetID.displayName)")
+                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                        .foregroundStyle(ObsidianPalette.teal)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(ObsidianPalette.teal.opacity(0.14), in: Capsule())
+                        .lineLimit(1)
+                }
                 Spacer(minLength: 4)
                 Text(workingDirName)
                     .font(.system(size: 9, design: .monospaced))

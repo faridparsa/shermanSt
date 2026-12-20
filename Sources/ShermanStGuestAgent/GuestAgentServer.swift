@@ -1,11 +1,15 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import CoreMedia
+import CoreVideo
 import CryptoKit
 import Darwin
 import Foundation
+import IOKit.pwr_mgt
 import ScreenCaptureKit
 import ShermanStCore
+import VideoToolbox
 
 final class GuestVsockChannel: @unchecked Sendable {
     private let readFD: Int32
@@ -136,6 +140,7 @@ final class GuestAgentSessionState: @unchecked Sendable {
     private let lock = NSLock()
     private var currentWorkingDirectory: String
     private var activeProcesses: [String: Process] = [:]
+    private var canceledOperations: Set<String> = []
 
     init(pinnedFS: GuestPinnedRootFS) {
         self.pinnedFS = pinnedFS
@@ -159,14 +164,17 @@ final class GuestAgentSessionState: @unchecked Sendable {
         lock.unlock()
     }
 
-    func unregisterProcess(for operationID: String) {
+    func unregisterProcess(for operationID: String) -> Bool {
         lock.lock()
         activeProcesses.removeValue(forKey: operationID)
+        let wasCanceled = canceledOperations.remove(operationID) != nil
         lock.unlock()
+        return wasCanceled
     }
 
     func cancelProcess(operationID: String) {
         lock.lock()
+        canceledOperations.insert(operationID)
         let proc = activeProcesses[operationID]
         lock.unlock()
         guard let proc, proc.isRunning else { return }
@@ -206,6 +214,7 @@ enum GuestAgentRuntime {
         pinnedRootURL: URL,
         emitHelloOnConnect: Bool
     ) async {
+        defer { MacVideoStreamController.shared.stop() }
         guard let pinnedFS = try? GuestPinnedRootFS(rootURL: pinnedRootURL) else {
             fputs("ShermanStGuestAgent failed to open pinned root at \(pinnedRootURL.path)\n", stderr)
             return
@@ -245,7 +254,7 @@ enum GuestAgentRuntime {
                         let response = await handle(request: request, streamID: capturedStreamID, session: session, channel: channel)
                         _ = channel.sendResponse(response, streamID: capturedStreamID)
                     }
-                case .rpcResponse, .rpcEvent, .fileAck:
+                case .rpcResponse, .rpcEvent, .fileAck, .videoFrame:
                     continue
                 }
             }
@@ -253,19 +262,48 @@ enum GuestAgentRuntime {
     }
 
     static func buildHelloMetadata(session: GuestAgentSessionState) async -> [String: AgentVMJSONValue] {
-        let bounds = activeDisplayBounds().first?.bounds ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let displays = activeDisplayBounds()
+        let primaryDisplay = displays.first
+        let bounds = primaryDisplay?.bounds ?? .zero
+        let isAsleep = primaryDisplay.map { CGDisplayIsAsleep($0.id) != 0 } ?? true
         let axTrusted = AXIsProcessTrusted()
         let screenOK = CGPreflightScreenCaptureAccess()
+        var hasDisplay = bounds.width > 0 && bounds.height > 0 && !isAsleep
+        if hasDisplay && screenOK {
+            if let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) {
+                hasDisplay = !content.displays.isEmpty
+            }
+        }
+        let screenReady = hasDisplay && screenOK
+        let backend = "macos_sck"
+        let displayState = screenReady ? "active" : "locked_or_blanked"
+        let displayDetail: String
+        if screenReady && axTrusted {
+            displayDetail = "macOS interactive desktop active via ScreenCaptureKit + CGEvent."
+        } else if screenReady {
+            displayDetail = "macOS live screen active. Grant Accessibility to sshd-keygen-wrapper in System Settings → Privacy & Security → Accessibility on the remote Mac to enable remote clicks & typing."
+        } else if !screenOK {
+            displayDetail = "Grant Screen Recording (and Accessibility for remote input) to sshd-keygen-wrapper in System Settings → Privacy & Security on the remote Mac, then click Reconnect."
+        } else {
+            displayDetail = "Remote Mac display is asleep or in Dark Wake (or lid closed). Click Wake & Activate Display to wake it."
+        }
+
         return [
             "status": .string("ready"),
             "protocol_version": .int(2),
             "platform": .string("macos"),
             "os": .string("macOS \(ProcessInfo.processInfo.operatingSystemVersionString)"),
-            "arch": .string("arm64"),
+            "arch": .string(currentArchitecture()),
             "hostname": .string(Host.current().localizedName ?? ProcessInfo.processInfo.hostName),
+            "mac_address": .string(currentPrimaryMACAddress()),
             "pinned_root_realpath": .string(session.pinnedFS.rootPath),
             "cwd": .string(session.cwd()),
-            "has_display": .bool(bounds.width > 0 && bounds.height > 0),
+            "has_display": .bool(hasDisplay),
+            "display_backend": .string(backend),
+            "display_state": .string(displayState),
+            "display_state_detail": .string(displayDetail),
+            "active_desktop_mode": .string("existing"),
+            "virtual_desktop_available": .bool(false),
             "accessibility_granted": .bool(axTrusted),
             "screen_recording_granted": .bool(screenOK),
             "logical_width": .int(Int(bounds.width)),
@@ -276,7 +314,7 @@ enum GuestAgentRuntime {
                 GuestCapabilities(
                     terminal: true,
                     files: true,
-                    screen: screenOK,
+                    screen: screenReady,
                     gui: axTrusted,
                     appOpen: true,
                     clipboard: true
@@ -300,22 +338,14 @@ enum GuestAgentRuntime {
             let attrs = (try? FileManager.default.attributesOfFileSystem(forPath: session.pinnedFS.rootPath)) ?? [:]
             let diskTotal = (attrs[.systemSize] as? NSNumber)?.intValue ?? 0
             let diskFree = (attrs[.systemFreeSize] as? NSNumber)?.intValue ?? 0
-            let bounds = activeDisplayBounds().first?.bounds ?? .zero
-            let meta: [String: AgentVMJSONValue] = [
-                "os": .string(ProcessInfo.processInfo.operatingSystemVersionString),
-                "arch": .string("arm64"),
-                "hostname": .string(Host.current().localizedName ?? ProcessInfo.processInfo.hostName),
-                "cwd": .string(session.cwd()),
-                "pinned_root_realpath": .string(session.pinnedFS.rootPath),
-                "cpu_count": .int(ProcessInfo.processInfo.activeProcessorCount),
-                "mem_total_bytes": .int(Int(ProcessInfo.processInfo.physicalMemory)),
-                "disk_total_bytes": .int(diskTotal),
-                "disk_free_bytes": .int(diskFree),
-                "uptime_seconds": .double(ProcessInfo.processInfo.systemUptime),
-                "has_display": .bool(bounds.width > 0 && bounds.height > 0),
-                "logical_width": .int(Int(bounds.width)),
-                "logical_height": .int(Int(bounds.height))
-            ]
+            var meta = await buildHelloMetadata(session: session)
+            meta["cpu_count"] = .int(ProcessInfo.processInfo.activeProcessorCount)
+            meta["load_1m"] = .double(currentLoad1m())
+            meta["mem_total_bytes"] = .int(Int(ProcessInfo.processInfo.physicalMemory))
+            meta["mem_used_bytes"] = .int(currentMemoryUsedBytes())
+            meta["disk_total_bytes"] = .int(diskTotal)
+            meta["disk_free_bytes"] = .int(diskFree)
+            meta["uptime_seconds"] = .double(ProcessInfo.processInfo.systemUptime)
             return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: "telemetry", metadata: meta)
 
         case "file.list":
@@ -418,6 +448,16 @@ enum GuestAgentRuntime {
                 let opened = try session.pinnedFS.openDownloadDescriptor(targetPath)
                 let fileFD = opened.fd
                 let totalSize = opened.totalBytes
+                if totalSize > UInt64(ProjectWorkspaceSecurity.maximumBridgeTransferBytes) {
+                    _ = Darwin.close(fileFD)
+                    return AgentVMVsockResponse(
+                        id: request.id,
+                        kind: .error,
+                        ok: false,
+                        errorMessage: "PAYLOAD_TOO_LARGE: Target file '\(opened.canonicalPath)' (\(totalSize) bytes) exceeds \(ProjectWorkspaceSecurity.maximumBridgeTransferBytes) byte bridge limit.",
+                        metadata: ["total_bytes": .int(Int(totalSize)), "target_path": .string(opened.canonicalPath)]
+                    )
+                }
                 DispatchQueue.global().async {
                     var hasher = SHA256()
                     var sent: UInt64 = 0
@@ -453,7 +493,12 @@ enum GuestAgentRuntime {
                     kind: .result,
                     ok: true,
                     text: "streaming",
-                    metadata: ["transfer_id": .string(transferID), "stream_id": .int(Int(xStreamID)), "total_bytes": .int(Int(totalSize))]
+                    metadata: [
+                        "transfer_id": .string(transferID),
+                        "stream_id": .int(Int(xStreamID)),
+                        "total_bytes": .int(Int(totalSize)),
+                        "target_path": .string(opened.canonicalPath)
+                    ]
                 )
             } catch {
                 return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: error.localizedDescription)
@@ -477,6 +522,53 @@ enum GuestAgentRuntime {
             let format = request.arguments["format"]?.stringValue == "png" ? "png" : "jpeg"
             return await captureScreen(requestID: request.id, displayID: displayID, maxWidth: maxWidth, format: format)
 
+        case "screen.stream_start":
+            guard CGPreflightScreenCaptureAccess() else {
+                return AgentVMVsockResponse(
+                    id: request.id,
+                    kind: .error,
+                    ok: false,
+                    errorMessage: "DISPLAY_LOCKED: Screen Recording permission is not granted on the remote Mac."
+                )
+            }
+            let fps = min(max(2, request.arguments["fps"]?.intValue ?? 20), 30)
+            let maxWidth = min(max(320, request.arguments["max_width"]?.intValue ?? 1280), 1920)
+            let quality = min(max(25, request.arguments["quality"]?.intValue ?? 65), 90)
+            MacVideoStreamController.shared.start(channel: channel, fps: fps, maxWidth: maxWidth, quality: quality)
+            return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: "macOS ScreenCaptureKit video stream started.")
+
+        case "screen.stream_stop":
+            MacVideoStreamController.shared.stop()
+            return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: "macOS ScreenCaptureKit video stream stopped.")
+
+        case "display.set_mode":
+            let meta = await buildHelloMetadata(session: session)
+            return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: "macOS uses native Existing Desktop mode.", metadata: meta)
+
+        case "display.wake":
+            await wakeDisplay()
+            if !CGPreflightScreenCaptureAccess() {
+                _ = CGRequestScreenCaptureAccess()
+                await openSystemPrivacyPane("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+            }
+            if !AXIsProcessTrusted() {
+                let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+                _ = AXIsProcessTrustedWithOptions(opts)
+            }
+            let meta = await buildHelloMetadata(session: session)
+            let screenOK = meta["screen_recording_granted"]?.boolValue ?? false
+            let hasDisp = meta["has_display"]?.boolValue ?? false
+            if screenOK && hasDisp {
+                return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: "Remote Mac display active.", metadata: meta)
+            }
+            return AgentVMVsockResponse(
+                id: request.id,
+                kind: .error,
+                ok: false,
+                errorMessage: meta["display_state_detail"]?.stringValue ?? "Remote Mac display unavailable.",
+                metadata: meta
+            )
+
         case "gui.click":
             guard let x = request.arguments["x"]?.doubleValue,
                   let y = request.arguments["y"]?.doubleValue else {
@@ -485,6 +577,16 @@ enum GuestAgentRuntime {
             let button = request.arguments["button"]?.stringValue ?? "left"
             let modifiers = request.arguments["modifiers"]?.arrayValue?.compactMap(\.stringValue) ?? []
             return await performClick(requestID: request.id, x: x, y: y, button: button, modifiers: modifiers)
+
+        case "gui.drag":
+            guard let sx = request.arguments["start_x"]?.doubleValue,
+                  let sy = request.arguments["start_y"]?.doubleValue,
+                  let ex = request.arguments["end_x"]?.doubleValue,
+                  let ey = request.arguments["end_y"]?.doubleValue else {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "gui.drag requires start_x, start_y, end_x, and end_y.")
+            }
+            let button = request.arguments["button"]?.stringValue ?? "left"
+            return await performDrag(requestID: request.id, startX: sx, startY: sy, endX: ex, endY: ey, button: button)
 
         case "gui.type":
             guard let text = request.arguments["text"]?.stringValue else {
@@ -672,13 +774,22 @@ enum GuestAgentRuntime {
             )
         }
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            if content.displays.isEmpty {
+                await wakeDisplay()
+                content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            }
             let chosenDisplay = displayID.flatMap { targetID in
                 content.displays.first { $0.displayID == CGDirectDisplayID(targetID) }
             } ?? content.displays.first
 
             guard let display = chosenDisplay else {
-                return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: "No active VM display found.")
+                return AgentVMVsockResponse(
+                    id: requestID,
+                    kind: .error,
+                    ok: false,
+                    errorMessage: "DISPLAY_ASLEEP: Remote Mac display is asleep, in Dark Wake, or lid is closed. Click Wake & Activate Display."
+                )
             }
 
             let ownPID = ProcessInfo.processInfo.processIdentifier
@@ -1078,7 +1189,8 @@ enum GuestAgentRuntime {
         let cwdTrackURL = FileManager.default.temporaryDirectory
             .appendingPathComponent(".shermanst.cwd.\(UUID().uuidString.lowercased())")
         let escapedTrack = cwdTrackURL.path.replacingOccurrences(of: "'", with: "'\\''")
-        let wrappedCommand = "\(command)\n__sherman_ec=$?\npwd > '\(escapedTrack)'\nexit $__sherman_ec"
+        let wrappedCommand = "__shermanst_save_cwd() { pwd > '\(escapedTrack)' 2>/dev/null || true; }\ntrap __shermanst_save_cwd EXIT\n\(command)\n"
+        let remoteStartedAtMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
@@ -1106,13 +1218,24 @@ enum GuestAgentRuntime {
             private let lock = NSLock()
             private var stdoutData = Data()
             private var stderrData = Data()
-            private let maxCaptured = 128 * 1024
+            private var stdoutTruncated = false
+            private var stderrTruncated = false
+            private var totalStdoutBytes = 0
+            private var totalStderrBytes = 0
+            let maxCaptured = 128 * 1024
 
             func appendStdout(_ chunk: Data) -> String? {
                 lock.lock()
                 defer { lock.unlock() }
+                totalStdoutBytes += chunk.count
                 if stdoutData.count < maxCaptured {
-                    stdoutData.append(chunk.prefix(maxCaptured - stdoutData.count))
+                    let remaining = maxCaptured - stdoutData.count
+                    if chunk.count > remaining {
+                        stdoutTruncated = true
+                    }
+                    stdoutData.append(chunk.prefix(remaining))
+                } else if !chunk.isEmpty {
+                    stdoutTruncated = true
                 }
                 return String(data: chunk, encoding: .utf8)
             }
@@ -1120,18 +1243,65 @@ enum GuestAgentRuntime {
             func appendStderr(_ chunk: Data) -> String? {
                 lock.lock()
                 defer { lock.unlock() }
+                totalStderrBytes += chunk.count
                 if stderrData.count < maxCaptured {
-                    stderrData.append(chunk.prefix(maxCaptured - stderrData.count))
+                    let remaining = maxCaptured - stderrData.count
+                    if chunk.count > remaining {
+                        stderrTruncated = true
+                    }
+                    stderrData.append(chunk.prefix(remaining))
+                } else if !chunk.isEmpty {
+                    stderrTruncated = true
                 }
                 return String(data: chunk, encoding: .utf8)
             }
 
-            func snapshot() -> (stdout: String, stderr: String) {
+            private static func decodeCleanUTF8(_ data: Data, truncated: Bool) -> String {
+                guard !data.isEmpty else { return "" }
+                var end = data.count
+                if truncated {
+                    var i = max(0, end - 3)
+                    while i < end {
+                        let b = data[i]
+                        if b < 0x80 {
+                            i += 1
+                            continue
+                        }
+                        let seqLen: Int
+                        if (b & 0xE0) == 0xC0 { seqLen = 2 }
+                        else if (b & 0xF0) == 0xE0 { seqLen = 3 }
+                        else if (b & 0xF8) == 0xF0 { seqLen = 4 }
+                        else {
+                            i += 1
+                            continue
+                        }
+                        if i + seqLen > end {
+                            end = i
+                            break
+                        }
+                        i += seqLen
+                    }
+                }
+                return String(decoding: data.prefix(end), as: UTF8.self)
+            }
+
+            func snapshot() -> (
+                stdout: String,
+                stderr: String,
+                stdoutTruncated: Bool,
+                stderrTruncated: Bool,
+                totalStdoutBytes: Int,
+                totalStderrBytes: Int
+            ) {
                 lock.lock()
                 defer { lock.unlock() }
                 return (
-                    String(data: stdoutData, encoding: .utf8) ?? "",
-                    String(data: stderrData, encoding: .utf8) ?? ""
+                    Self.decodeCleanUTF8(stdoutData, truncated: stdoutTruncated),
+                    Self.decodeCleanUTF8(stderrData, truncated: stderrTruncated),
+                    stdoutTruncated,
+                    stderrTruncated,
+                    totalStdoutBytes,
+                    totalStderrBytes
                 )
             }
         }
@@ -1189,7 +1359,7 @@ enum GuestAgentRuntime {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
         process.waitUntilExit()
-        session.unregisterProcess(for: requestID)
+        let wasCanceled = session.unregisterProcess(for: requestID)
 
         stdoutPipe.fileHandleForReading.readabilityHandler = nil
         stderrPipe.fileHandleForReading.readabilityHandler = nil
@@ -1212,17 +1382,27 @@ enum GuestAgentRuntime {
         try? FileManager.default.removeItem(at: cwdTrackURL)
 
         let finalOutput = collector.snapshot()
+        let anyTruncated = finalOutput.stdoutTruncated || finalOutput.stderrTruncated
         return AgentVMVsockResponse(
             id: requestID,
-            kind: .result,
-            ok: !timedOut && process.terminationStatus == 0,
+            kind: wasCanceled ? .error : .result,
+            ok: !wasCanceled,
             text: finalOutput.stdout,
+            errorMessage: wasCanceled ? "Command canceled by user." : nil,
             metadata: [
                 "exit_code": .int(Int(process.terminationStatus)),
                 "stdout": .string(finalOutput.stdout),
                 "stderr": .string(finalOutput.stderr),
+                "truncated": .bool(anyTruncated),
+                "stdout_truncated": .bool(finalOutput.stdoutTruncated),
+                "stderr_truncated": .bool(finalOutput.stderrTruncated),
+                "total_stdout_bytes": .int(finalOutput.totalStdoutBytes),
+                "total_stderr_bytes": .int(finalOutput.totalStderrBytes),
+                "capture_limit_bytes": .int(collector.maxCaptured),
                 "timed_out": .bool(timedOut),
-                "working_directory": .string(resolvedDir)
+                "canceled": .bool(wasCanceled),
+                "working_directory": .string(resolvedDir),
+                "remote_started_at_ms": .int(Int(remoteStartedAtMs))
             ]
         )
     }
@@ -1276,5 +1456,705 @@ enum GuestAgentRuntime {
             "up": 126, "arrowup": 126, "uparrow": 126
         ]
         return table[key]
+    }
+
+    private static func performDrag(
+        requestID: String,
+        startX: Double,
+        startY: Double,
+        endX: Double,
+        endY: Double,
+        button: String
+    ) async -> AgentVMVsockResponse {
+        guard AXIsProcessTrusted() else {
+            return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: "Accessibility permission is not granted on the remote Mac.")
+        }
+        let start = CGPoint(x: startX, y: startY)
+        let end = CGPoint(x: endX, y: endY)
+        if let block = await MainActor.run(body: { inspectAntiSelfApproval(at: start) }) {
+            return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: block)
+        }
+        let (downType, dragType, upType, cgButton): (CGEventType, CGEventType, CGEventType, CGMouseButton) = {
+            switch button.lowercased() {
+            case "right": return (.rightMouseDown, .rightMouseDragged, .rightMouseUp, .right)
+            case "middle": return (.otherMouseDown, .otherMouseDragged, .otherMouseUp, .center)
+            default: return (.leftMouseDown, .leftMouseDragged, .leftMouseUp, .left)
+            }
+        }()
+        CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: cgButton)?.post(tap: .cghidEventTap)
+        usleep(12_000)
+        CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: start, mouseButton: cgButton)?.post(tap: .cghidEventTap)
+        usleep(20_000)
+        let steps = 12
+        for step in 1...steps {
+            let t = Double(step) / Double(steps)
+            let pt = CGPoint(x: startX + (endX - startX) * t, y: startY + (endY - startY) * t)
+            CGEvent(mouseEventSource: nil, mouseType: dragType, mouseCursorPosition: pt, mouseButton: cgButton)?.post(tap: .cghidEventTap)
+            usleep(10_000)
+        }
+        CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: end, mouseButton: cgButton)?.post(tap: .cghidEventTap)
+        return AgentVMVsockResponse(id: requestID, kind: .result, ok: true, metadata: ["status": .string("dragged")])
+    }
+
+    private static func wakeDisplay() async {
+        await Task.detached {
+            var assertionID: IOPMAssertionID = 0
+            _ = IOPMAssertionDeclareUserActivity(
+                "Sherman St Remote Wake" as CFString,
+                kIOPMUserActiveLocal,
+                &assertionID
+            )
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
+            proc.arguments = ["-u", "-t", "3"]
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            try? proc.run()
+            // Don't block full 3s if the display wakes immediately; wait briefly for WindowServer.
+            usleep(600_000)
+        }.value
+
+        if CGPreflightScreenCaptureAccess() {
+            for _ in 0..<6 {
+                if let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+                   !content.displays.isEmpty {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 350_000_000)
+            }
+        }
+    }
+
+    private static func openSystemPrivacyPane(_ urlString: String) async {
+        await Task.detached {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            proc.arguments = [urlString]
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            try? proc.run()
+            proc.waitUntilExit()
+        }.value
+    }
+
+    private static func currentArchitecture() -> String {
+        #if arch(arm64)
+        return "arm64"
+        #else
+        return "x86_64"
+        #endif
+    }
+
+    private static func currentLoad1m() -> Double {
+        var averages = [Double](repeating: 0.0, count: 3)
+        if getloadavg(&averages, 3) > 0 {
+            return averages[0]
+        }
+        return 0.0
+    }
+
+    private static func currentMemoryUsedBytes() -> Int {
+        var stats = vm_statistics64()
+        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
+        let result = withUnsafeMutablePointer(to: &stats) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                host_statistics64(mach_host_self(), HOST_VM_INFO64, intPtr, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return 0 }
+        let pageSize = UInt64(getpagesize())
+        let usedPages = UInt64(stats.active_count) + UInt64(stats.wire_count) + UInt64(stats.compressor_page_count)
+        return Int(min(UInt64(Int.max), usedPages * pageSize))
+    }
+
+    private static func currentPrimaryMACAddress() -> String {
+        var ifaddrPointer: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPointer) == 0, let first = ifaddrPointer else {
+            return ""
+        }
+        defer { freeifaddrs(ifaddrPointer) }
+
+        var activeIPv4Interfaces = Set<String>()
+        var candidates: [(name: String, mac: String, isUp: Bool)] = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            defer { cursor = current.pointee.ifa_next }
+            guard let addr = current.pointee.ifa_addr else { continue }
+            let name = String(cString: current.pointee.ifa_name)
+            guard name.hasPrefix("en") else { continue }
+            let family = Int32(addr.pointee.sa_family)
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0
+
+            if family == AF_INET, isUp {
+                var sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                if inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                    let ip = buf.withUnsafeBufferPointer { ptr -> String in
+                        ptr.baseAddress.map { String(cString: $0) } ?? ""
+                    }
+                    if !ip.isEmpty && !ip.hasPrefix("127.") && !ip.hasPrefix("169.254.") {
+                        activeIPv4Interfaces.insert(name)
+                    }
+                }
+            } else if family == AF_LINK {
+                let rawPtr = UnsafeRawPointer(addr)
+                let sdl = rawPtr.assumingMemoryBound(to: sockaddr_dl.self).pointee
+                let alen = Int(sdl.sdl_alen)
+                guard alen == 6 else { continue }
+                let nlen = Int(sdl.sdl_nlen)
+                let dataOffset = MemoryLayout<sockaddr_dl>.offset(of: \sockaddr_dl.sdl_data) ?? 8
+                let macPtr = rawPtr.advanced(by: dataOffset + nlen).assumingMemoryBound(to: UInt8.self)
+                let bytes = (0..<6).map { macPtr[$0] }
+                if bytes.allSatisfy({ $0 == 0 }) || bytes.allSatisfy({ $0 == 0xFF }) { continue }
+                if bytes == [0x02, 0x00, 0x00, 0x00, 0x00, 0x00] { continue }
+                let mac = bytes.map { String(format: "%02X", $0) }.joined(separator: ":")
+                candidates.append((name: name, mac: mac, isUp: isUp))
+            }
+        }
+
+        // 1. Prefer an en* interface that actually has an active IPv4 address.
+        for preferred in ["en0", "en1"] {
+            if activeIPv4Interfaces.contains(preferred),
+               let hit = candidates.first(where: { $0.name == preferred }) {
+                return hit.mac
+            }
+        }
+        if let activeHit = candidates.first(where: { activeIPv4Interfaces.contains($0.name) }) {
+            return activeHit.mac
+        }
+        // 2. If getifaddrs redacted the MAC on an active IPv4 interface, read it via /sbin/ifconfig.
+        for iface in (["en0", "en1"] + activeIPv4Interfaces.sorted()) where activeIPv4Interfaces.contains(iface) {
+            if let mac = readMACFromIfconfig(interface: iface) {
+                return mac
+            }
+        }
+        // 3. Fallback to any valid en* link address.
+        for preferred in ["en0", "en1"] {
+            if let hit = candidates.first(where: { $0.name == preferred && $0.isUp }) {
+                return hit.mac
+            }
+        }
+        return candidates.first?.mac ?? ""
+    }
+
+    private static func readMACFromIfconfig(interface: String) -> String? {
+        let proc = Process()
+        let pipe = Pipe()
+        proc.executableURL = URL(fileURLWithPath: "/sbin/ifconfig")
+        proc.arguments = [interface]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            guard let output = String(data: data, encoding: .utf8) else { return nil }
+            for line in output.split(separator: "\n") {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("ether ") {
+                    let raw = trimmed.dropFirst("ether ".count).trimmingCharacters(in: .whitespaces).uppercased()
+                    if raw.count == 17 && raw != "00:00:00:00:00:00" && raw != "02:00:00:00:00:00" && raw != "FF:FF:FF:FF:FF:FF" {
+                        return raw
+                    }
+                }
+            }
+        } catch {
+            return nil
+        }
+        return nil
+    }
+}
+
+final class MacVideoStreamController: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    static let shared = MacVideoStreamController()
+
+    private static let h264Magic: [UInt8] = [0x48, 0x32, 0x36, 0x34] // "H264"
+
+    private let lock = NSLock()
+    private let sampleQueue = DispatchQueue(label: "shermanst.guest.scstream.video", qos: .userInitiated)
+    private var generation: UInt64 = 0
+    private var startupTask: Task<Void, Never>?
+    private var fallbackTask: Task<Void, Never>?
+    private var activeStream: SCStream?
+    private var compressionSession: VTCompressionSession?
+    private var activeChannel: GuestVsockChannel?
+    private var logicalWidth: Int = 1440
+    private var logicalHeight: Int = 900
+    private var targetFPS: Int = 30
+    private var needsKeyframe: Bool = true
+    private var sequence: UInt32 = 0
+
+    func start(channel: GuestVsockChannel, fps: Int, maxWidth: Int, quality: Int) {
+        stop()
+        let clampedFPS = min(max(5, fps), 60)
+        let clampedMaxWidth = min(max(320, maxWidth), 2560)
+        let clampedQuality = min(max(25, quality), 95)
+
+        lock.lock()
+        generation &+= 1
+        let currentGen = generation
+        activeChannel = channel
+        targetFPS = clampedFPS
+        needsKeyframe = true
+        lock.unlock()
+
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            let startedHardware = await self.startHardwareH264Stream(
+                generation: currentGen,
+                channel: channel,
+                fps: clampedFPS,
+                maxWidth: clampedMaxWidth,
+                quality: clampedQuality
+            )
+            if !startedHardware && !Task.isCancelled {
+                self.startJPEGFallbackLoop(
+                    generation: currentGen,
+                    channel: channel,
+                    fps: min(clampedFPS, 20),
+                    maxWidth: min(clampedMaxWidth, 1280),
+                    quality: clampedQuality
+                )
+            }
+        }
+
+        lock.lock()
+        startupTask = task
+        lock.unlock()
+    }
+
+    func stop() {
+        lock.lock()
+        generation &+= 1
+        let existingStartup = startupTask
+        let existingFallback = fallbackTask
+        let existingStream = activeStream
+        let existingSession = compressionSession
+        startupTask = nil
+        fallbackTask = nil
+        activeStream = nil
+        compressionSession = nil
+        activeChannel = nil
+        lock.unlock()
+
+        existingStartup?.cancel()
+        existingFallback?.cancel()
+        if let existingStream {
+            Task.detached {
+                try? await existingStream.stopCapture()
+            }
+        }
+        if let existingSession {
+            VTCompressionSessionInvalidate(existingSession)
+        }
+    }
+
+    private func isCurrentGeneration(_ gen: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation == gen
+    }
+
+    private func nextSequence() -> UInt32 {
+        lock.lock()
+        defer { lock.unlock() }
+        sequence &+= 1
+        return sequence
+    }
+
+    private func startHardwareH264Stream(
+        generation gen: UInt64,
+        channel: GuestVsockChannel,
+        fps: Int,
+        maxWidth: Int,
+        quality: Int
+    ) async -> Bool {
+        guard CGPreflightScreenCaptureAccess() else { return false }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard !Task.isCancelled, isCurrentGeneration(gen),
+                  let display = content.displays.first else {
+                return false
+            }
+
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            let ownBundle = Bundle.main.bundleIdentifier?.lowercased()
+            let excluded = content.windows.filter { window in
+                guard let app = window.owningApplication else { return false }
+                if app.processID == ownPID { return true }
+                let bundle = app.bundleIdentifier.lowercased()
+                if let ownBundle, bundle == ownBundle { return true }
+                return AntiSelfApprovalEvaluator.protectedSystemBundleIdentifiers.contains(bundle)
+            }
+
+            let filter = SCContentFilter(display: display, excludingWindows: excluded)
+            let dispLogicalW = max(1, display.width)
+            let dispLogicalH = max(1, display.height)
+            let encodeWidth = max(320, min(maxWidth, dispLogicalW) & ~1)
+            let encodeHeight = max(2, Int(round(Double(dispLogicalH) * Double(encodeWidth) / Double(dispLogicalW))) & ~1)
+
+            guard let session = createH264CompressionSession(
+                width: Int32(encodeWidth),
+                height: Int32(encodeHeight),
+                fps: fps,
+                quality: quality
+            ) else {
+                return false
+            }
+
+            let config = SCStreamConfiguration()
+            config.width = encodeWidth
+            config.height = encodeHeight
+            config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+            config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            config.queueDepth = 3
+            config.showsCursor = true
+            config.capturesAudio = false
+
+            let stream = SCStream(filter: filter, configuration: config, delegate: self)
+            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
+
+            let registered = lock.withLock { () -> Bool in
+                guard self.generation == gen else {
+                    return false
+                }
+                self.logicalWidth = dispLogicalW
+                self.logicalHeight = dispLogicalH
+                self.compressionSession = session
+                self.activeStream = stream
+                self.activeChannel = channel
+                self.needsKeyframe = true
+                return true
+            }
+            guard registered else {
+                VTCompressionSessionInvalidate(session)
+                return false
+            }
+
+            try await stream.startCapture()
+            return true
+        } catch {
+            let staleSession: VTCompressionSession? = lock.withLock {
+                guard self.generation == gen else { return nil }
+                let existing = self.compressionSession
+                self.compressionSession = nil
+                self.activeStream = nil
+                return existing
+            }
+            if let staleSession {
+                VTCompressionSessionInvalidate(staleSession)
+            }
+            return false
+        }
+    }
+
+    private func createH264CompressionSession(
+        width: Int32,
+        height: Int32,
+        fps: Int,
+        quality: Int
+    ) -> VTCompressionSession? {
+        var sessionOut: VTCompressionSession?
+        let encoderSpec: [CFString: Any] = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true
+        ]
+        let status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: width,
+            height: height,
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: encoderSpec as CFDictionary,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &sessionOut
+        )
+        guard status == noErr, let session = sessionOut else {
+            return nil
+        }
+
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Main_AutoLevel)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (fps * 2) as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 2.0 as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as CFNumber)
+
+        let targetBitrate = max(1_500_000, min(8_000_000, quality * 60_000))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: targetBitrate as CFNumber)
+        let bytesPerSec = max(250_000, (targetBitrate / 8) * 2)
+        let dataRateLimits: [CFNumber] = [bytesPerSec as CFNumber, 1.0 as CFNumber]
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits as CFArray)
+
+        VTCompressionSessionPrepareToEncodeFrames(session)
+        return session
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, CMSampleBufferIsValid(sampleBuffer) else { return }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+           let rawStatus = attachments.first?[.status] as? Int,
+           let frameStatus = SCFrameStatus(rawValue: rawStatus),
+           frameStatus != .complete {
+            return
+        }
+
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        lock.lock()
+        guard let session = compressionSession,
+              let channel = activeChannel,
+              activeStream === stream else {
+            lock.unlock()
+            return
+        }
+        let gen = generation
+        let dispW = logicalWidth
+        let dispH = logicalHeight
+        let fps = targetFPS
+        let forceKey = needsKeyframe
+        if needsKeyframe {
+            needsKeyframe = false
+        }
+        lock.unlock()
+
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let duration = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
+        let frameProps: CFDictionary? = forceKey
+            ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary)
+            : nil
+
+        _ = VTCompressionSessionEncodeFrame(
+            session,
+            imageBuffer: pixelBuffer,
+            presentationTimeStamp: pts,
+            duration: duration,
+            frameProperties: frameProps,
+            infoFlagsOut: nil
+        ) { [weak self] status, _, encodedSampleBuffer in
+            guard status == noErr,
+                  let encodedSampleBuffer,
+                  let self,
+                  self.isCurrentGeneration(gen) else {
+                return
+            }
+            self.emitEncodedH264Sample(
+                encodedSampleBuffer,
+                logicalWidth: dispW,
+                logicalHeight: dispH,
+                channel: channel
+            )
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        lock.lock()
+        let isCurrent = (activeStream === stream)
+        let gen = generation
+        let channel = activeChannel
+        let fps = targetFPS
+        if isCurrent {
+            if let session = compressionSession {
+                VTCompressionSessionInvalidate(session)
+                compressionSession = nil
+            }
+            activeStream = nil
+        }
+        lock.unlock()
+
+        if isCurrent, let channel {
+            startJPEGFallbackLoop(generation: gen, channel: channel, fps: min(fps, 15), maxWidth: 1280, quality: 65)
+        }
+    }
+
+    private func emitEncodedH264Sample(
+        _ sampleBuffer: CMSampleBuffer,
+        logicalWidth: Int,
+        logicalHeight: Int,
+        channel: GuestVsockChannel
+    ) {
+        guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+        let totalLength = CMBlockBufferGetDataLength(blockBuffer)
+        guard totalLength > 0 else { return }
+
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]]
+        let notSync = (attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
+        let isKeyframe = !notSync
+
+        var spsData = Data()
+        var ppsData = Data()
+        if isKeyframe, let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer) {
+            var spsPtr: UnsafePointer<UInt8>?
+            var spsSize: Int = 0
+            var ppsPtr: UnsafePointer<UInt8>?
+            var ppsSize: Int = 0
+            let spsStatus = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                formatDesc,
+                parameterSetIndex: 0,
+                parameterSetPointerOut: &spsPtr,
+                parameterSetSizeOut: &spsSize,
+                parameterSetCountOut: nil,
+                nalUnitHeaderLengthOut: nil
+            )
+            let ppsStatus = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                formatDesc,
+                parameterSetIndex: 1,
+                parameterSetPointerOut: &ppsPtr,
+                parameterSetSizeOut: &ppsSize,
+                parameterSetCountOut: nil,
+                nalUnitHeaderLengthOut: nil
+            )
+            if spsStatus == noErr, ppsStatus == noErr,
+               let spsPtr, let ppsPtr,
+               spsSize > 0, spsSize <= Int(UInt16.max),
+               ppsSize > 0, ppsSize <= Int(UInt16.max) {
+                spsData = Data(bytes: spsPtr, count: spsSize)
+                ppsData = Data(bytes: ppsPtr, count: ppsSize)
+            } else {
+                return
+            }
+        }
+
+        var avccData = Data(count: totalLength)
+        let copyStatus = avccData.withUnsafeMutableBytes { rawBuf -> OSStatus in
+            guard let base = rawBuf.baseAddress else { return -1 }
+            return CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: totalLength, destination: base)
+        }
+        guard copyStatus == kCMBlockBufferNoErr else { return }
+
+        let totalPayloadSize = 8 + 9 + spsData.count + ppsData.count + avccData.count
+        guard totalPayloadSize <= AgentVMVsockFrameCodec.maximumPayloadBytes else { return }
+
+        let seq = nextSequence()
+        var payload = Data(capacity: totalPayloadSize)
+        let w = UInt16(clamping: logicalWidth)
+        let h = UInt16(clamping: logicalHeight)
+        payload.append(UInt8((w >> 8) & 0xFF))
+        payload.append(UInt8(w & 0xFF))
+        payload.append(UInt8((h >> 8) & 0xFF))
+        payload.append(UInt8(h & 0xFF))
+        payload.append(UInt8((seq >> 24) & 0xFF))
+        payload.append(UInt8((seq >> 16) & 0xFF))
+        payload.append(UInt8((seq >> 8) & 0xFF))
+        payload.append(UInt8(seq & 0xFF))
+
+        payload.append(contentsOf: Self.h264Magic)
+        payload.append(isKeyframe ? 0x01 : 0x00)
+        let spsLen = UInt16(spsData.count)
+        let ppsLen = UInt16(ppsData.count)
+        payload.append(UInt8((spsLen >> 8) & 0xFF))
+        payload.append(UInt8(spsLen & 0xFF))
+        payload.append(UInt8((ppsLen >> 8) & 0xFF))
+        payload.append(UInt8(ppsLen & 0xFF))
+        payload.append(spsData)
+        payload.append(ppsData)
+        payload.append(avccData)
+
+        if !channel.sendV2Frame(AgentVMFrame(kind: .videoFrame, streamID: 0, payload: payload)) {
+            stop()
+        }
+    }
+
+    private func startJPEGFallbackLoop(
+        generation gen: UInt64,
+        channel: GuestVsockChannel,
+        fps: Int,
+        maxWidth: Int,
+        quality: Int
+    ) {
+        let intervalNS = UInt64(max(50_000_000, 1_000_000_000 / max(1, fps)))
+        let compression = min(max(0.25, Double(quality) / 100.0), 0.90)
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
+            var lastHash: Data?
+            var lastSentAt = Date.distantPast
+            while !Task.isCancelled {
+                guard let self, self.isCurrentGeneration(gen) else { break }
+                let tickStart = CFAbsoluteTimeGetCurrent()
+                if let frame = await Self.captureVideoFrame(maxWidth: maxWidth, compression: compression) {
+                    let digest = Data(Insecure.MD5.hash(data: frame.jpeg))
+                    let now = Date()
+                    if digest != lastHash || now.timeIntervalSince(lastSentAt) >= 3.0 {
+                        lastHash = digest
+                        lastSentAt = now
+                        let seq = self.nextSequence()
+                        var payload = Data(capacity: 8 + frame.jpeg.count)
+                        let w = UInt16(clamping: frame.logicalWidth)
+                        let h = UInt16(clamping: frame.logicalHeight)
+                        payload.append(UInt8((w >> 8) & 0xFF))
+                        payload.append(UInt8(w & 0xFF))
+                        payload.append(UInt8((h >> 8) & 0xFF))
+                        payload.append(UInt8(h & 0xFF))
+                        payload.append(UInt8((seq >> 24) & 0xFF))
+                        payload.append(UInt8((seq >> 16) & 0xFF))
+                        payload.append(UInt8((seq >> 8) & 0xFF))
+                        payload.append(UInt8(seq & 0xFF))
+                        payload.append(frame.jpeg)
+                        if payload.count <= AgentVMVsockFrameCodec.maximumPayloadBytes {
+                            if !channel.sendV2Frame(AgentVMFrame(kind: .videoFrame, streamID: 0, payload: payload)) {
+                                break
+                            }
+                        }
+                    }
+                } else {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+                let elapsedNS = UInt64(max(0.0, (CFAbsoluteTimeGetCurrent() - tickStart) * 1_000_000_000.0))
+                if elapsedNS < intervalNS {
+                    try? await Task.sleep(nanoseconds: intervalNS - elapsedNS)
+                }
+            }
+        }
+        lock.lock()
+        if generation == gen {
+            fallbackTask = task
+        } else {
+            task.cancel()
+        }
+        lock.unlock()
+    }
+
+    private static func captureVideoFrame(maxWidth: Int, compression: Double) async -> (logicalWidth: Int, logicalHeight: Int, jpeg: Data)? {
+        guard CGPreflightScreenCaptureAccess() else { return nil }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let display = content.displays.first else { return nil }
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            let ownBundle = Bundle.main.bundleIdentifier?.lowercased()
+            let excluded = content.windows.filter { window in
+                guard let app = window.owningApplication else { return false }
+                if app.processID == ownPID { return true }
+                let bundle = app.bundleIdentifier.lowercased()
+                if let ownBundle, bundle == ownBundle { return true }
+                return AntiSelfApprovalEvaluator.protectedSystemBundleIdentifiers.contains(bundle)
+            }
+            let filter = SCContentFilter(display: display, excludingWindows: excluded)
+            let logicalWidth = max(1, display.width)
+            let logicalHeight = max(1, display.height)
+            let clampedWidth = min(max(320, maxWidth), logicalWidth)
+            let targetHeight = max(2, Int(round(Double(logicalHeight) * Double(clampedWidth) / Double(logicalWidth))) & ~1)
+
+            let config = SCStreamConfiguration()
+            config.width = clampedWidth
+            config.height = targetHeight
+            config.showsCursor = true
+            config.capturesAudio = false
+
+            let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            let rep = NSBitmapImageRep(cgImage: cgImage)
+            guard let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: compression]),
+                  !jpeg.isEmpty,
+                  jpeg.count <= AgentVMVsockFrameCodec.maximumPayloadBytes - 8 else {
+                return nil
+            }
+            return (logicalWidth, logicalHeight, jpeg)
+        } catch {
+            return nil
+        }
     }
 }

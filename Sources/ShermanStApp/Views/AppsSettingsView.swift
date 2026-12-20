@@ -1,12 +1,15 @@
 import AppKit
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 import ShermanStCore
 
 @MainActor
 final class AppsSettingsModel: ObservableObject {
+    @Published var appRules: [ScopedAppRule] = []
     @Published var allowedBundles: [String] = []
     @Published var allowedRemoteApps: [String] = []
+    @Published var allowUnlistedAppLaunch: Bool = false
     @Published var newBundleInput: String = ""
     @Published var sensitiveBundles: [String] = []
     @Published var newSensitiveBundleInput: String = ""
@@ -14,61 +17,169 @@ final class AppsSettingsModel: ObservableObject {
     @Published var selectedKillSwitch: EmergencyKillSwitchShortcut = .controlOptionK
     @Published var effectiveKillSwitchSymbol: String = SupervisedGUIPolicyStore.shared.effectiveKillSwitchShortcut.displaySymbol
     @Published var selectedActionBudget: SupervisedGUIActionBudget = .unlimited
-    @Published var redactNonAllowlistedAppsInScreenshots: Bool = false
+    @Published var screenCaptureEnabled: Bool = false
+    @Published var guiInputEnabled: Bool = false
+    @Published var bridgePushEnabled: Bool = false
+    @Published var bridgePullEnabled: Bool = false
+    @Published var redactNonAllowlistedAppsInScreenshots: Bool = true
     @Published var targetScopedFilesInAgentVM: Bool = true
     @Published var vmHardwareProfile: AgentVMHardwareProfile = AgentVMHardwareProfile()
+    @Published var activeScopeID: ProfileScopeID = ProfileScopeUIState.shared.selectedScopeID
     @Published var statusMessage: String?
 
-    private let allowlistStore: AppAllowlistStore
     private let guiPolicyStore: SupervisedGUIPolicyStore
+    private let scopeStore: ScopedProfileStore
+    private let scopeState: ProfileScopeUIState
+    private var cancellables: Set<AnyCancellable> = []
 
     init(
-        allowlistStore: AppAllowlistStore = .shared,
-        guiPolicyStore: SupervisedGUIPolicyStore = .shared
+        guiPolicyStore: SupervisedGUIPolicyStore = .shared,
+        scopeStore: ScopedProfileStore = .shared,
+        scopeState: ProfileScopeUIState = .shared
     ) {
-        self.allowlistStore = allowlistStore
         self.guiPolicyStore = guiPolicyStore
+        self.scopeStore = scopeStore
+        self.scopeState = scopeState
+
+        NotificationCenter.default.publisher(for: ScopedProfileStore.didChangeNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.reload()
+            }
+            .store(in: &cancellables)
+
+        scopeState.$selectedConnectionID
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.reload()
+            }
+            .store(in: &cancellables)
+
+        scopeState.$selectedTargetID
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.reload()
+            }
+            .store(in: &cancellables)
+
         reload()
     }
 
     func reload() {
-        allowedBundles = allowlistStore.allowedBundleIdentifiers()
-        allowedRemoteApps = allowlistStore.allowedTargetAppNames()
-        sensitiveBundles = guiPolicyStore.sensitiveBundleIdentifiers()
-        selectedDuration = guiPolicyStore.sessionDuration
+        let scopeID = scopeState.selectedScopeID
+        activeScopeID = scopeID
+        let profile = scopeStore.profile(for: scopeID)
+
+        appRules = profile.appRules.filter(\.allowed)
+        allowedBundles = profile.appRules.filter { $0.allowed && AppAllowlistStore.isValidBundleIdentifier($0.identifier) }.map(\.identifier)
+        allowedRemoteApps = profile.appRules.filter { $0.allowed && !AppAllowlistStore.isValidBundleIdentifier($0.identifier) }.map(\.identifier)
+        allowUnlistedAppLaunch = profile.allowUnlistedAppLaunch
+        sensitiveBundles = profile.sensitiveAppIdentifiers
+        selectedDuration = SupervisedGUISessionDuration(rawValue: profile.guiSessionDuration) ?? .perCommand
+        selectedActionBudget = SupervisedGUIActionBudget(rawValue: profile.guiActionBudget) ?? .fifteen
+        screenCaptureEnabled = profile.screenCaptureEnabled
+        guiInputEnabled = profile.guiInputEnabled
+        bridgePushEnabled = profile.bridgePushEnabled
+        bridgePullEnabled = profile.bridgePullEnabled
+        redactNonAllowlistedAppsInScreenshots = profile.redactNonAllowlistedAppsInScreenshots
+        targetScopedFilesInAgentVM = profile.targetScopedFilesInVM
+
+        // Host-wide controls
         selectedKillSwitch = guiPolicyStore.killSwitchShortcut
         effectiveKillSwitchSymbol = guiPolicyStore.effectiveKillSwitchShortcut.displaySymbol
-        selectedActionBudget = guiPolicyStore.actionBudget
-        redactNonAllowlistedAppsInScreenshots = guiPolicyStore.redactNonAllowlistedAppsInScreenshots
-        targetScopedFilesInAgentVM = guiPolicyStore.targetScopedFilesInAgentVM
         vmHardwareProfile = guiPolicyStore.vmHardwareProfile
     }
 
     func addAllowedBundleFromInput() {
         let trimmed = newBundleInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard allowlistStore.addTargetAppIdentifier(trimmed) else {
+        guard AppAllowlistStore.isValidBundleIdentifier(trimmed) || AppAllowlistStore.isValidTargetAppName(trimmed) else {
             statusMessage = "Enter a valid bundle identifier (e.g., com.apple.Safari) or remote app name (e.g., firefox)."
             return
         }
+        let scope = scopeState.selectedScopeID
+        scopeStore.mutateProfile(for: scope) { profile in
+            if let idx = profile.appRules.firstIndex(where: { $0.identifier.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                profile.appRules[idx].allowed = true
+            } else {
+                profile.appRules.append(ScopedAppRule(identifier: trimmed, displayName: displayLabelOnly(for: trimmed), allowed: true))
+            }
+        }
         newBundleInput = ""
-        statusMessage = "Added '\(trimmed)' to Sherman St allowlist."
+        statusMessage = "Added '\(trimmed)' to \(scope.targetID.displayName) allowlist."
         reload()
     }
 
+    func setAllowUnlistedAppLaunch(_ enabled: Bool) {
+        let scope = scopeState.selectedScopeID
+        scopeStore.mutateProfile(for: scope) { profile in
+            profile.allowUnlistedAppLaunch = enabled
+        }
+        allowUnlistedAppLaunch = enabled
+    }
+
+    func setWindowPlacement(_ placement: String, for identifier: String) {
+        let scope = scopeState.selectedScopeID
+        scopeStore.mutateProfile(for: scope) { profile in
+            for idx in profile.appRules.indices where profile.appRules[idx].identifier.caseInsensitiveCompare(identifier) == .orderedSame {
+                profile.appRules[idx].windowPlacement = placement
+                profile.appRules[idx].hideCompletely = (placement == "hidden_mode")
+            }
+        }
+        reload()
+    }
+
+    func setScreenCaptureEnabled(_ enabled: Bool) {
+        let scope = scopeState.selectedScopeID
+        scopeStore.mutateProfile(for: scope) { profile in
+            profile.screenCaptureEnabled = enabled
+        }
+        screenCaptureEnabled = enabled
+    }
+
+    func setGUIInputEnabled(_ enabled: Bool) {
+        let scope = scopeState.selectedScopeID
+        scopeStore.mutateProfile(for: scope) { profile in
+            profile.guiInputEnabled = enabled
+        }
+        guiInputEnabled = enabled
+    }
+
+    func setBridgePushEnabled(_ enabled: Bool) {
+        let scope = scopeState.selectedScopeID
+        scopeStore.mutateProfile(for: scope) { profile in
+            profile.bridgePushEnabled = enabled
+        }
+        bridgePushEnabled = enabled
+    }
+
+    func setBridgePullEnabled(_ enabled: Bool) {
+        let scope = scopeState.selectedScopeID
+        scopeStore.mutateProfile(for: scope) { profile in
+            profile.bridgePullEnabled = enabled
+        }
+        bridgePullEnabled = enabled
+    }
+
     func updateRedactNonAllowlistedApps(_ enabled: Bool) {
-        guiPolicyStore.redactNonAllowlistedAppsInScreenshots = enabled
+        let scope = scopeState.selectedScopeID
+        scopeStore.mutateProfile(for: scope) { profile in
+            profile.redactNonAllowlistedAppsInScreenshots = enabled
+        }
         redactNonAllowlistedAppsInScreenshots = enabled
     }
 
     func updateTargetScopedFilesInAgentVM(_ enabled: Bool) {
-        guiPolicyStore.targetScopedFilesInAgentVM = enabled
+        let scope = scopeState.selectedScopeID
+        scopeStore.mutateProfile(for: scope) { profile in
+            profile.targetScopedFilesInVM = enabled
+        }
         targetScopedFilesInAgentVM = enabled
     }
 
     func removeAllowedRemoteApp(_ name: String) {
-        allowlistStore.removeTargetAppIdentifier(name)
-        statusMessage = "Removed '\(name)' from remote/target allowlist."
-        reload()
+        removeAllowedBundle(name)
     }
 
     func pickApplicationForAllowlist() {
@@ -80,28 +191,63 @@ final class AppsSettingsModel: ObservableObject {
         panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
         guard panel.runModal() == .OK, let url = panel.url else { return }
         guard let bundleID = Bundle(url: url)?.bundleIdentifier,
-              allowlistStore.addBundleIdentifier(bundleID) else {
+              AppAllowlistStore.isValidBundleIdentifier(bundleID) else {
             statusMessage = "Could not read a valid bundle identifier from '\(url.lastPathComponent)'."
             return
         }
-        statusMessage = "Added '\(bundleID)' (\(url.deletingPathExtension().lastPathComponent)) to app.open allowlist."
+        let appName = url.deletingPathExtension().lastPathComponent
+        let scope = scopeState.selectedScopeID
+        scopeStore.mutateProfile(for: scope) { profile in
+            if let idx = profile.appRules.firstIndex(where: { $0.identifier.caseInsensitiveCompare(bundleID) == .orderedSame }) {
+                let existing = profile.appRules[idx]
+                profile.appRules[idx] = ScopedAppRule(
+                    identifier: existing.identifier,
+                    displayName: appName,
+                    allowed: true,
+                    windowPlacement: existing.windowPlacement,
+                    hideCompletely: existing.hideCompletely
+                )
+            } else {
+                profile.appRules.append(ScopedAppRule(identifier: bundleID, displayName: appName, allowed: true))
+            }
+        }
+        statusMessage = "Added '\(bundleID)' (\(appName)) to pair app.open allowlist."
         reload()
     }
 
     func removeAllowedBundle(_ bundleID: String) {
-        allowlistStore.removeBundleIdentifier(bundleID)
-        statusMessage = "Removed '\(bundleID)' from app.open allowlist."
+        let scope = scopeState.selectedScopeID
+        scopeStore.mutateProfile(for: scope) { profile in
+            profile.appRules.removeAll { $0.identifier.caseInsensitiveCompare(bundleID) == .orderedSame }
+        }
+        statusMessage = "Removed '\(bundleID)' from pair app.open allowlist."
         reload()
     }
 
     func resetAllowedBundles() {
-        allowlistStore.resetAllowlistToDefaults()
-        statusMessage = "Restored default app.open allowlist (Finder, TextEdit, Preview, Terminal)."
+        let scope = scopeState.selectedScopeID
+        scopeStore.mutateProfile(for: scope) { profile in
+            if scope.targetID.kind == .localMac || scope.targetID.kind == .virtualDisplay {
+                profile.appRules = [
+                    ScopedAppRule(identifier: "com.apple.finder", displayName: "Finder"),
+                    ScopedAppRule(identifier: "com.apple.TextEdit", displayName: "TextEdit"),
+                    ScopedAppRule(identifier: "com.apple.Preview", displayName: "Preview"),
+                    ScopedAppRule(identifier: "com.apple.Terminal", displayName: "Terminal")
+                ]
+            } else {
+                profile.appRules = []
+            }
+        }
+        statusMessage = "Restored starter app.open allowlist for active pair."
         reload()
     }
 
     func updateSessionDuration(_ duration: SupervisedGUISessionDuration) {
-        guiPolicyStore.sessionDuration = duration
+        let scope = scopeState.selectedScopeID
+        scopeStore.mutateProfile(for: scope) { profile in
+            profile.guiSessionDuration = duration.rawValue
+            profile.guiApprovalRequired = (duration == .perCommand) || profile.guiApprovalRequired
+        }
         selectedDuration = duration
     }
 
@@ -109,26 +255,29 @@ final class AppsSettingsModel: ObservableObject {
         guiPolicyStore.killSwitchShortcut = shortcut
         selectedKillSwitch = shortcut
         effectiveKillSwitchSymbol = guiPolicyStore.effectiveKillSwitchShortcut.displaySymbol
-        statusMessage = "Emergency kill-switch set to \(shortcut.displayName)."
+        statusMessage = "Host-wide emergency kill-switch set to \(shortcut.displayName)."
     }
 
     func updateCustomKillSwitchShortcut(_ recorded: CustomRecordedShortcut) {
         guiPolicyStore.customKillSwitchShortcut = recorded
         effectiveKillSwitchSymbol = recorded.displaySymbol
-        statusMessage = "Emergency kill-switch set to \(recorded.displaySymbol)."
+        statusMessage = "Host-wide emergency kill-switch set to \(recorded.displaySymbol)."
     }
 
     func resetKillSwitchToDefault() {
         guiPolicyStore.resetKillSwitchToDefault()
         selectedKillSwitch = .controlOptionK
         effectiveKillSwitchSymbol = guiPolicyStore.effectiveKillSwitchShortcut.displaySymbol
-        statusMessage = "Emergency kill-switch reset to ⌃⌥K."
+        statusMessage = "Host-wide emergency kill-switch reset to ⌃⌥K."
     }
 
     func updateActionBudget(_ budget: SupervisedGUIActionBudget) {
-        guiPolicyStore.actionBudget = budget
+        let scope = scopeState.selectedScopeID
+        scopeStore.mutateProfile(for: scope) { profile in
+            profile.guiActionBudget = budget.rawValue
+        }
         selectedActionBudget = budget
-        statusMessage = "Per-session GUI action cap set to \(budget.displayName)."
+        statusMessage = "Pair GUI action cap set to \(budget.displayName)."
     }
 
     var hostMaxCPUCores: Int {
@@ -146,24 +295,36 @@ final class AppsSettingsModel: ObservableObject {
 
     func addSensitiveBundleFromInput() {
         let trimmed = newSensitiveBundleInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard guiPolicyStore.addSensitiveBundleIdentifier(trimmed) else {
+        guard AppAllowlistStore.isValidBundleIdentifier(trimmed) else {
             statusMessage = "Enter a valid reverse-DNS bundle identifier for the sensitive-app denylist."
             return
         }
+        let scope = scopeState.selectedScopeID
+        scopeStore.mutateProfile(for: scope) { profile in
+            if !profile.sensitiveAppIdentifiers.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                profile.sensitiveAppIdentifiers.append(trimmed.lowercased())
+            }
+        }
         newSensitiveBundleInput = ""
-        statusMessage = "Added '\(trimmed)' to GUI sensitive-app denylist."
+        statusMessage = "Added '\(trimmed)' to pair sensitive-app denylist."
         reload()
     }
 
     func removeSensitiveBundle(_ bundleID: String) {
-        guiPolicyStore.removeSensitiveBundleIdentifier(bundleID)
-        statusMessage = "Removed '\(bundleID)' from GUI sensitive-app denylist."
+        let scope = scopeState.selectedScopeID
+        scopeStore.mutateProfile(for: scope) { profile in
+            profile.sensitiveAppIdentifiers.removeAll { $0.caseInsensitiveCompare(bundleID) == .orderedSame }
+        }
+        statusMessage = "Removed '\(bundleID)' from pair sensitive-app denylist."
         reload()
     }
 
     func resetSensitiveBundles() {
-        guiPolicyStore.resetSensitiveDenylistToDefaults()
-        statusMessage = "Restored default sensitive-app denylist."
+        let scope = scopeState.selectedScopeID
+        scopeStore.mutateProfile(for: scope) { profile in
+            profile.sensitiveAppIdentifiers = SupervisedGUISensitiveAppPolicy.defaultSensitiveBundleIdentifiers
+        }
+        statusMessage = "Restored default sensitive-app denylist for active pair."
         reload()
     }
 
@@ -174,78 +335,129 @@ final class AppsSettingsModel: ObservableObject {
         }
         return bundleID
     }
+
+    private func displayLabelOnly(for identifier: String) -> String {
+        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) {
+            return appURL.deletingPathExtension().lastPathComponent
+        }
+        return identifier
+    }
+
+    static func placementDisplayName(_ raw: String) -> String {
+        switch raw {
+        case "hidden_mode": return "Hidden Mode"
+        case "virtual_display": return "Virtual Display"
+        default: return "Stay in Place"
+        }
+    }
 }
 
 struct AllowedAppsSectionView: View {
     @ObservedObject var model: AppsSettingsModel
 
     var body: some View {
-        ObsidianGroupCard(title: "Allowed Applications (app.open)", tint: ObsidianPalette.emerald) {
-            Text("Only applications listed here can be launched via MCP `app.open`. Changes persist locally.")
+        ObsidianGroupCard(title: "Allowed Applications (app.open) · Active Pair", tint: ObsidianPalette.emerald) {
+            Text("Scoped strictly to the selected (Connection, Target) pair. Configure per-app window placement or choose whether unlisted apps require manual allowlisting.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if model.allowedBundles.isEmpty {
-                Text("No applications are currently allowlisted. `app.open` will reject all launches.")
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Allow Unlisted Apps on This Target")
+                        .font(.caption.weight(.semibold))
+                    Text("When off (recommended), only explicitly listed applications below can launch via app.open.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                ObsidianToggleSwitch(
+                    isOn: Binding(
+                        get: { model.allowUnlistedAppLaunch },
+                        set: { model.setAllowUnlistedAppLaunch($0) }
+                    ),
+                    tint: ObsidianPalette.amber
+                )
+            }
+            .padding(8)
+            .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 8))
+
+            if model.appRules.isEmpty {
+                Text("No applications are currently allowlisted for this pair.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(model.allowedBundles, id: \.self) { bundleID in
-                    HStack {
-                        Text(model.displayName(for: bundleID))
-                            .font(.system(size: 11.5, design: .monospaced))
+                ForEach(model.appRules) { rule in
+                    HStack(spacing: 8) {
+                        Text(model.displayName(for: rule.identifier))
+                            .font(.system(size: 11, design: .monospaced))
+                            .lineLimit(1)
                         Spacer()
-                        Button(role: .destructive) {
-                            model.removeAllowedBundle(bundleID)
-                        } label: {
-                            Image(systemName: "trash")
-                                .foregroundStyle(ObsidianPalette.crimson)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
 
-            if !model.allowedRemoteApps.isEmpty {
-                Divider().overlay(Color.white.opacity(0.08))
-                Text("REMOTE / LINUX TARGET APPS")
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                ForEach(model.allowedRemoteApps, id: \.self) { appName in
-                    HStack {
-                        Text(appName)
-                            .font(.system(size: 11.5, design: .monospaced))
-                        Spacer()
+                        ObsidianDropdownMenuButton(
+                            title: AppsSettingsModel.placementDisplayName(rule.windowPlacement),
+                            symbol: "macwindow",
+                            tint: ObsidianPalette.cyan,
+                            compact: true,
+                            menuTitle: "Window Placement",
+                            minWidth: 190
+                        ) {
+                            [
+                                .action(
+                                    id: "wp.stay.\(rule.identifier)",
+                                    title: "Stay in Place",
+                                    symbol: "macwindow",
+                                    isChecked: rule.windowPlacement == "stay_in_place"
+                                ) {
+                                    model.setWindowPlacement("stay_in_place", for: rule.identifier)
+                                },
+                                .action(
+                                    id: "wp.hidden.\(rule.identifier)",
+                                    title: "Hidden Mode",
+                                    symbol: "eye.slash",
+                                    isChecked: rule.windowPlacement == "hidden_mode"
+                                ) {
+                                    model.setWindowPlacement("hidden_mode", for: rule.identifier)
+                                },
+                                .action(
+                                    id: "wp.vdisp.\(rule.identifier)",
+                                    title: "Virtual Display",
+                                    symbol: "display.2",
+                                    isChecked: rule.windowPlacement == "virtual_display"
+                                ) {
+                                    model.setWindowPlacement("virtual_display", for: rule.identifier)
+                                }
+                            ]
+                        }
+
                         Button(role: .destructive) {
-                            model.removeAllowedRemoteApp(appName)
+                            model.removeAllowedBundle(rule.identifier)
                         } label: {
                             Image(systemName: "trash")
                                 .foregroundStyle(ObsidianPalette.crimson)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .focusEffectDisabled()
                     }
-                    .padding(.vertical, 2)
+                    .padding(.vertical, 3)
                 }
             }
 
             HStack(spacing: 8) {
                 TextField("Bundle ID (e.g., com.apple.Safari) or app name", text: $model.newBundleInput)
                     .textFieldStyle(.obsidian(accent: ObsidianPalette.emerald))
-                Button("Add") {
+                ObsidianActionButton(title: "Add", symbol: "plus", tint: ObsidianPalette.emerald, filled: true, compact: true) {
                     model.addAllowedBundleFromInput()
                 }
-                .buttonStyle(.obsidian(tint: ObsidianPalette.emerald, prominent: true, compact: true))
                 .disabled(model.newBundleInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                Button("Choose App…") {
+                ObsidianActionButton(title: "Choose App…", symbol: "app.badge", tint: ObsidianPalette.cyan, compact: true) {
                     model.pickApplicationForAllowlist()
                 }
-                .buttonStyle(.obsidian(tint: ObsidianPalette.cyan, compact: true))
-                Button("Reset Defaults") {
+                ObsidianActionButton(title: "Reset", tint: .secondary, compact: true) {
                     model.resetAllowedBundles()
                 }
-                .buttonStyle(.obsidian(tint: .secondary, compact: true))
             }
         }
     }
@@ -257,9 +469,36 @@ struct AppsSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                ProfileScopeSelectorBar()
                 AllowedAppsSectionView(model: model)
 
-                ObsidianGroupCard(title: "Supervised GUI Automation", tint: ObsidianPalette.amber) {
+                ObsidianGroupCard(title: "Supervised GUI Automation (Active Pair)", tint: ObsidianPalette.amber) {
+                    HStack(spacing: 14) {
+                        HStack(spacing: 8) {
+                            Text("Screen Capture")
+                                .font(.caption.weight(.semibold))
+                            ObsidianToggleSwitch(
+                                isOn: Binding(
+                                    get: { model.screenCaptureEnabled },
+                                    set: { model.setScreenCaptureEnabled($0) }
+                                ),
+                                tint: ObsidianPalette.cyan
+                            )
+                        }
+                        HStack(spacing: 8) {
+                            Text("GUI Input")
+                                .font(.caption.weight(.semibold))
+                            ObsidianToggleSwitch(
+                                isOn: Binding(
+                                    get: { model.guiInputEnabled },
+                                    set: { model.setGUIInputEnabled($0) }
+                                ),
+                                tint: ObsidianPalette.amber
+                            )
+                        }
+                        Spacer()
+                    }
+
                     VStack(alignment: .leading, spacing: 6) {
                         Text("SESSION DURATION")
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
@@ -276,7 +515,7 @@ struct AppsSettingsView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("EMERGENCY KILL-SWITCH")
+                        Text("HOST-WIDE EMERGENCY KILL-SWITCH")
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                             .foregroundStyle(.secondary)
                         ObsidianShortcutRecorderButton(
@@ -290,76 +529,9 @@ struct AppsSettingsView: View {
                             onReset: { model.resetKillSwitchToDefault() }
                         )
                     }
-
-                    Text("Approved GUI sessions live only in memory and automatically expire after this duration, or immediately on Quit, Stop Session, or Emergency Kill-Switch (\(model.effectiveKillSwitchSymbol)).")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 SensitiveAppDenylistSectionView(model: model)
-
-                ObsidianGroupCard(title: "Isolated macOS Agent VM", tint: ObsidianPalette.cyan) {
-                    Stepper(
-                        value: Binding(
-                            get: { model.vmHardwareProfile.cpuCount },
-                            set: { newVal in
-                                var copy = model.vmHardwareProfile
-                                copy.cpuCount = newVal
-                                model.updateVMHardwareProfile(copy)
-                            }
-                        ),
-                        in: AgentVMHardwareProfile.minimumCPUCores...model.hostMaxCPUCores
-                    ) {
-                        Text("CPU Cores: \(model.vmHardwareProfile.cpuCount) vCPUs")
-                    }
-
-                    Stepper(
-                        value: Binding(
-                            get: { model.vmHardwareProfile.memorySizeGB },
-                            set: { newVal in
-                                var copy = model.vmHardwareProfile
-                                copy.memorySizeGB = newVal
-                                model.updateVMHardwareProfile(copy)
-                            }
-                        ),
-                        in: AgentVMHardwareProfile.minimumMemoryGB...model.hostMaxMemoryGB,
-                        step: 1
-                    ) {
-                        Text("Memory: \(model.vmHardwareProfile.memorySizeGB) GB RAM")
-                    }
-
-                    Stepper(
-                        value: Binding(
-                            get: { model.vmHardwareProfile.diskSizeGB },
-                            set: { newVal in
-                                var copy = model.vmHardwareProfile
-                                copy.diskSizeGB = newVal
-                                model.updateVMHardwareProfile(copy)
-                            }
-                        ),
-                        in: AgentVMHardwareProfile.minimumDiskGB...AgentVMHardwareProfile.maximumDiskGB,
-                        step: 5
-                    ) {
-                        Text("Initial Sparse Disk Size: \(model.vmHardwareProfile.diskSizeGB) GB")
-                    }
-
-                    Text("Changes apply on next VM creation or reboot (sparse disk size applies when provisioning a new Agent VM). Traffic routes privately over Virtio `AF_VSOCK` port \(AgentVMVsockFrameCodec.defaultPort).")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    #if arch(arm64)
-                    HStack {
-                        Button("Open VM Storage Folder") {
-                            let base = AgentVMPaths().baseDirectory
-                            try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-                            NSWorkspace.shared.open(base)
-                        }
-                        .buttonStyle(.obsidian(tint: ObsidianPalette.cyan, compact: true))
-                    }
-                    #endif
-                }
 
                 if let message = model.statusMessage {
                     ObsidianGroupCard(title: "Status", tint: ObsidianPalette.teal) {
@@ -370,8 +542,9 @@ struct AppsSettingsView: View {
                 }
             }
             .padding(20)
+            .padding(.bottom, 76)
         }
-        .frame(maxWidth: 660)
+        .frame(maxWidth: 700)
         .background(ObsidianPalette.canvas)
         .preferredColorScheme(.dark)
         .onAppear {
@@ -381,13 +554,13 @@ struct AppsSettingsView: View {
 }
 
 /// Reusable Obsidian card for managing the Sensitive-App GUI Denylist inside
-/// Access Control (relocation from Settings).
+/// Access Control / Settings scoped to the active `(Connection, Target)` pair.
 struct SensitiveAppDenylistSectionView: View {
     @ObservedObject var model: AppsSettingsModel
 
     var body: some View {
-        ObsidianGroupCard(title: "Sensitive-App Denylist (Always Prompts Per Action)", tint: ObsidianPalette.crimson) {
-            Text("Interactions targeting these bundle IDs, System Settings Privacy & Security, or banking/password dialogs always require explicit per-action approval even during an active GUI session. Sherman St itself and macOS SecurityAgent/TCC dialogs remain hard-blocked.")
+        ObsidianGroupCard(title: "Sensitive-App Denylist (Pair-Scoped Always Ask)", tint: ObsidianPalette.crimson) {
+            Text("Interactions targeting these bundle IDs, System Settings Privacy & Security, or banking/password dialogs always require explicit per-action approval on this pair. Sherman St itself and macOS SecurityAgent/TCC dialogs remain hard-blocked.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

@@ -19,17 +19,20 @@ struct DarwinTunnelPeerAdmissionSession {
     let authority: CanonicalCommitAuthority
     let admissionEnabled: Bool
     let toolDispatcher: CanonicalToolDispatcher?
+    let connectionID: ConnectionID
 
     init(
         connection: DarwinTunnelPeerConnection,
         authority: CanonicalCommitAuthority,
         admissionEnabled: Bool = false,
-        toolDispatcher: CanonicalToolDispatcher? = nil
+        toolDispatcher: CanonicalToolDispatcher? = nil,
+        connectionID: ConnectionID = .chatGPT(tunnelID: "")
     ) {
         self.connection = connection
         self.authority = authority
         self.admissionEnabled = admissionEnabled
         self.toolDispatcher = toolDispatcher
+        self.connectionID = connectionID
     }
 
     /// Runs the app-side receive/admission loop until the child disconnects,
@@ -82,7 +85,11 @@ struct DarwinTunnelPeerAdmissionSession {
         if let dispatcher = toolDispatcher, admissionEnabled {
             switch result {
             case let .reserved(request, operationID):
-                let dispatched = Self.dispatchSync(dispatcher: dispatcher, payload: frame.payload)
+                let dispatched = Self.dispatchSync(
+                    dispatcher: dispatcher,
+                    payload: frame.payload,
+                    connectionID: connectionID
+                )
                 _ = authority.completeRemoteRequest(
                     peerID: connection.context.peerID,
                     requestID: request.requestID,
@@ -95,7 +102,11 @@ struct DarwinTunnelPeerAdmissionSession {
                 // Allow v1.0 additive tools (file.write, file.move_to_trash) and fresh user
                 // retries of already-completed stateless ChatGPT calls through the governed
                 // dispatcher while keeping in-flight replay/conflict protection intact.
-                let dispatched = Self.dispatchSync(dispatcher: dispatcher, payload: frame.payload)
+                let dispatched = Self.dispatchSync(
+                    dispatcher: dispatcher,
+                    payload: frame.payload,
+                    connectionID: connectionID
+                )
                 response = dispatched.encodeJSON()
             default:
                 response = Self.responsePayload(for: result)
@@ -119,7 +130,8 @@ struct DarwinTunnelPeerAdmissionSession {
 
     private static func dispatchSync(
         dispatcher: CanonicalToolDispatcher,
-        payload: Data
+        payload: Data,
+        connectionID: ConnectionID
     ) -> ToolDispatchResponse {
         final class Box: @unchecked Sendable {
             private let lock = NSLock()
@@ -130,7 +142,11 @@ struct DarwinTunnelPeerAdmissionSession {
         let box = Box()
         let semaphore = DispatchSemaphore(value: 0)
         Task {
-            let outcome = await dispatcher.dispatchRawToolCall(payload, transport: .secureTunnel)
+            let outcome = await dispatcher.dispatchRawToolCall(
+                payload,
+                transport: .secureTunnel,
+                connectionID: connectionID
+            )
             box.set(outcome)
             semaphore.signal()
         }

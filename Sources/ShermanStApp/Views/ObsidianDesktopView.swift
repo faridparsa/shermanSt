@@ -112,8 +112,8 @@ struct ObsidianDesktopView: View {
 
                             DesktopDropZonePreviewOverlay(interactionModel: windowInteraction)
 
-                            // Open Visible Sherman App Windows
-                            ForEach(desktopStore.openVisibleWindows, id: \.id) { instance in
+                            // Open Visible Sherman App Windows (stable identity order; zIndex handles stacking without reordering ForEach)
+                            ForEach(desktopStore.windows.filter { !$0.isMinimized }, id: \.id) { instance in
                                 ObsidianDesktopWindowView(
                                     window: instance,
                                     isFocused: desktopStore.focusedWindowID == instance.id,
@@ -287,7 +287,8 @@ struct ObsidianDesktopView: View {
                 telemetryModel: telemetryModel,
                 showReplayDeck: false,
                 onToggleTakeover: onToggleTakeover,
-                onOpenSettingsSection: { desktopStore.openSettings(section: $0) }
+                onOpenSettingsSection: { desktopStore.openSettings(section: $0) },
+                onOpenSSHStudio: { desktopStore.openStudio(tab: .remoteSSH) }
             )
             #else
             LiveScreenFeedContentView(
@@ -300,7 +301,8 @@ struct ObsidianDesktopView: View {
                 telemetryModel: telemetryModel,
                 showReplayDeck: false,
                 onToggleTakeover: onToggleTakeover,
-                onOpenSettingsSection: { desktopStore.openSettings(section: $0) }
+                onOpenSettingsSection: { desktopStore.openSettings(section: $0) },
+                onOpenSSHStudio: { desktopStore.openStudio(tab: .remoteSSH) }
             )
             #endif
 
@@ -340,6 +342,8 @@ struct ObsidianDesktopView: View {
                 virtualDisplayManager: virtualDisplayManager,
                 connectionManager: connectionManager,
                 activityLog: activityLog,
+                sshConnectionManager: sshConnectionManager,
+                projectWorkspaceManager: projectWorkspaceManager,
                 onOpenReadinessChecklist: onOpenReadinessChecklist,
                 onSwitchMode: onSwitchMode
             )
@@ -353,6 +357,8 @@ struct ObsidianDesktopView: View {
                 virtualDisplayManager: virtualDisplayManager,
                 connectionManager: connectionManager,
                 activityLog: activityLog,
+                sshConnectionManager: sshConnectionManager,
+                projectWorkspaceManager: projectWorkspaceManager,
                 onOpenReadinessChecklist: onOpenReadinessChecklist,
                 onSwitchMode: onSwitchMode
             )
@@ -370,7 +376,8 @@ struct ObsidianDesktopView: View {
             if let mountedVolumeBrowserModel {
                 AccessView(
                     mountedVolumeBrowserModel: mountedVolumeBrowserModel,
-                    grantInventoryModel: grantInventoryModel
+                    grantInventoryModel: grantInventoryModel,
+                    projectWorkspaceManager: projectWorkspaceManager
                 )
             } else {
                 SensitiveGrantInventoryView(model: grantInventoryModel)
@@ -424,6 +431,8 @@ struct ObsidianDesktopView: View {
                 virtualDisplayManager: virtualDisplayManager,
                 agentVMManager: agentVMManager,
                 hudController: hudController,
+                sshConnectionManager: sshConnectionManager,
+                desktopStore: desktopStore,
                 selectedMode: selectedMode,
                 onSwitchMode: onSwitchMode,
                 onOpenSettings: { desktopStore.openSettings(section: $0) },
@@ -433,9 +442,12 @@ struct ObsidianDesktopView: View {
             VMAndDisplayStudioView(
                 virtualDisplayManager: virtualDisplayManager,
                 hudController: hudController,
+                sshConnectionManager: sshConnectionManager,
+                desktopStore: desktopStore,
                 selectedMode: selectedMode,
                 onSwitchMode: onSwitchMode,
-                onOpenSettings: { desktopStore.openSettings(section: $0) }
+                onOpenSettings: { desktopStore.openSettings(section: $0) },
+                onOpenLiveScreenFeed: { _ = desktopStore.openOrFocusApp(.liveScreenFeed) }
             )
             #endif
 
@@ -937,11 +949,19 @@ private struct DesktopPointerAndFocusMonitorBridge: NSViewRepresentable {
                 if window.attachedSheet == nil,
                    !desktopStore.isSpotlightOpen,
                    !desktopStore.isMissionControlOpen,
+                   !menuController.isAnyMenuOpen,
                    let point = convertToCanvasTopDown(event.locationInWindow, hostView: hostView) {
                     backdropStore.emitShockwave(at: point, strength: 1.0)
+                    // Exclude only the centered Dock pill bounding box (never the full bottom width).
+                    let estimatedDockWidth = min(
+                        hostView.bounds.width * 0.88,
+                        CGFloat(15 + max(0, desktopStore.dynamicDockWindows.count)) * 45.0 + 42.0
+                    )
+                    let dockMinX = (hostView.bounds.width - estimatedDockWidth) * 0.5
+                    let dockMaxX = dockMinX + estimatedDockWidth
+                    let inDockRect = (point.y >= hostView.bounds.height - 68.0) && (point.x >= dockMinX && point.x <= dockMaxX)
                     // Single desktop-level click-to-focus: reverse z-order hit-test, skipping redundant focus calls.
-                    let dockSafeHeight = max(0, hostView.bounds.height - 62.0)
-                    if point.y <= dockSafeHeight,
+                    if !inDockRect,
                        let hit = desktopStore.openVisibleWindows.last(where: { win in
                            let h = win.isShaded ? DesktopSnapEngine.headerHeight : win.frame.height
                            let rect = CGRect(x: win.frame.x, y: win.frame.y, width: win.frame.width, height: h)
@@ -949,6 +969,19 @@ private struct DesktopPointerAndFocusMonitorBridge: NSViewRepresentable {
                        }) {
                         if desktopStore.focusedWindowID != hit.id {
                             desktopStore.focusWindow(id: hit.id)
+                        }
+                    }
+                    // Dismiss stray blue system focus rectangles when clicking outside an active text editor.
+                    let hitNSView = window.contentView?.hitTest(event.locationInWindow)
+                    let isTextInput = (hitNSView is NSTextView) || (hitNSView is NSTextField)
+                    if !isTextInput {
+                        DispatchQueue.main.async { [weak window] in
+                            guard let window else { return }
+                            if !(window.firstResponder is NSTextView) && !(window.firstResponder is NSTextField) {
+                                if window.firstResponder !== window {
+                                    window.makeFirstResponder(nil)
+                                }
+                            }
                         }
                     }
                 }

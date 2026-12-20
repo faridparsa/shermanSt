@@ -271,6 +271,7 @@ actor CanonicalLocalOperationPlanResolver {
 
     static func isSupportedRootIdentifier(_ value: String) -> Bool {
         if value == "home" { return true }
+        if ScopedConnectionTargetProfile.isValidFolderRootID(value) { return true }
         let prefix = "mounted-volume:"
         guard value.hasPrefix(prefix) else { return false }
         let raw = String(value.dropFirst(prefix.count))
@@ -305,10 +306,11 @@ actor CanonicalLocalOperationPlanResolver {
             payloadValues = ["file.list", rootID, path]
         case let .appOpen(bundleIdentifier):
             payloadValues = ["app.open", bundleIdentifier]
-        case .fileRead, .fileWrite, .fileMoveToTrash, .filePermanentDelete, .terminalRun,
-             .screenCapture, .guiClick, .guiType, .guiHotkey, .guiScroll,
+        case .fileRead, .fileWrite, .fileMoveToTrash, .filePermanentDelete, .terminalRun, .terminalCancel,
+             .screenCapture, .guiClick, .guiDrag, .guiType, .guiHotkey, .guiScroll,
              .runStart, .runComplete,
-             .bridgePushToTarget, .bridgePullFromTarget, .sessionWait:
+             .bridgePushToTarget, .bridgePullFromTarget, .sessionWait,
+             .targetList, .targetSelect:
             payloadValues = [request.operation.rawValue]
         }
         let values = [

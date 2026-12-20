@@ -253,7 +253,8 @@ final class DarwinTunnelClientSupervisorDriver: TunnelClientSupervisorDriver, @u
             connection: connection,
             authority: authority,
             admissionEnabled: toolDispatcher != nil,
-            toolDispatcher: toolDispatcher
+            toolDispatcher: toolDispatcher,
+            connectionID: .chatGPT(tunnelID: peer.tunnelID)
         )
         switch session.runUntilClosed() {
         case .peerClosed, .locallyClosed:

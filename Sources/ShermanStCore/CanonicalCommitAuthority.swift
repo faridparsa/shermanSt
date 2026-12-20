@@ -318,8 +318,8 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
     private var protectedReadPlans: [String: ProtectedReadPlan] = [:]
     private var inFlightProtectedReadGrantIDs: Set<String> = []
     private var pendingProtectedReadGrantIDs: Set<String> = []
-    private var activeGUISession: SupervisedGUISessionSnapshot?
-    private var activeTerminalSession: SupervisedTerminalSessionSnapshot?
+    private var activeGUISessions: [ProfileScopeID: SupervisedGUISessionSnapshot] = [:]
+    private var activeTerminalSessions: [ProfileScopeID: SupervisedTerminalSessionSnapshot] = [:]
     private var targetSessionGeneration: UInt64 = 0
     private var activeTargetRoot: (token: TargetRootToken, commitToken: CommitRootToken)?
     private var currentDisplayGeneration: UInt64 = 1
@@ -483,22 +483,44 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
 
     // MARK: - Supervised GUI Session
 
-    /// Returns the current in-memory supervised GUI session if it has not expired.
-    package func guiSessionSnapshot(now: Date = Date()) -> SupervisedGUISessionSnapshot? {
+    /// Returns all currently active in-memory supervised GUI sessions keyed by `ProfileScopeID`.
+    package func activeGUISessionsByScope(now: Date = Date()) -> [ProfileScopeID: SupervisedGUISessionSnapshot] {
         lock.lock(); defer { lock.unlock() }
-        guard let session = activeGUISession else { return nil }
+        var live: [ProfileScopeID: SupervisedGUISessionSnapshot] = [:]
+        var expired: [ProfileScopeID] = []
+        for (scope, session) in activeGUISessions {
+            if session.isActive(at: now) {
+                live[scope] = session
+            } else {
+                expired.append(scope)
+            }
+        }
+        for scope in expired {
+            activeGUISessions.removeValue(forKey: scope)
+        }
+        return live
+    }
+
+    /// Returns the current in-memory supervised GUI session for a specific `ProfileScopeID` if it has not expired.
+    package func guiSessionSnapshot(
+        scopeID: ProfileScopeID = .defaultScope,
+        now: Date = Date()
+    ) -> SupervisedGUISessionSnapshot? {
+        lock.lock(); defer { lock.unlock() }
+        guard let session = activeGUISessions[scopeID] else { return nil }
         guard session.isActive(at: now) else {
-            activeGUISession = nil
+            activeGUISessions.removeValue(forKey: scopeID)
             return nil
         }
         return session
     }
 
-    /// Evaluates a GUI/screen operation atomically against:
+    /// Evaluates a GUI/screen operation atomically within `scopeID` against:
     /// 1) Mandatory Anti-Self-Approval hard-block (never prompts),
     /// 2) Per-action escalation for destructive shortcuts, sensitive apps, and non-allowlisted open apps,
-    /// 3) Active time-boxed supervised GUI session state (active vs. paused vs. none).
+    /// 3) Active time-boxed supervised GUI session state scoped strictly to `scopeID`.
     package func evaluateGUIOperation(
+        scopeID: ProfileScopeID = .defaultScope,
         antiSelfApprovalHit: String?,
         destructiveReason: String?,
         sensitiveAppReason: String?,
@@ -527,14 +549,14 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
             return .requirePerActionApproval(reason: nonAllowlistedAppReason)
         }
 
-        guard let session = activeGUISession else {
+        guard let session = activeGUISessions[scopeID] else {
             guard requestedSessionDuration.isSessionModeEnabled else {
                 return .requirePerActionApproval(reason: "Per-command GUI supervision requires individual approval for this action.")
             }
             return .requireSessionApproval(durationSeconds: requestedSessionDuration.rawValue)
         }
         guard session.isActive(at: now) else {
-            activeGUISession = nil
+            activeGUISessions.removeValue(forKey: scopeID)
             guard requestedSessionDuration.isSessionModeEnabled else {
                 return .requirePerActionApproval(reason: "Per-command GUI supervision requires individual approval for this action.")
             }
@@ -545,7 +567,7 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
         }
         let effectiveLimit = actionBudgetLimit ?? session.actionBudget
         if let limit = effectiveLimit, limit > 0, session.actionCount >= limit {
-            activeGUISession = SupervisedGUISessionSnapshot(
+            activeGUISessions[scopeID] = SupervisedGUISessionSnapshot(
                 sessionID: session.sessionID,
                 startedAt: session.startedAt,
                 expiresAt: session.expiresAt,
@@ -557,7 +579,7 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
             return .actionBudgetExhausted(count: session.actionCount, limit: limit)
         }
         if consumeActionBudget {
-            activeGUISession = SupervisedGUISessionSnapshot(
+            activeGUISessions[scopeID] = SupervisedGUISessionSnapshot(
                 sessionID: session.sessionID,
                 startedAt: session.startedAt,
                 expiresAt: session.expiresAt,
@@ -571,9 +593,10 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
     }
 
     /// Atomically consumes an approved one-use session challenge and starts the
-    /// in-memory time-boxed Supervised GUI Session inside the single authority lock.
+    /// in-memory time-boxed Supervised GUI Session for `scopeID` inside the single authority lock.
     @discardableResult
     package func startApprovedGUISession(
+        scopeID: ProfileScopeID = .defaultScope,
         approvalID: String,
         requestID: String,
         binding: ApprovalBinding,
@@ -605,13 +628,14 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
             actionCount: 1,
             actionBudget: actionBudget
         )
-        activeGUISession = session
+        activeGUISessions[scopeID] = session
         return session
     }
 
-    /// Starts a time-boxed Supervised GUI Session directly from local UI interaction.
+    /// Starts a time-boxed Supervised GUI Session for `scopeID` directly from local UI interaction.
     @discardableResult
     package func startLocalGUISession(
+        scopeID: ProfileScopeID = .defaultScope,
         duration: SupervisedGUISessionDuration,
         actionBudget: Int? = nil,
         now: Date = Date()
@@ -626,18 +650,18 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
             actionCount: 0,
             actionBudget: actionBudget
         )
-        activeGUISession = session
+        activeGUISessions[scopeID] = session
         return session
     }
 
     @discardableResult
-    package func pauseGUISession(now: Date = Date()) -> Bool {
+    package func pauseGUISession(scopeID: ProfileScopeID = .defaultScope, now: Date = Date()) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard let session = activeGUISession, session.isActive(at: now) else {
-            activeGUISession = nil
+        guard let session = activeGUISessions[scopeID], session.isActive(at: now) else {
+            activeGUISessions.removeValue(forKey: scopeID)
             return false
         }
-        activeGUISession = SupervisedGUISessionSnapshot(
+        activeGUISessions[scopeID] = SupervisedGUISessionSnapshot(
             sessionID: session.sessionID,
             startedAt: session.startedAt,
             expiresAt: session.expiresAt,
@@ -650,13 +674,17 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
     }
 
     @discardableResult
-    package func resumeGUISession(resetActionCount: Bool = true, now: Date = Date()) -> Bool {
+    package func resumeGUISession(
+        scopeID: ProfileScopeID = .defaultScope,
+        resetActionCount: Bool = true,
+        now: Date = Date()
+    ) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard let session = activeGUISession, session.isActive(at: now) else {
-            activeGUISession = nil
+        guard let session = activeGUISessions[scopeID], session.isActive(at: now) else {
+            activeGUISessions.removeValue(forKey: scopeID)
             return false
         }
-        activeGUISession = SupervisedGUISessionSnapshot(
+        activeGUISessions[scopeID] = SupervisedGUISessionSnapshot(
             sessionID: session.sessionID,
             startedAt: session.startedAt,
             expiresAt: session.expiresAt,
@@ -668,13 +696,18 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
         return true
     }
 
-    /// Immediately terminates any active GUI session and invalidates pending
-    /// GUI approval challenges (Stop Session / Emergency Kill-Switch).
+    /// Immediately terminates either the specified `scopeID`'s GUI session or all GUI sessions
+    /// (when `scopeID == nil`, e.g., Emergency Kill-Switch) and invalidates pending GUI challenges.
     @discardableResult
-    package func revokeGUISession() -> Bool {
+    package func revokeGUISession(scopeID: ProfileScopeID? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        let hadSession = activeGUISession != nil
-        activeGUISession = nil
+        let hadSession: Bool
+        if let scopeID {
+            hadSession = activeGUISessions.removeValue(forKey: scopeID) != nil
+        } else {
+            hadSession = !activeGUISessions.isEmpty
+            activeGUISessions.removeAll()
+        }
         var invalidatedAny = false
         for (id, var approval) in approvals where approval.state == .pending || approval.state == .approved {
             switch approval.challenge.binding {
@@ -691,20 +724,41 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
 
     // MARK: - Supervised Terminal Session
 
-    /// Returns the current in-memory supervised terminal session if it has not expired.
-    package func terminalSessionSnapshot(now: Date = Date()) -> SupervisedTerminalSessionSnapshot? {
+    /// Returns all currently active in-memory supervised terminal sessions keyed by `ProfileScopeID`.
+    package func activeTerminalSessionsByScope(now: Date = Date()) -> [ProfileScopeID: SupervisedTerminalSessionSnapshot] {
         lock.lock(); defer { lock.unlock() }
-        guard let session = activeTerminalSession else { return nil }
+        var live: [ProfileScopeID: SupervisedTerminalSessionSnapshot] = [:]
+        var expired: [ProfileScopeID] = []
+        for (scope, session) in activeTerminalSessions {
+            if session.isActive(at: now) {
+                live[scope] = session
+            } else {
+                expired.append(scope)
+            }
+        }
+        for scope in expired {
+            activeTerminalSessions.removeValue(forKey: scope)
+        }
+        return live
+    }
+
+    /// Returns the current in-memory supervised terminal session for `scopeID` if it has not expired.
+    package func terminalSessionSnapshot(
+        scopeID: ProfileScopeID = .defaultScope,
+        now: Date = Date()
+    ) -> SupervisedTerminalSessionSnapshot? {
+        lock.lock(); defer { lock.unlock() }
+        guard let session = activeTerminalSessions[scopeID] else { return nil }
         guard session.isActive(at: now) else {
-            activeTerminalSession = nil
+            activeTerminalSessions.removeValue(forKey: scopeID)
             return nil
         }
         return session
     }
 
-    /// Evaluates a non-routine, non-critical terminal command against the active
-    /// in-memory Supervised Terminal Session.
+    /// Evaluates a non-routine, non-critical terminal command strictly within `scopeID`.
     package func evaluateTerminalOperation(
+        scopeID: ProfileScopeID = .defaultScope,
         requestedSessionDuration: SupervisedTerminalSessionDuration = .tenMinutes,
         commandBudgetLimit: Int? = nil,
         consumeCommandBudget: Bool = false,
@@ -712,9 +766,9 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
     ) -> SupervisedTerminalSessionDecision {
         lock.lock(); defer { lock.unlock() }
 
-        if let session = activeTerminalSession {
+        if let session = activeTerminalSessions[scopeID] {
             guard session.isActive(at: now) else {
-                activeTerminalSession = nil
+                activeTerminalSessions.removeValue(forKey: scopeID)
                 return requestedSessionDuration.isSessionModeEnabled
                     ? .requireSessionApproval(durationSeconds: requestedSessionDuration.rawValue)
                     : .requirePerCommandApproval
@@ -724,7 +778,7 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
             }
             let effectiveLimit = commandBudgetLimit ?? session.commandBudget
             if let limit = effectiveLimit, limit > 0, session.commandCount >= limit {
-                activeTerminalSession = SupervisedTerminalSessionSnapshot(
+                activeTerminalSessions[scopeID] = SupervisedTerminalSessionSnapshot(
                     sessionID: session.sessionID,
                     startedAt: session.startedAt,
                     expiresAt: session.expiresAt,
@@ -736,7 +790,7 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
                 return .commandBudgetExhausted(count: session.commandCount, limit: limit)
             }
             if consumeCommandBudget {
-                activeTerminalSession = SupervisedTerminalSessionSnapshot(
+                activeTerminalSessions[scopeID] = SupervisedTerminalSessionSnapshot(
                     sessionID: session.sessionID,
                     startedAt: session.startedAt,
                     expiresAt: session.expiresAt,
@@ -756,9 +810,10 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
     }
 
     /// Atomically consumes an approved one-use terminal session challenge and
-    /// starts the in-memory time-boxed Supervised Terminal Session.
+    /// starts the in-memory time-boxed Supervised Terminal Session for `scopeID`.
     @discardableResult
     package func startApprovedTerminalSession(
+        scopeID: ProfileScopeID = .defaultScope,
         approvalID: String,
         requestID: String,
         binding: ApprovalBinding,
@@ -789,13 +844,14 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
             commandCount: 1,
             commandBudget: commandBudget
         )
-        activeTerminalSession = session
+        activeTerminalSessions[scopeID] = session
         return session
     }
 
-    /// Starts a time-boxed Supervised Terminal Session directly from local UI.
+    /// Starts a time-boxed Supervised Terminal Session for `scopeID` directly from local UI.
     @discardableResult
     package func startLocalTerminalSession(
+        scopeID: ProfileScopeID = .defaultScope,
         duration: SupervisedTerminalSessionDuration,
         commandBudget: Int? = nil,
         now: Date = Date()
@@ -810,18 +866,18 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
             commandCount: 0,
             commandBudget: commandBudget
         )
-        activeTerminalSession = session
+        activeTerminalSessions[scopeID] = session
         return session
     }
 
     @discardableResult
-    package func pauseTerminalSession(now: Date = Date()) -> Bool {
+    package func pauseTerminalSession(scopeID: ProfileScopeID = .defaultScope, now: Date = Date()) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard let session = activeTerminalSession, session.isActive(at: now) else {
-            activeTerminalSession = nil
+        guard let session = activeTerminalSessions[scopeID], session.isActive(at: now) else {
+            activeTerminalSessions.removeValue(forKey: scopeID)
             return false
         }
-        activeTerminalSession = SupervisedTerminalSessionSnapshot(
+        activeTerminalSessions[scopeID] = SupervisedTerminalSessionSnapshot(
             sessionID: session.sessionID,
             startedAt: session.startedAt,
             expiresAt: session.expiresAt,
@@ -834,13 +890,17 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
     }
 
     @discardableResult
-    package func resumeTerminalSession(resetCommandCount: Bool = true, now: Date = Date()) -> Bool {
+    package func resumeTerminalSession(
+        scopeID: ProfileScopeID = .defaultScope,
+        resetCommandCount: Bool = true,
+        now: Date = Date()
+    ) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard let session = activeTerminalSession, session.isActive(at: now) else {
-            activeTerminalSession = nil
+        guard let session = activeTerminalSessions[scopeID], session.isActive(at: now) else {
+            activeTerminalSessions.removeValue(forKey: scopeID)
             return false
         }
-        activeTerminalSession = SupervisedTerminalSessionSnapshot(
+        activeTerminalSessions[scopeID] = SupervisedTerminalSessionSnapshot(
             sessionID: session.sessionID,
             startedAt: session.startedAt,
             expiresAt: session.expiresAt,
@@ -852,13 +912,17 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
         return true
     }
 
-    /// Immediately terminates any active terminal session and invalidates pending
-    /// terminal session approval challenges.
+    /// Immediately terminates either `scopeID`'s terminal session or all terminal sessions (`scopeID == nil`).
     @discardableResult
-    package func revokeTerminalSession() -> Bool {
+    package func revokeTerminalSession(scopeID: ProfileScopeID? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        let hadSession = activeTerminalSession != nil
-        activeTerminalSession = nil
+        let hadSession: Bool
+        if let scopeID {
+            hadSession = activeTerminalSessions.removeValue(forKey: scopeID) != nil
+        } else {
+            hadSession = !activeTerminalSessions.isEmpty
+            activeTerminalSessions.removeAll()
+        }
         var invalidatedAny = false
         for (id, var approval) in approvals where approval.state == .pending || approval.state == .approved {
             if case .supervisedTerminalSession = approval.challenge.binding {

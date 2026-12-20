@@ -47,12 +47,18 @@ Supports:
 
 import argparse
 import base64
+import ctypes
 import errno
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import glob
 import hashlib
 import json
 import os
 import platform
+import re
 import select
 import shlex
 import shutil
@@ -74,9 +80,10 @@ MAX_PAYLOAD_BYTES = 1_048_576
 MAX_FILE_CHUNK_BYTES = 262_144
 MAX_V2_BODY_BYTES = V2_SUBHEADER_BYTES + MAX_PAYLOAD_BYTES
 MAX_CAPTURE_BYTES = 128 * 1024
+MAX_BRIDGE_BYTES = 64 * 1024 * 1024
 MAX_IMAGE_RAW_BYTES = 700_000
 MAX_CLIPBOARD_BYTES = 65_536
-DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
 
 KIND_RPC_REQUEST = 0x01
 KIND_RPC_RESPONSE = 0x02
@@ -84,6 +91,7 @@ KIND_RPC_EVENT = 0x03
 KIND_RPC_CANCEL = 0x04
 KIND_FILE_CHUNK = 0x10
 KIND_FILE_ACK = 0x11
+KIND_VIDEO_FRAME = 0x20
 
 VALID_FRAME_KINDS = {
     KIND_RPC_REQUEST,
@@ -92,6 +100,7 @@ VALID_FRAME_KINDS = {
     KIND_RPC_CANCEL,
     KIND_FILE_CHUNK,
     KIND_FILE_ACK,
+    KIND_VIDEO_FRAME,
 }
 
 
@@ -141,8 +150,57 @@ def read_os_pretty_name() -> str:
     return f"{platform.system()} {platform.machine()} ({platform.release()})"
 
 
-def probe_display_geometry(env: dict):
+def read_primary_mac_address() -> str:
+    net_dir = "/sys/class/net"
+    try:
+        ifaces = sorted(os.listdir(net_dir))
+    except OSError:
+        return ""
+    fallback = ""
+    for name in ifaces:
+        if name == "lo" or name.startswith(("docker", "br-", "veth", "virbr", "tailscale", "wg", "tun", "tap")):
+            continue
+        addr_path = os.path.join(net_dir, name, "address")
+        state_path = os.path.join(net_dir, name, "operstate")
+        try:
+            with open(addr_path, "r", encoding="utf-8") as fh:
+                mac = fh.read().strip().upper()
+        except OSError:
+            continue
+        if not mac or mac == "00:00:00:00:00:00" or len(mac) != 17:
+            continue
+        state = ""
+        try:
+            with open(state_path, "r", encoding="utf-8") as fh:
+                state = fh.read().strip().lower()
+        except OSError:
+            pass
+        if state == "up":
+            return mac
+        if not fallback:
+            fallback = mac
+    return fallback
+
+
+X11_AUTH_ERROR_MARKERS = (
+    "authorization required",
+    "no protocol specified",
+    "invalid mit-magic-cookie",
+    "can't open display",
+    "unable to open display",
+    "could not open display",
+    "access denied",
+)
+
+
+def is_x11_auth_error(text: str) -> bool:
+    low = (text or "").lower()
+    return any(marker in low for marker in X11_AUTH_ERROR_MARKERS)
+
+
+def probe_display_geometry_detailed(env: dict) -> tuple:
     search_path = env.get("PATH") or DEFAULT_PATH
+    last_err = None
     xrandr = shutil.which("xrandr", path=search_path)
     if xrandr:
         try:
@@ -151,7 +209,7 @@ def probe_display_geometry(env: dict):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=3,
+                timeout=1.5,
             )
             if proc.returncode == 0:
                 for line in proc.stdout.splitlines():
@@ -161,7 +219,13 @@ def probe_display_geometry(env: dict):
                                 dims = token.split("+", 1)[0]
                                 parts = dims.split("x")
                                 if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                                    return int(parts[0]), int(parts[1])
+                                    return int(parts[0]), int(parts[1]), None
+            else:
+                err_line = (proc.stderr or proc.stdout or "").strip()
+                if err_line:
+                    last_err = err_line
+                if is_x11_auth_error(err_line):
+                    return None, None, err_line
         except Exception:
             pass
     xdpyinfo = shutil.which("xdpyinfo", path=search_path)
@@ -172,7 +236,7 @@ def probe_display_geometry(env: dict):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=3,
+                timeout=1.5,
             )
             if proc.returncode == 0:
                 for line in proc.stdout.splitlines():
@@ -180,7 +244,13 @@ def probe_display_geometry(env: dict):
                         dims = line.split("dimensions:", 1)[1].strip().split()[0]
                         parts = dims.split("x")
                         if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                            return int(parts[0]), int(parts[1])
+                            return int(parts[0]), int(parts[1]), None
+            else:
+                err_line = (proc.stderr or proc.stdout or "").strip()
+                if err_line:
+                    last_err = err_line
+                if is_x11_auth_error(err_line):
+                    return None, None, err_line
         except Exception:
             pass
     xdotool = shutil.which("xdotool", path=search_path)
@@ -191,48 +261,198 @@ def probe_display_geometry(env: dict):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=3,
+                timeout=1.5,
             )
             if proc.returncode == 0:
                 parts = proc.stdout.strip().split()
                 if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-                    return int(parts[0]), int(parts[1])
+                    return int(parts[0]), int(parts[1]), None
+            else:
+                err_line = (proc.stderr or proc.stdout or "").strip()
+                if err_line:
+                    last_err = err_line
+                if is_x11_auth_error(err_line):
+                    return None, None, err_line
         except Exception:
             pass
+    return None, None, last_err
+
+
+def probe_display_geometry(env: dict):
+    w, h, _ = probe_display_geometry_detailed(env)
+    if w is not None and h is not None:
+        return w, h
     return None
 
 
-def gui_environment_and_geometry() -> tuple:
+def discover_proc_gui_sessions() -> list:
+    priority_sessions = []
+    secondary_sessions = []
+    if not os.path.isdir("/proc"):
+        return priority_sessions
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    gui_comms = {
+        "xfce4-session", "xfwm4", "xfdesktop", "xfce4-panel",
+        "xrdp-chansrv", "xorg", "xvnc", "xtigervnc", "xtightvnc",
+        "gnome-session", "plasmashell", "mate-session", "lxsession",
+        "openbox", "i3", "sway",
+    }
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            proc_dir = f"/proc/{entry}"
+            try:
+                st = os.stat(proc_dir)
+                if my_uid is not None and st.st_uid != my_uid:
+                    continue
+                with open(f"{proc_dir}/comm", "r", encoding="utf-8", errors="ignore") as fh:
+                    comm = fh.read().strip().lower()
+                is_gui_comm = comm in gui_comms
+                with open(f"{proc_dir}/environ", "rb") as fh:
+                    raw = fh.read()
+            except OSError:
+                continue
+            disp = None
+            xauth = None
+            for item in raw.split(b"\x00"):
+                if item.startswith(b"DISPLAY="):
+                    disp = item[8:].decode("utf-8", errors="ignore").strip()
+                elif item.startswith(b"XAUTHORITY="):
+                    xauth = item[11:].decode("utf-8", errors="ignore").strip()
+            if not disp:
+                continue
+            pair = (disp, xauth if xauth else None)
+            if is_gui_comm:
+                if pair not in priority_sessions:
+                    priority_sessions.append(pair)
+            elif xauth:
+                if pair not in secondary_sessions:
+                    secondary_sessions.append(pair)
+    except OSError:
+        pass
+    out = list(priority_sessions)
+    for pair in secondary_sessions:
+        if pair not in out:
+            out.append(pair)
+    return out
+
+
+def gui_environment_and_geometry_detailed() -> tuple:
     base_env = ensure_standard_path(os.environ.copy())
+    proc_sessions = discover_proc_gui_sessions()
+    last_auth_err = None
+    tried_pairs = set()
+
+    managed_virtual_disp = None
+    managed_virtual_xauth = None
+    try:
+        vstate_path = os.path.join(os.path.expanduser("~"), ".cache", "shermanst", "virtual-display.json")
+        if os.path.isfile(vstate_path):
+            with open(vstate_path, "r", encoding="utf-8") as fh:
+                vst = json.load(fh)
+            if isinstance(vst, dict):
+                if vst.get("display"):
+                    managed_virtual_disp = str(vst["display"])
+                if vst.get("xauthority"):
+                    managed_virtual_xauth = str(vst["xauthority"])
+    except Exception:
+        managed_virtual_disp = None
+        managed_virtual_xauth = None
+
+    def _is_virtual_disp(d: str) -> bool:
+        if not managed_virtual_disp or not d:
+            return False
+        return d.split(".", 1)[0] == managed_virtual_disp.split(".", 1)[0]
+
+    def _is_virtual_xauth(p: str) -> bool:
+        if not p:
+            return False
+        if managed_virtual_xauth and os.path.abspath(p) == os.path.abspath(managed_virtual_xauth):
+            return True
+        bname = os.path.basename(p)
+        return bname in ("shermanst-virtual.Xauthority", "virtual.Xauthority") or bname.startswith("shermanst-virtual-")
+
+    for disp, xauth in proc_sessions:
+        if _is_virtual_disp(disp):
+            continue
+        usable_xauth = xauth if (xauth and not _is_virtual_xauth(xauth) and os.path.isfile(xauth) and os.access(xauth, os.R_OK)) else None
+        key = (disp, usable_xauth)
+        if key in tried_pairs:
+            continue
+        tried_pairs.add(key)
+        trial_env = base_env.copy()
+        trial_env["DISPLAY"] = disp
+        if usable_xauth:
+            trial_env["XAUTHORITY"] = usable_xauth
+        else:
+            trial_env.pop("XAUTHORITY", None)
+        w, h, err = probe_display_geometry_detailed(trial_env)
+        if w is not None and h is not None:
+            return trial_env, w, h, True, True, None
+        if err:
+            last_auth_err = err
 
     displays = []
-    if base_env.get("DISPLAY"):
+    if base_env.get("DISPLAY") and not _is_virtual_disp(base_env["DISPLAY"]):
         displays.append(base_env["DISPLAY"])
-    if ":0" not in displays:
-        displays.append(":0")
-    for sock_path in sorted(glob.glob("/tmp/.X11-unix/X*")):
+    for disp, _ in proc_sessions:
+        if not _is_virtual_disp(disp) and disp not in displays:
+            displays.append(disp)
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    sock_candidates = []
+    for sock_path in glob.glob("/tmp/.X11-unix/X*"):
         suffix = os.path.basename(sock_path)[1:]
-        if suffix.isdigit():
-            candidate_display = f":{suffix}"
-            if candidate_display not in displays:
-                displays.append(candidate_display)
+        if not suffix.isdigit():
+            continue
+        candidate_display = f":{suffix}"
+        if _is_virtual_disp(candidate_display):
+            continue
+        owner_rank = 1
+        try:
+            if my_uid is not None and os.stat(sock_path).st_uid == my_uid:
+                owner_rank = 0
+        except OSError:
+            pass
+        sock_candidates.append((owner_rank, int(suffix), candidate_display))
+    sock_candidates.sort(key=lambda item: (item[0], item[1]))
+    for _, _, candidate_display in sock_candidates:
+        if candidate_display not in displays:
+            displays.append(candidate_display)
+    if ":0" not in displays and not _is_virtual_disp(":0"):
+        displays.append(":0")
 
     raw_xauths = []
-    if base_env.get("XAUTHORITY"):
+    if base_env.get("XAUTHORITY") and not _is_virtual_xauth(base_env["XAUTHORITY"]):
         raw_xauths.append(base_env["XAUTHORITY"])
+    for disp, xauth in proc_sessions:
+        if xauth and not _is_virtual_disp(disp) and not _is_virtual_xauth(xauth):
+            raw_xauths.append(xauth)
+    uid = os.getuid() if hasattr(os, "getuid") else 1000
     raw_xauths.extend([
         os.path.join(os.path.expanduser("~"), ".Xauthority"),
+        f"/run/user/{uid}/.Xauthority",
         "/home/sherman/.Xauthority",
         "/run/lightdm/root/:0",
         "/var/run/lightdm/root/:0",
     ])
+    raw_xauths.extend(sorted(glob.glob(f"/run/user/{uid}/*xauth*")))
+    raw_xauths.extend(sorted(glob.glob(f"/run/user/{uid}/gdm/Xauthority")))
+    raw_xauths.extend(sorted(glob.glob("/tmp/xauth*")))
+    raw_xauths.extend(sorted(glob.glob("/tmp/.xauth*")))
+    raw_xauths.extend(sorted(glob.glob(f"/run/user/{uid}/.*auth*")))
+    raw_xauths.extend(sorted(glob.glob("/var/lib/lightdm/*/.Xauthority")))
+    raw_xauths.extend(sorted(glob.glob("/tmp/.Xauth*")))
+    raw_xauths.extend(sorted(glob.glob("/tmp/serverauth.*")))
     raw_xauths.extend(sorted(glob.glob("/home/*/.Xauthority")))
-    raw_xauths.extend(sorted(glob.glob("/run/lightdm/*/:0")))
+    raw_xauths.extend(sorted(glob.glob("/run/lightdm/*/*")))
+    raw_xauths.extend(sorted(glob.glob("/var/run/lightdm/*/*")))
+    raw_xauths.extend(sorted(glob.glob("/var/run/sddm/*")))
     raw_xauths.extend(sorted(glob.glob("/run/user/*/gdm/Xauthority")))
 
     xauths = []
     for candidate in raw_xauths:
-        if candidate in xauths:
+        if candidate in xauths or _is_virtual_xauth(candidate):
             continue
         try:
             if os.path.isfile(candidate) and os.access(candidate, os.R_OK):
@@ -242,16 +462,25 @@ def gui_environment_and_geometry() -> tuple:
     xauths.append(None)
 
     for disp in displays:
+        display_num = disp.lstrip(":").split(".", 1)[0]
+        if display_num.isdigit() and not os.path.exists(f"/tmp/.X11-unix/X{display_num}"):
+            continue
         for xauth in xauths:
+            key = (disp, xauth)
+            if key in tried_pairs:
+                continue
+            tried_pairs.add(key)
             trial_env = base_env.copy()
             trial_env["DISPLAY"] = disp
             if xauth is not None:
                 trial_env["XAUTHORITY"] = xauth
             else:
                 trial_env.pop("XAUTHORITY", None)
-            dims = probe_display_geometry(trial_env)
-            if dims is not None:
-                return trial_env, dims[0], dims[1], True
+            w, h, err = probe_display_geometry_detailed(trial_env)
+            if w is not None and h is not None:
+                return trial_env, w, h, True, True, None
+            if err:
+                last_auth_err = err
 
     fallback_env = base_env.copy()
     fallback_env["DISPLAY"] = displays[0] if displays else ":0"
@@ -262,22 +491,1009 @@ def gui_environment_and_geometry() -> tuple:
         display_num = disp.lstrip(":").split(".", 1)[0]
         if display_num.isdigit() and os.path.exists(f"/tmp/.X11-unix/X{display_num}"):
             fallback_env["DISPLAY"] = disp
-            return fallback_env, 1920, 1080, True
-    return fallback_env, 0, 0, False
+            return fallback_env, 1920, 1080, True, False, last_auth_err
+    return fallback_env, 0, 0, False, False, None
+
+
+def gui_environment_and_geometry() -> tuple:
+    env, w, h, has_x11, _, _ = gui_environment_and_geometry_detailed()
+    return env, w, h, has_x11
 
 
 def gui_environment() -> dict:
     return gui_environment_and_geometry()[0]
 
 
-def has_gui_input_tools(env=None) -> bool:
+def has_uinput_access() -> bool:
+    return os.path.exists("/dev/uinput") and os.access("/dev/uinput", os.W_OK)
+
+
+def has_kmsgrab_access(env=None) -> bool:
     search_path = (env or ensure_standard_path(os.environ.copy())).get("PATH") or DEFAULT_PATH
+    ffmpeg_bin = shutil.which("ffmpeg", path=search_path)
+    if ffmpeg_bin is None:
+        return False
+    cards = glob.glob("/dev/dri/card*")
+    if not cards or not any(os.access(c, os.R_OK) for c in cards):
+        return False
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return True
+    getcap = shutil.which("getcap", path=search_path)
+    if getcap:
+        try:
+            p = subprocess.run([getcap, os.path.realpath(ffmpeg_bin)], capture_output=True, text=True, timeout=2)
+            if p.returncode == 0 and "cap_sys_admin" in (p.stdout or "").lower():
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def has_gui_input_tools(env=None, backend: str = "x11") -> bool:
+    search_path = (env or ensure_standard_path(os.environ.copy())).get("PATH") or DEFAULT_PATH
+    if backend == "wayland_wlroots":
+        return shutil.which("ydotool", path=search_path) is not None or shutil.which("wtype", path=search_path) is not None or has_uinput_access()
+    if backend == "wayland_portal":
+        if WAYLAND_PORTAL_SESSION.is_active:
+            return True
+        return has_uinput_access()
+    if FAST_X11_INPUT.is_library_available():
+        return True
     return shutil.which("xdotool", path=search_path) is not None
 
 
-def has_screen_capture_tools(env=None) -> bool:
+def has_screen_capture_tools(env=None, backend: str = "x11") -> bool:
     search_path = (env or ensure_standard_path(os.environ.copy())).get("PATH") or DEFAULT_PATH
-    return any(shutil.which(cmd, path=search_path) is not None for cmd in ("scrot", "import", "grim"))
+    if backend == "wayland_wlroots":
+        return shutil.which("grim", path=search_path) is not None
+    if backend == "wayland_portal":
+        if WAYLAND_PORTAL_SESSION.is_active and shutil.which("gst-launch-1.0", path=search_path) is not None:
+            return True
+        return has_kmsgrab_access(env)
+    return any(shutil.which(cmd, path=search_path) is not None for cmd in ("ffmpeg", "scrot", "import", "xfce4-screenshooter"))
+
+
+def has_clipboard_tools(env=None, backend: str = "x11") -> bool:
+    search_path = (env or ensure_standard_path(os.environ.copy())).get("PATH") or DEFAULT_PATH
+    if backend in ("wayland_wlroots", "wayland_portal"):
+        return shutil.which("wl-paste", path=search_path) is not None and shutil.which("wl-copy", path=search_path) is not None
+    return shutil.which("xclip", path=search_path) is not None or shutil.which("xsel", path=search_path) is not None
+
+
+LOCK_SCREEN_MARKERS = (
+    "light-locker",
+    "xfce4-screensaver",
+    "gnome-screensaver",
+    "xscreensaver",
+    "kscreenlocker",
+    "i3lock",
+    "swaylock",
+    "mate-screensaver",
+    "cinnamon-screensaver",
+)
+
+
+def parse_x11_health_outputs(xset_out: str, xwininfo_out: str, loginctl_session_props: str = "", auth_error: str = "") -> tuple:
+    if auth_error and is_x11_auth_error(auth_error):
+        return (
+            "locked_or_blanked",
+            f"X11 authentication rejected ({auth_error.strip()[:160]}). Switch to Virtual Desktop for an isolated session, or unlock/grant local X11 access.",
+        )
+    low_xset = (xset_out or "").lower()
+    if "monitor is off" in low_xset or "monitor is suspended" in low_xset or "monitor is standby" in low_xset:
+        return "locked_or_blanked", "X11 display is blanked (DPMS Monitor is Off/Standby)."
+    props = {}
+    for line in (loginctl_session_props or "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            props[k.strip()] = v.strip().lower()
+    if props.get("LockedHint") == "yes":
+        return "locked_or_blanked", "Systemd seat session is locked (LockedHint=yes)."
+    if props.get("Active") == "no" and props.get("State") in ("online", "closing", ""):
+        return "locked_or_blanked", "Systemd seat session is inactive (VT switched to greeter/lock screen)."
+    session_confirmed_unlocked = (props.get("LockedHint") == "no" and props.get("Active") == "yes")
+    for raw_line in (xwininfo_out or "").splitlines():
+        low_line = raw_line.lower()
+        for marker in LOCK_SCREEN_MARKERS:
+            if marker not in low_line:
+                continue
+            if marker == "light-locker" and session_confirmed_unlocked:
+                continue
+            geom = re.search(r"(\d+)x(\d+)\+", low_line)
+            if geom and (int(geom.group(1)) < 300 or int(geom.group(2)) < 200):
+                continue
+            return "locked_or_blanked", f"Screen locker ({marker}) is active on X11 display."
+    return "active", None
+
+
+def find_seat0_session_id(env: dict):
+    search_path = env.get("PATH") or DEFAULT_PATH
+    loginctl = shutil.which("loginctl", path=search_path)
+    if not loginctl:
+        return None
+    my_user = env.get("USER") or ""
+    if not my_user:
+        try:
+            import pwd
+            my_user = pwd.getpwuid(os.getuid()).pw_name
+        except Exception:
+            my_user = ""
+    try:
+        proc = subprocess.run([loginctl, "list-sessions", "--no-legend"], env=env, capture_output=True, text=True, timeout=3)
+        if proc.returncode != 0:
+            return None
+        for line in proc.stdout.splitlines():
+            cols = line.split()
+            if len(cols) >= 4 and cols[2] == my_user and cols[3] == "seat0":
+                return cols[0]
+    except Exception:
+        pass
+    return None
+
+
+def inspect_x11_display_health(env: dict) -> tuple:
+    search_path = env.get("PATH") or DEFAULT_PATH
+    xset_out = ""
+    xwininfo_out = ""
+    loginctl_props = ""
+    auth_err = ""
+    xset = shutil.which("xset", path=search_path)
+    if xset:
+        try:
+            p = subprocess.run([xset, "q"], env=env, capture_output=True, text=True, timeout=1.5)
+            if p.returncode == 0:
+                xset_out = p.stdout
+            elif is_x11_auth_error(p.stderr or p.stdout):
+                auth_err = (p.stderr or p.stdout).strip()
+        except Exception:
+            pass
+    if auth_err:
+        return parse_x11_health_outputs(xset_out, xwininfo_out, loginctl_props, auth_err)
+    xwininfo = shutil.which("xwininfo", path=search_path)
+    if xwininfo:
+        try:
+            p = subprocess.run([xwininfo, "-root", "-tree"], env=env, capture_output=True, text=True, timeout=1.5)
+            if p.returncode == 0:
+                xwininfo_out = p.stdout
+            elif is_x11_auth_error(p.stderr or p.stdout):
+                auth_err = (p.stderr or p.stdout).strip()
+        except Exception:
+            pass
+    if auth_err:
+        return parse_x11_health_outputs(xset_out, xwininfo_out, loginctl_props, auth_err)
+    loginctl = shutil.which("loginctl", path=search_path)
+    sid = find_seat0_session_id(env)
+    if loginctl and sid:
+        try:
+            p = subprocess.run(
+                [loginctl, "show-session", sid, "-p", "LockedHint", "-p", "Active", "-p", "State"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if p.returncode == 0:
+                loginctl_props = p.stdout
+        except Exception:
+            pass
+    return parse_x11_health_outputs(xset_out, xwininfo_out, loginctl_props, auth_err)
+
+
+def classify_wayland_compositor(desktop_env: str, proc_comms: set) -> str:
+    wlroots_names = {"sway", "hyprland", "river", "wayfire", "labwc", "cage", "niri", "weston"}
+    portal_names = {"gnome-shell", "kwin_wayland", "cosmic-comp", "mutter", "cinnamon"}
+    low_comms = {c.lower() for c in (proc_comms or set())}
+    if low_comms & wlroots_names:
+        return "wayland_wlroots"
+    if low_comms & portal_names:
+        return "wayland_portal"
+    low_de = (desktop_env or "").lower()
+    if any(k in low_de for k in ("sway", "hyprland", "wlroots", "river", "wayfire", "labwc")):
+        return "wayland_wlroots"
+    return "wayland_portal"
+
+
+def discover_wayland_session(base_env: dict):
+    uid = os.getuid() if hasattr(os, "getuid") else 1000
+    runtime_dir = base_env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+    wayland_disp = base_env.get("WAYLAND_DISPLAY") or ""
+    desktop_env = base_env.get("XDG_CURRENT_DESKTOP") or ""
+    proc_comms = set()
+    if os.path.isdir("/proc"):
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            proc_dir = f"/proc/{entry}"
+            try:
+                st = os.stat(proc_dir)
+                if st.st_uid != uid:
+                    continue
+                with open(f"{proc_dir}/comm", "r", encoding="utf-8", errors="ignore") as fh:
+                    comm = fh.read().strip().lower()
+                proc_comms.add(comm)
+                if not wayland_disp and comm in ("sway", "hyprland", "gnome-shell", "kwin_wayland", "river", "wayfire", "labwc", "weston", "cosmic-comp"):
+                    with open(f"{proc_dir}/environ", "rb") as fh:
+                        raw = fh.read()
+                    for item in raw.split(b"\x00"):
+                        if item.startswith(b"WAYLAND_DISPLAY="):
+                            wayland_disp = item[16:].decode("utf-8", errors="ignore").strip()
+                        elif item.startswith(b"XDG_RUNTIME_DIR="):
+                            runtime_dir = item[16:].decode("utf-8", errors="ignore").strip()
+                        elif item.startswith(b"XDG_CURRENT_DESKTOP="):
+                            desktop_env = item[20:].decode("utf-8", errors="ignore").strip()
+            except OSError:
+                continue
+    if not wayland_disp and os.path.isdir(runtime_dir):
+        socks = sorted(glob.glob(os.path.join(runtime_dir, "wayland-*")))
+        socks = [s for s in socks if not s.endswith(".lock")]
+        if socks:
+            wayland_disp = os.path.basename(socks[0])
+    if not wayland_disp:
+        return None
+    sock_full = os.path.join(runtime_dir, wayland_disp)
+    if not os.path.exists(sock_full):
+        return None
+    env = base_env.copy()
+    env["XDG_RUNTIME_DIR"] = runtime_dir
+    env["WAYLAND_DISPLAY"] = wayland_disp
+    backend = classify_wayland_compositor(desktop_env, proc_comms)
+    w, h = 1920, 1080
+    if backend == "wayland_wlroots":
+        swaymsg = shutil.which("swaymsg", path=env.get("PATH") or DEFAULT_PATH)
+        if swaymsg:
+            try:
+                p = subprocess.run([swaymsg, "-t", "get_outputs"], env=env, capture_output=True, text=True, timeout=2)
+                if p.returncode == 0:
+                    outs = json.loads(p.stdout)
+                    for o in outs:
+                        if o.get("active") and isinstance(o.get("current_mode"), dict):
+                            w = int(o["current_mode"].get("width") or 1920)
+                            h = int(o["current_mode"].get("height") or 1080)
+                            break
+            except Exception:
+                pass
+    return env, w, h, backend
+
+
+class VirtualDisplayManager:
+    CURRENT_VERSION = 5
+
+    def __init__(self):
+        self.cache_dir = os.path.join(os.path.expanduser("~"), ".cache", "shermanst")
+        self.state_path = os.path.join(self.cache_dir, "virtual-display.json")
+        self.legacy_xauth_path = os.path.join(self.cache_dir, "virtual.Xauthority")
+        uid = os.getuid() if hasattr(os, "getuid") else 1000
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+        if os.path.isdir(runtime_dir) and os.access(runtime_dir, os.W_OK):
+            self.xauth_path = os.path.join(runtime_dir, "shermanst-virtual.Xauthority")
+        else:
+            self._ensure_cache_dir()
+            self.xauth_path = os.path.join(self.cache_dir, f"virtual-{uid}.Xauthority")
+
+    def _ensure_cache_dir(self):
+        os.makedirs(self.cache_dir, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(self.cache_dir, 0o700)
+        except OSError:
+            pass
+
+    def is_available(self, env=None) -> bool:
+        search_path = (env or ensure_standard_path(os.environ.copy())).get("PATH") or DEFAULT_PATH
+        return shutil.which("Xvfb", path=search_path) is not None
+
+    def _pid_alive(self, pid) -> bool:
+        if not isinstance(pid, int) or pid <= 1:
+            return False
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+    def load_live_state(self):
+        try:
+            with open(self.state_path, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        disp = st.get("display")
+        x_pid = st.get("x_pid")
+        if not disp or not self._pid_alive(x_pid):
+            return None
+        num = str(disp).lstrip(":").split(".", 1)[0]
+        if not num.isdigit() or not os.path.exists(f"/tmp/.X11-unix/X{num}"):
+            return None
+        xauth = st.get("xauthority")
+        dbus_addr = st.get("dbus_address")
+        env = self._isolated_virtual_env(
+            ensure_standard_path(os.environ.copy()),
+            disp,
+            xauth if (xauth and os.path.isfile(xauth)) else None,
+            dbus_addr if isinstance(dbus_addr, str) and dbus_addr else None,
+        )
+        w = int(st.get("width") or 1440)
+        h = int(st.get("height") or 900)
+        dims = probe_display_geometry(env)
+        if dims is not None:
+            w, h = dims[0], dims[1]
+        return {
+            "env": env,
+            "display": disp,
+            "width": w,
+            "height": h,
+            "backend": st.get("backend") or "virtual_x11",
+            "x_pid": x_pid,
+            "wm_pid": st.get("wm_pid"),
+            "version": int(st.get("version") or 1),
+        }
+
+    def _isolated_virtual_env(self, base_env: dict, disp: str, xauth, dbus_address=None) -> dict:
+        v_env = ensure_standard_path(base_env.copy())
+        for k in (
+            "WAYLAND_DISPLAY",
+            "WAYLAND_SOCKET",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "XDG_SESSION_TYPE",
+            "GNOME_DESKTOP_SESSION_ID",
+        ):
+            v_env.pop(k, None)
+        uid = os.getuid() if hasattr(os, "getuid") else 1000
+        runtime_dir = v_env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+        if os.path.isdir(runtime_dir):
+            v_env["XDG_RUNTIME_DIR"] = runtime_dir
+        v_env["DISPLAY"] = disp
+        v_env["XDG_SESSION_TYPE"] = "x11"
+        v_env["GDK_BACKEND"] = "x11"
+        v_env["QT_QPA_PLATFORM"] = "xcb"
+        v_env["MOZ_ENABLE_WAYLAND"] = "0"
+        v_env["ELECTRON_OZONE_PLATFORM_HINT"] = "x11"
+        v_env["OZONE_PLATFORM"] = "x11"
+        v_env["CLUTTER_BACKEND"] = "x11"
+        v_env["SDL_VIDEODRIVER"] = "x11"
+        v_env["NO_AT_BRIDGE"] = "1"
+        if dbus_address:
+            v_env["DBUS_SESSION_BUS_ADDRESS"] = dbus_address
+        if xauth:
+            v_env["XAUTHORITY"] = xauth
+        else:
+            v_env.pop("XAUTHORITY", None)
+        return v_env
+
+    def _grant_local_xhost(self, v_env: dict, search_path: str):
+        xhost_bin = shutil.which("xhost", path=search_path)
+        if not xhost_bin:
+            return
+        user = v_env.get("USER") or ""
+        if not user:
+            try:
+                import pwd
+                user = pwd.getpwuid(os.getuid()).pw_name
+            except Exception:
+                user = ""
+        granted = False
+        if user:
+            try:
+                proc = subprocess.run(
+                    [xhost_bin, f"+SI:localuser:{user}"],
+                    env=v_env,
+                    capture_output=True,
+                    timeout=2,
+                )
+                granted = (proc.returncode == 0)
+            except Exception:
+                granted = False
+        if not granted:
+            try:
+                subprocess.run([xhost_bin, "+local:"], env=v_env, capture_output=True, timeout=2)
+            except Exception:
+                pass
+
+    def _write_openbox_config(self, search_path: str):
+        self._ensure_cache_dir()
+        menu_path = os.path.join(self.cache_dir, "openbox-menu.xml")
+        rc_path = os.path.join(self.cache_dir, "openbox-rc.xml")
+
+        def first_cmd(candidates):
+            for parts in candidates:
+                exe = shutil.which(parts[0], path=search_path)
+                if exe:
+                    return " ".join(shlex.quote(p) for p in ([exe] + parts[1:]))
+            return None
+
+        term_cmd = first_cmd([
+            ["xfce4-terminal", "--disable-server"],
+            ["xterm", "-fa", "Monospace", "-fs", "11", "-bg", "#0F172A", "-fg", "#E2E8F0"],
+            ["lxterminal"],
+            ["mate-terminal", "--disable-factory"],
+            ["gnome-terminal"],
+            ["kgx"],
+            ["ptyxis", "--standalone"],
+            ["x-terminal-emulator"],
+        ])
+        browser_cmd = first_cmd([
+            ["firefox"],
+            ["chromium"],
+            ["chromium-browser"],
+            ["google-chrome"],
+            ["brave-browser"],
+            ["epiphany"],
+        ])
+        files_cmd = first_cmd([
+            ["nautilus"],
+            ["thunar"],
+            ["pcmanfm"],
+            ["dolphin"],
+            ["nemo"],
+            ["caja"],
+        ])
+        editor_cmd = first_cmd([
+            ["gnome-text-editor"],
+            ["gedit"],
+            ["mousepad"],
+            ["kate"],
+            ["code"],
+            ["xed"],
+        ])
+
+        def xml_escape(s: str) -> str:
+            return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+        items_xml = []
+        for label, cmd in (
+            ("Terminal", term_cmd),
+            ("Web Browser", browser_cmd),
+            ("File Manager", files_cmd),
+            ("Text Editor", editor_cmd),
+        ):
+            if cmd:
+                items_xml.append(
+                    f'    <item label="{xml_escape(label)}">'
+                    f'<action name="Execute"><command>{xml_escape(cmd)}</command></action>'
+                    f'</item>'
+                )
+        items_xml.append('    <separator />')
+        items_xml.append('    <item label="Reconfigure Openbox"><action name="Reconfigure" /></item>')
+
+        menu_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<openbox_menu xmlns="http://openbox.org/3.4/menu">\n'
+            '  <menu id="root-menu" label="Sherman St Virtual Desktop">\n'
+            + "\n".join(items_xml) + "\n"
+            '  </menu>\n'
+            '</openbox_menu>\n'
+        )
+        try:
+            with open(menu_path, "w", encoding="utf-8") as fh:
+                fh.write(menu_xml)
+        except OSError:
+            return None
+
+        system_rc = "/etc/xdg/openbox/rc.xml"
+        try:
+            if os.path.isfile(system_rc):
+                with open(system_rc, "r", encoding="utf-8", errors="replace") as fh:
+                    rc_content = fh.read()
+                file_tag = f"  <file>{xml_escape(menu_path)}</file>\n"
+                if "<menu>" in rc_content:
+                    rc_content = rc_content.replace("<menu>", f"<menu>\n{file_tag}", 1)
+                with open(rc_path, "w", encoding="utf-8") as fh:
+                    fh.write(rc_content)
+                return rc_path
+        except OSError:
+            pass
+        return None
+
+    def _start_isolated_dbus(self, base_env: dict, search_path: str):
+        dbus_bin = shutil.which("dbus-daemon", path=search_path)
+        if not dbus_bin:
+            return None, None
+        try:
+            r_addr, w_addr = os.pipe()
+            r_pid, w_pid = os.pipe()
+            try:
+                proc = subprocess.Popen(
+                    [dbus_bin, "--session", "--fork", f"--print-address={w_addr}", f"--print-pid={w_pid}"],
+                    env=base_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    pass_fds=(w_addr, w_pid),
+                    start_new_session=True,
+                )
+                os.close(w_addr)
+                os.close(w_pid)
+                w_addr = w_pid = -1
+                proc.wait(timeout=4)
+                addr_text = os.read(r_addr, 4096).decode("utf-8", errors="replace").strip()
+                pid_text = os.read(r_pid, 128).decode("utf-8", errors="replace").strip()
+            finally:
+                for fd in (r_addr, w_addr, r_pid, w_pid):
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+            if addr_text and pid_text.isdigit():
+                return addr_text, int(pid_text)
+        except Exception:
+            pass
+        return None, None
+
+    def _has_visible_x11_window(self, v_env: dict, search_path: str) -> bool:
+        xdotool = shutil.which("xdotool", path=search_path)
+        if xdotool:
+            try:
+                chk = subprocess.run([xdotool, "search", "--onlyvisible", "--name", "."], env=v_env, capture_output=True, text=True, timeout=2)
+                if chk.returncode == 0 and chk.stdout.strip():
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def ensure_virtual(self, width: int = 1440, height: int = 900) -> tuple:
+        width = max(800, min(3840, int(width or 1440)))
+        height = max(600, min(2160, int(height or 900)))
+        live = self.load_live_state()
+        if live is not None:
+            if int(live.get("version") or 1) >= self.CURRENT_VERSION:
+                return live, None
+            self.stop_virtual()
+        base_env = ensure_standard_path(os.environ.copy())
+        search_path = base_env.get("PATH") or DEFAULT_PATH
+        xvfb_bin = shutil.which("Xvfb", path=search_path)
+        if not xvfb_bin:
+            return None, "VIRTUAL_DESKTOP_TOOLS_MISSING: Xvfb is not installed on the remote host."
+
+        self._ensure_cache_dir()
+        chosen_num = None
+        for n in range(99, 79, -1):
+            if not os.path.exists(f"/tmp/.X11-unix/X{n}") and not os.path.exists(f"/tmp/.X{n}-lock"):
+                chosen_num = n
+                break
+        if chosen_num is None:
+            return None, "VIRTUAL_DESKTOP_FAILED: No free X11 display number (:80-:99) available."
+
+        disp = f":{chosen_num}"
+        xauth_bin = shutil.which("xauth", path=search_path)
+        xhost_bin = shutil.which("xhost", path=search_path)
+        xvfb_cmd = [xvfb_bin, disp, "-screen", "0", f"{width}x{height}x24", "-nolisten", "tcp"]
+        used_xauth = None
+        if xauth_bin and xhost_bin:
+            try:
+                if os.path.exists(self.xauth_path):
+                    os.unlink(self.xauth_path)
+                fd = os.open(self.xauth_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+                os.close(fd)
+                cookie = os.urandom(16).hex()
+                subprocess.run([xauth_bin, "-f", self.xauth_path, "add", disp, ".", cookie], env=base_env, capture_output=True, timeout=5)
+                os.chmod(self.xauth_path, 0o600)
+                xvfb_cmd.extend(["-auth", self.xauth_path])
+                used_xauth = self.xauth_path
+            except Exception:
+                used_xauth = None
+
+        try:
+            x_proc = subprocess.Popen(
+                xvfb_cmd,
+                env=base_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return None, f"VIRTUAL_DESKTOP_FAILED: Could not start Xvfb: {exc}"
+
+        sock_path = f"/tmp/.X11-unix/X{chosen_num}"
+        ready = False
+        for _ in range(30):
+            if x_proc.poll() is not None:
+                return None, f"VIRTUAL_DESKTOP_FAILED: Xvfb exited immediately (code {x_proc.returncode})."
+            if os.path.exists(sock_path):
+                ready = True
+                break
+            time.sleep(0.1)
+        if not ready:
+            try:
+                x_proc.terminate()
+            except Exception:
+                pass
+            return None, "VIRTUAL_DESKTOP_FAILED: Timed out waiting for Xvfb display socket."
+
+        dbus_address, dbus_pid = self._start_isolated_dbus(base_env, search_path)
+        v_env = self._isolated_virtual_env(base_env, disp, used_xauth, dbus_address)
+
+        xdpyinfo = shutil.which("xdpyinfo", path=search_path)
+        if xdpyinfo:
+            for _ in range(15):
+                try:
+                    chk = subprocess.run([xdpyinfo], env=v_env, capture_output=True, timeout=1)
+                    if chk.returncode == 0:
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.1)
+        else:
+            time.sleep(0.25)
+
+        self._grant_local_xhost(v_env, search_path)
+
+        wm_pid = None
+        for wm_name in ("openbox", "fluxbox", "xfwm4", "metacity", "icewm"):
+            wm_bin = shutil.which(wm_name, path=search_path)
+            if wm_bin:
+                wm_cmd = [wm_bin]
+                if wm_name == "openbox":
+                    rc_path = self._write_openbox_config(search_path)
+                    if rc_path:
+                        wm_cmd = [wm_bin, "--config-file", rc_path]
+                try:
+                    wm_proc = subprocess.Popen(
+                        wm_cmd,
+                        env=v_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    wm_pid = wm_proc.pid
+                    break
+                except OSError:
+                    continue
+
+        xsetroot = shutil.which("xsetroot", path=search_path)
+        if xsetroot:
+            try:
+                subprocess.run([xsetroot, "-solid", "#1E293B"], env=v_env, capture_output=True, timeout=2)
+            except Exception:
+                pass
+        else:
+            hsetroot = shutil.which("hsetroot", path=search_path)
+            if hsetroot:
+                try:
+                    subprocess.run([hsetroot, "-solid", "#1E293B"], env=v_env, capture_output=True, timeout=2)
+                except Exception:
+                    pass
+
+        xset = shutil.which("xset", path=search_path)
+        if xset:
+            try:
+                subprocess.run([xset, "s", "off", "-dpms", "s", "noblank"], env=v_env, capture_output=True, timeout=2)
+            except Exception:
+                pass
+
+        extra_pids = []
+        if dbus_pid:
+            extra_pids.append(dbus_pid)
+
+        for panel_name in ("tint2", "lxpanel", "fbpanel"):
+            panel_bin = shutil.which(panel_name, path=search_path)
+            if panel_bin:
+                try:
+                    p_proc = subprocess.Popen(
+                        [panel_bin],
+                        env=v_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    extra_pids.append(p_proc.pid)
+                    break
+                except OSError:
+                    continue
+
+        term_candidates = [
+            ("xfce4-terminal", ["--disable-server"]),
+            ("xterm", ["-fa", "Monospace", "-fs", "11", "-bg", "#0F172A", "-fg", "#E2E8F0"]),
+            ("lxterminal", []),
+            ("konsole", []),
+            ("kitty", []),
+            ("alacritty", []),
+            ("mate-terminal", ["--disable-factory"]),
+            ("gnome-terminal", []),
+            ("kgx", []),
+            ("ptyxis", ["--standalone"]),
+            ("x-terminal-emulator", []),
+        ]
+        launched_visible = False
+        for term_name, term_args in term_candidates:
+            term_bin = shutil.which(term_name, path=search_path)
+            if term_bin:
+                try:
+                    t_proc = subprocess.Popen(
+                        [term_bin] + term_args,
+                        env=v_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    time.sleep(0.35)
+                    rc = t_proc.poll()
+                    if rc is None:
+                        extra_pids.append(t_proc.pid)
+                        launched_visible = True
+                        break
+                    if rc == 0 and self._has_visible_x11_window(v_env, search_path):
+                        launched_visible = True
+                        break
+                except OSError:
+                    continue
+
+        if not launched_visible:
+            py_bin = sys.executable or shutil.which("python3", path=search_path)
+            if py_bin:
+                launcher_code = (
+                    "import os, shutil, subprocess, tkinter as tk\n"
+                    "root = tk.Tk()\n"
+                    "root.title('Sherman St Virtual Desktop')\n"
+                    "root.configure(bg='#0F172A')\n"
+                    "root.geometry('520x210+60+60')\n"
+                    "tk.Label(root, text='Sherman St · Isolated Virtual Linux Desktop', bg='#0F172A', fg='#38BDF8', font=('DejaVu Sans', 13, 'bold')).pack(pady=(18, 6))\n"
+                    "tk.Label(root, text='Right-click anywhere on the desktop for the Openbox menu, or launch an app below.', bg='#0F172A', fg='#94A3B8', font=('DejaVu Sans', 10)).pack(pady=(0, 14))\n"
+                    "bar = tk.Frame(root, bg='#0F172A'); bar.pack(pady=6)\n"
+                    "def run_first(cmds):\n"
+                    "    for c in cmds:\n"
+                    "        b = shutil.which(c[0])\n"
+                    "        if b:\n"
+                    "            subprocess.Popen([b] + c[1:], start_new_session=True)\n"
+                    "            return\n"
+                    "for label, cmds in [('Terminal', [['xfce4-terminal','--disable-server'],['xterm'],['gnome-terminal'],['kgx'],['ptyxis','--standalone'],['x-terminal-emulator']]), ('Files', [['nautilus'],['thunar'],['pcmanfm'],['dolphin']]), ('Browser', [['firefox'],['chromium'],['google-chrome']])]:\n"
+                    "    tk.Button(bar, text=label, bg='#1E293B', fg='#E2E8F0', activebackground='#334155', activeforeground='#FFFFFF', relief='flat', padx=14, pady=6, command=lambda c=cmds: run_first(c)).pack(side='left', padx=6)\n"
+                    "root.mainloop()\n"
+                )
+                try:
+                    tk_proc = subprocess.Popen(
+                        [py_bin, "-c", launcher_code],
+                        env=v_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    time.sleep(0.3)
+                    if tk_proc.poll() is None:
+                        extra_pids.append(tk_proc.pid)
+                except OSError:
+                    pass
+
+        state_obj = {
+            "version": self.CURRENT_VERSION,
+            "backend": "virtual_x11",
+            "display": disp,
+            "xauthority": used_xauth,
+            "dbus_address": dbus_address,
+            "width": width,
+            "height": height,
+            "x_pid": x_proc.pid,
+            "wm_pid": wm_pid,
+            "extra_pids": extra_pids,
+        }
+        try:
+            fd = os.open(self.state_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(state_obj, fh)
+        except OSError:
+            pass
+
+        return {
+            "env": v_env,
+            "display": disp,
+            "width": width,
+            "height": height,
+            "backend": "virtual_x11",
+            "x_pid": x_proc.pid,
+            "wm_pid": wm_pid,
+        }, None
+
+    def stop_virtual(self) -> bool:
+        try:
+            with open(self.state_path, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+        except (OSError, ValueError):
+            st = None
+        stopped = False
+        if isinstance(st, dict):
+            pids = []
+            for p in (st.get("extra_pids") or []):
+                if isinstance(p, int):
+                    pids.append(p)
+            for key in ("wm_pid", "x_pid"):
+                pid = st.get(key)
+                if isinstance(pid, int):
+                    pids.append(pid)
+            for pid in pids:
+                if self._pid_alive(pid):
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                        stopped = True
+                    except OSError:
+                        pass
+            if stopped:
+                time.sleep(0.3)
+                for pid in pids:
+                    if self._pid_alive(pid):
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+        for p in (self.state_path, self.xauth_path, self.legacy_xauth_path):
+            try:
+                if os.path.exists(p):
+                    os.unlink(p)
+            except OSError:
+                pass
+        return stopped
+
+
+VIRTUAL_DISPLAY_MANAGER = VirtualDisplayManager()
+
+_DISPLAY_CONTEXT_CACHE = {"ts": 0.0, "mode": None, "ctx": None}
+_DISPLAY_CONTEXT_LOCK = threading.Lock()
+_DISPLAY_CONTEXT_TTL_SEC = 3.0
+
+
+def invalidate_display_context_cache():
+    with _DISPLAY_CONTEXT_LOCK:
+        _DISPLAY_CONTEXT_CACHE["ts"] = 0.0
+        _DISPLAY_CONTEXT_CACHE["mode"] = None
+        _DISPLAY_CONTEXT_CACHE["ctx"] = None
+
+
+def _copy_display_context(ctx: dict) -> dict:
+    out = dict(ctx)
+    if isinstance(ctx.get("env"), dict):
+        out["env"] = dict(ctx["env"])
+    return out
+
+
+def resolve_display_context(preferred_mode: str = "existing", force_refresh: bool = False) -> dict:
+    now = time.monotonic()
+    if not force_refresh:
+        with _DISPLAY_CONTEXT_LOCK:
+            cached = _DISPLAY_CONTEXT_CACHE["ctx"]
+            if (
+                cached is not None
+                and _DISPLAY_CONTEXT_CACHE["mode"] == preferred_mode
+                and (now - _DISPLAY_CONTEXT_CACHE["ts"]) < _DISPLAY_CONTEXT_TTL_SEC
+            ):
+                return _copy_display_context(cached)
+    ctx = _resolve_display_context_uncached(preferred_mode)
+    with _DISPLAY_CONTEXT_LOCK:
+        _DISPLAY_CONTEXT_CACHE["ts"] = time.monotonic()
+        _DISPLAY_CONTEXT_CACHE["mode"] = preferred_mode
+        _DISPLAY_CONTEXT_CACHE["ctx"] = _copy_display_context(ctx)
+    return ctx
+
+
+def _resolve_display_context_uncached(preferred_mode: str = "existing") -> dict:
+    base_env = ensure_standard_path(os.environ.copy())
+    v_avail = VIRTUAL_DISPLAY_MANAGER.is_available(base_env)
+    if preferred_mode == "virtual":
+        live = VIRTUAL_DISPLAY_MANAGER.load_live_state()
+        if live is not None:
+            return {
+                "env": live["env"],
+                "width": live["width"],
+                "height": live["height"],
+                "has_display": True,
+                "display_backend": live["backend"],
+                "display_state": "active",
+                "display_state_detail": None,
+                "active_desktop_mode": "virtual",
+                "virtual_desktop_available": True,
+            }
+
+    wl = discover_wayland_session(base_env)
+    if wl is not None:
+        w_env, ww, wh, w_backend = wl
+        if w_backend == "wayland_portal":
+            if WAYLAND_PORTAL_SESSION.is_active:
+                pw, ph = WAYLAND_PORTAL_SESSION.logical_size
+                return {
+                    "env": w_env,
+                    "width": pw or ww,
+                    "height": ph or wh,
+                    "has_display": True,
+                    "display_backend": "wayland_portal",
+                    "display_state": "active",
+                    "display_state_detail": "Wayland RemoteDesktop + PipeWire portal session active.",
+                    "active_desktop_mode": "existing",
+                    "virtual_desktop_available": v_avail,
+                }
+            if has_uinput_access() and has_kmsgrab_access(w_env):
+                return {
+                    "env": w_env,
+                    "width": ww,
+                    "height": wh,
+                    "has_display": True,
+                    "display_backend": "wayland_portal",
+                    "display_state": "active",
+                    "display_state_detail": "Unattended Wayland active (DRM/KMS kmsgrab + /dev/uinput).",
+                    "active_desktop_mode": "existing",
+                    "virtual_desktop_available": v_avail,
+                }
+            has_saved_token = WAYLAND_PORTAL_SESSION.has_saved_restore_token()
+            detail_msg = (
+                "Saved Wayland portal restore token found. Click 'Connect Wayland Portal' to resume silently, or 'Setup Unattended Wayland' for login-screen access."
+                if has_saved_token
+                else "Wayland desktop detected. Click 'Connect Wayland Portal' for native GNOME/KDE ScreenCast + RemoteDesktop (one-time consent), 'Setup Unattended Wayland' for /dev/uinput + KMS, or switch to Virtual Desktop."
+            )
+            return {
+                "env": w_env,
+                "width": ww,
+                "height": wh,
+                "has_display": True,
+                "display_backend": "wayland_portal",
+                "display_state": "portal_consent_required",
+                "display_state_detail": detail_msg,
+                "active_desktop_mode": "existing",
+                "virtual_desktop_available": v_avail,
+            }
+        return {
+            "env": w_env,
+            "width": ww,
+            "height": wh,
+            "has_display": True,
+            "display_backend": "wayland_wlroots",
+            "display_state": "active",
+            "display_state_detail": None,
+            "active_desktop_mode": "existing",
+            "virtual_desktop_available": v_avail,
+        }
+
+    env, w, h, has_x11, auth_ok, auth_err = gui_environment_and_geometry_detailed()
+    if has_x11:
+        if not auth_ok:
+            disp_label = env.get("DISPLAY") or ":0"
+            err_snip = (auth_err or "no readable Xauthority cookie").strip()[:160]
+            state = "locked_or_blanked"
+            is_greeter = False
+            disp_num_str = disp_label.lstrip(":").split(".", 1)[0]
+            if disp_num_str.isdigit():
+                disp_num = int(disp_num_str)
+                sock_p = f"/tmp/.X11-unix/X{disp_num}"
+                try:
+                    my_uid = os.getuid() if hasattr(os, "getuid") else None
+                    sock_uid = os.stat(sock_p).st_uid if os.path.exists(sock_p) else None
+                    if disp_num >= 1024 or (my_uid is not None and sock_uid is not None and sock_uid != my_uid):
+                        is_greeter = True
+                except OSError:
+                    if disp_num >= 1024:
+                        is_greeter = True
+            if is_greeter:
+                detail = (
+                    f"Login screen (GDM greeter on DISPLAY={disp_label}) is active with no logged-in user desktop session yet. "
+                    f"Log in on the host's local console (or enable AutomaticLogin in /etc/gdm3/custom.conf), or switch to Virtual Desktop."
+                )
+            else:
+                detail = f"X11 authentication rejected for DISPLAY={disp_label} ({err_snip}). Switch to Virtual Desktop for an isolated session, or unlock/grant local X11 access."
+        else:
+            state, detail = inspect_x11_display_health(env)
+        return {
+            "env": env,
+            "width": w,
+            "height": h,
+            "has_display": True,
+            "display_backend": "x11",
+            "display_state": state,
+            "display_state_detail": detail,
+            "active_desktop_mode": "existing",
+            "virtual_desktop_available": v_avail,
+        }
+
+    return {
+        "env": base_env,
+        "width": 0,
+        "height": 0,
+        "has_display": False,
+        "display_backend": "none",
+        "display_state": "headless",
+        "display_state_detail": "No graphical X11 or Wayland display detected. Start a Virtual Linux Desktop or use Terminal/Files mode.",
+        "active_desktop_mode": "existing",
+        "virtual_desktop_available": v_avail,
+    }
 
 
 def make_result(request_id: str, ok: bool = True, text=None, error=None, image_b64=None, image_mime=None, metadata=None) -> dict:
@@ -409,21 +1625,28 @@ class PinnedRootError(Exception):
 
 def validate_relative_components(rel_path: str, allow_root_dot: bool = False) -> list:
     if not isinstance(rel_path, str) or "\x00" in rel_path:
-        raise PinnedRootError("Path contains null byte or non-string.")
+        raise PinnedRootError("INVALID_ARGUMENT: Path contains null byte or non-string.")
     trimmed = rel_path
     if trimmed == "" or trimmed == ".":
         if allow_root_dot:
             return []
-        raise PinnedRootError("Relative path cannot be empty.")
+        raise PinnedRootError("INVALID_ARGUMENT: Relative path cannot be empty.")
     if trimmed.startswith("/"):
-        raise PinnedRootError("Absolute paths are forbidden inside pinned root.")
+        raise PinnedRootError("PATH_TRAVERSAL_BLOCKED: Absolute paths are forbidden inside pinned root.")
     parts = trimmed.split("/")
     out = []
     for part in parts:
         if part in ("", ".", ".."):
-            raise PinnedRootError(f"Invalid path traversal component '{part}'.")
+            raise PinnedRootError(f"PATH_TRAVERSAL_BLOCKED: Invalid path traversal component '{part}'.")
         out.append(part)
     return out
+
+
+def _fsync_dir_fd(fd: int):
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
 
 
 class PinnedRootFS:
@@ -434,6 +1657,23 @@ class PinnedRootFS:
         self.root_path = real_root
         self.root_fd = os.open(real_root, flags)
         self.root_dev = os.fstat(self.root_fd).st_dev
+        self._cleanup_stale_tmp_files()
+
+    def _cleanup_stale_tmp_files(self, max_age_seconds: int = 3600):
+        cutoff = time.time() - max_age_seconds
+        try:
+            for dirpath, _, filenames in os.walk(self.root_path, followlinks=False):
+                for fname in filenames:
+                    if fname.startswith(".shermanst.tmp.") or fname.startswith(".shermanst.upload."):
+                        fpath = os.path.join(dirpath, fname)
+                        try:
+                            st = os.lstat(fpath)
+                            if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+                                os.unlink(fpath)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
 
     def close(self):
         if self.root_fd >= 0:
@@ -452,7 +1692,7 @@ class PinnedRootFS:
                     next_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
                 except FileNotFoundError:
                     if not create_missing:
-                        raise PinnedRootError(f"Directory '{comp}' not found inside pinned root.")
+                        raise PinnedRootError(f"PATH_NOT_FOUND: Directory '{comp}' not found inside pinned root.")
                     try:
                         os.mkdir(comp, mode=0o755, dir_fd=cur_fd)
                     except FileExistsError:
@@ -460,12 +1700,14 @@ class PinnedRootFS:
                     next_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
                 except OSError as exc:
                     if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
-                        raise PinnedRootError(f"Symlink or non-directory rejected at '{comp}'.")
-                    raise PinnedRootError(f"Unable to open '{comp}': {exc}")
+                        raise PinnedRootError(f"SYMLINK_BLOCKED: Symlink or non-directory rejected at '{comp}'.")
+                    if exc.errno in (errno.EACCES, errno.EPERM):
+                        raise PinnedRootError(f"PERMISSION_DENIED: Access denied opening '{comp}': {exc}")
+                    raise PinnedRootError(f"PATH_NOT_FOUND: Unable to open '{comp}': {exc}")
                 st = os.fstat(next_fd)
                 if not stat.S_ISDIR(st.st_mode) or st.st_dev != self.root_dev:
                     os.close(next_fd)
-                    raise PinnedRootError(f"Cross-device or non-directory escape rejected at '{comp}'.")
+                    raise PinnedRootError(f"SYMLINK_BLOCKED: Cross-device or non-directory escape rejected at '{comp}'.")
                 os.close(cur_fd)
                 cur_fd = next_fd
             return cur_fd
@@ -519,16 +1761,20 @@ class PinnedRootFS:
             try:
                 file_fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
             except OSError as exc:
-                if exc.errno == errno.ELOOP:
-                    raise PinnedRootError("Symbolic links cannot be read inside pinned root.")
-                raise PinnedRootError(f"Unable to open '{rel_path}': {exc}")
+                if exc.errno in (errno.ELOOP, errno.EMLINK):
+                    raise PinnedRootError("SYMLINK_BLOCKED: Symbolic links cannot be read inside pinned root.")
+                if exc.errno == errno.ENOENT:
+                    raise PinnedRootError(f"PATH_NOT_FOUND: File '{rel_path}' not found inside pinned root.")
+                if exc.errno in (errno.EACCES, errno.EPERM):
+                    raise PinnedRootError(f"PERMISSION_DENIED: Cannot read '{rel_path}': {exc}")
+                raise PinnedRootError(f"PATH_NOT_FOUND: Unable to open '{rel_path}': {exc}")
             st = os.fstat(file_fd)
             if not stat.S_ISREG(st.st_mode):
-                raise PinnedRootError("Target is not a regular file.")
+                raise PinnedRootError("INVALID_ARGUMENT: Target is not a regular file.")
             if st.st_dev != self.root_dev:
-                raise PinnedRootError("Cross-device file rejected.")
+                raise PinnedRootError("SYMLINK_BLOCKED: Cross-device file rejected.")
             if st.st_size > max_bytes:
-                raise PinnedRootError(f"File exceeds {max_bytes} byte limit.")
+                raise PinnedRootError(f"PAYLOAD_TOO_LARGE: File exceeds {max_bytes} byte limit.")
             raw = bytearray()
             while len(raw) <= max_bytes:
                 chunk = os.read(file_fd, 65536)
@@ -536,7 +1782,7 @@ class PinnedRootFS:
                     break
                 raw.extend(chunk)
             if len(raw) > max_bytes:
-                raise PinnedRootError(f"File exceeded {max_bytes} byte read bound.")
+                raise PinnedRootError(f"PAYLOAD_TOO_LARGE: File exceeded {max_bytes} byte read bound.")
             data = bytes(raw)
             digest = hashlib.sha256(data).hexdigest()
             return {
@@ -552,7 +1798,7 @@ class PinnedRootFS:
 
     def write_file_atomic(self, rel_path: str, data: bytes) -> dict:
         if len(data) > MAX_PAYLOAD_BYTES:
-            raise PinnedRootError("file.write exceeds 1 MiB limit.")
+            raise PinnedRootError("PAYLOAD_TOO_LARGE: file.write exceeds 1 MiB limit.")
         comps = validate_relative_components(rel_path, allow_root_dot=False)
         parent_fd = self._open_dir_chain(comps[:-1], create_missing=True)
         leaf = comps[-1]
@@ -562,15 +1808,20 @@ class PinnedRootFS:
             try:
                 existing_st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
                 if stat.S_ISLNK(existing_st.st_mode):
-                    raise PinnedRootError("Refused to overwrite a symbolic link.")
+                    raise PinnedRootError("SYMLINK_BLOCKED: Refused to overwrite a symbolic link.")
             except FileNotFoundError:
                 pass
-            tmp_fd = os.open(
-                tmp_name,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                0o600,
-                dir_fd=parent_fd,
-            )
+            try:
+                tmp_fd = os.open(
+                    tmp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=parent_fd,
+                )
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EPERM):
+                    raise PinnedRootError(f"PERMISSION_DENIED: Cannot write '{rel_path}': {exc}")
+                raise
             mv = memoryview(data)
             written = 0
             while written < len(data):
@@ -582,6 +1833,7 @@ class PinnedRootFS:
             os.close(tmp_fd)
             tmp_fd = -1
             os.replace(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            _fsync_dir_fd(parent_fd)
             return {
                 "path": "/".join(comps),
                 "bytes_written": len(data),
@@ -601,20 +1853,24 @@ class PinnedRootFS:
     def move_to_trash(self, rel_path: str) -> dict:
         comps = validate_relative_components(rel_path, allow_root_dot=False)
         if comps[0] == ".shermanst-trash":
-            raise PinnedRootError("Items already in .shermanst-trash cannot be trashed again.")
+            raise PinnedRootError("INVALID_ARGUMENT: Items already in .shermanst-trash cannot be trashed again.")
         parent_fd = self._open_dir_chain(comps[:-1], create_missing=False)
         leaf = comps[-1]
         trash_fd = -1
         try:
             st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
             if st.st_dev != self.root_dev:
-                raise PinnedRootError("Cross-device item rejected.")
+                raise PinnedRootError("SYMLINK_BLOCKED: Cross-device item rejected.")
             trash_fd = self._open_dir_chain([".shermanst-trash"], create_missing=True)
             stamp = f"{int(time.time())}-{os.getpid()}-{leaf}"
             os.replace(leaf, stamp, src_dir_fd=parent_fd, dst_dir_fd=trash_fd)
+            _fsync_dir_fd(parent_fd)
+            _fsync_dir_fd(trash_fd)
             return {"trashed_path": "/".join(comps), "trash_entry": f".shermanst-trash/{stamp}"}
         except FileNotFoundError:
-            raise PinnedRootError(f"Path '{rel_path}' not found inside pinned root.")
+            raise PinnedRootError(f"PATH_NOT_FOUND: Path '{rel_path}' not found inside pinned root.")
+        except PermissionError as exc:
+            raise PinnedRootError(f"PERMISSION_DENIED: Cannot move '{rel_path}' to trash: {exc}")
         finally:
             if trash_fd >= 0:
                 os.close(trash_fd)
@@ -628,7 +1884,7 @@ class PinnedRootFS:
             existing_st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
             if stat.S_ISLNK(existing_st.st_mode):
                 os.close(parent_fd)
-                raise PinnedRootError("Refused to overwrite a symbolic link.")
+                raise PinnedRootError("SYMLINK_BLOCKED: Refused to overwrite a symbolic link.")
         except FileNotFoundError:
             pass
         tmp_name = f".shermanst.upload.{os.getpid()}.{time.monotonic_ns()}"
@@ -653,12 +1909,18 @@ class PinnedRootFS:
             file_fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
             st = os.fstat(file_fd)
             if not stat.S_ISREG(st.st_mode) or st.st_dev != self.root_dev:
-                raise PinnedRootError("Download target must be a regular file inside pinned root.")
+                raise PinnedRootError("INVALID_ARGUMENT: Download target must be a regular file inside pinned root.")
             return file_fd, int(st.st_size), "/".join(comps)
         except OSError as exc:
             if file_fd >= 0:
                 os.close(file_fd)
-            raise PinnedRootError(f"Unable to open '{rel_path}' for bridge pull: {exc}")
+            if exc.errno in (errno.ELOOP, errno.EMLINK):
+                raise PinnedRootError(f"SYMLINK_BLOCKED: Symbolic links cannot be pulled inside pinned root.")
+            if exc.errno == errno.ENOENT:
+                raise PinnedRootError(f"PATH_NOT_FOUND: File '{rel_path}' not found inside pinned root.")
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                raise PinnedRootError(f"PERMISSION_DENIED: Cannot open '{rel_path}' for bridge pull: {exc}")
+            raise PinnedRootError(f"PATH_NOT_FOUND: Unable to open '{rel_path}' for bridge pull: {exc}")
         finally:
             os.close(parent_fd)
 
@@ -710,6 +1972,7 @@ class UploadTransfer:
             os.close(self.tmp_fd)
             self.tmp_fd = -1
             os.replace(self.tmp_name, self.leaf, src_dir_fd=self.parent_fd, dst_dir_fd=self.parent_fd)
+            _fsync_dir_fd(self.parent_fd)
             os.close(self.parent_fd)
             self.parent_fd = -1
             return True, actual_sha, None
@@ -721,7 +1984,7 @@ class UploadTransfer:
 # MARK: - Telemetry & Target App Inspection
 
 
-def read_telemetry_snapshot(pinned_fs: PinnedRootFS, cwd: str) -> dict:
+def read_telemetry_snapshot(pinned_fs: PinnedRootFS, cwd: str, preferred_mode: str = "existing") -> dict:
     load_1m = 0.0
     try:
         load_1m = float(os.getloadavg()[0])
@@ -763,8 +2026,8 @@ def read_telemetry_snapshot(pinned_fs: PinnedRootFS, cwd: str) -> dict:
     except OSError:
         pass
 
-    _, width, height, has_display = gui_environment_and_geometry()
-    return {
+    ctx = resolve_display_context(preferred_mode)
+    out = {
         "os": read_os_pretty_name(),
         "arch": platform.machine(),
         "hostname": socket.gethostname(),
@@ -777,10 +2040,17 @@ def read_telemetry_snapshot(pinned_fs: PinnedRootFS, cwd: str) -> dict:
         "disk_total_bytes": disk_total,
         "disk_free_bytes": disk_free,
         "uptime_seconds": round(uptime_sec, 1),
-        "has_display": has_display,
-        "logical_width": width,
-        "logical_height": height,
+        "has_display": ctx["has_display"],
+        "logical_width": ctx["width"],
+        "logical_height": ctx["height"],
+        "display_backend": ctx["display_backend"],
+        "display_state": ctx["display_state"],
+        "active_desktop_mode": ctx["active_desktop_mode"],
+        "virtual_desktop_available": ctx["virtual_desktop_available"],
     }
+    if ctx["display_state_detail"]:
+        out["display_state_detail"] = ctx["display_state_detail"]
+    return out
 
 
 def inspect_x11_target(env: dict, x=None, y=None) -> dict:
@@ -885,6 +2155,1036 @@ def map_linux_key(key: str) -> str:
     return mapping.get(lower, key.strip())
 
 
+# MARK: - Phase 1 & 2 Engines (Fast XTest, /dev/uinput, Wayland Portal, Live Video Streamer)
+
+
+class FastX11Input:
+    """Persistent in-process X11 XTest input engine via ctypes (sub-5ms latency)."""
+
+    SHIFT_CHARS = {
+        "!": "exclam", "@": "at", "#": "numbersign", "$": "dollar", "%": "percent",
+        "^": "asciicircum", "&": "ampersand", "*": "asterisk", "(": "parenleft",
+        ")": "parenright", "_": "underscore", "+": "plus", "{": "braceleft",
+        "}": "braceright", "|": "bar", ":": "colon", "\"": "quotedbl",
+        "<": "less", ">": "greater", "?": "question", "~": "asciitilde",
+    }
+    UNSHIFT_CHARS = {
+        " ": "space", "-": "minus", "=": "equal", "[": "bracketleft",
+        "]": "bracketright", "\\": "backslash", ";": "semicolon", "'": "apostrophe",
+        ",": "comma", ".": "period", "/": "slash", "`": "grave", "\t": "Tab",
+        "\n": "Return",
+    }
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._libs_loaded = False
+        self._libs_ok = False
+        self._x11 = None
+        self._xtst = None
+        self._dpy = None
+        self._dpy_key = None
+
+    def _ensure_libs(self) -> bool:
+        if self._libs_loaded:
+            return self._libs_ok
+        self._libs_loaded = True
+        try:
+            x11 = ctypes.CDLL("libX11.so.6")
+            xtst = ctypes.CDLL("libXtst.so.6")
+            x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            x11.XOpenDisplay.restype = ctypes.c_void_p
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            x11.XCloseDisplay.restype = ctypes.c_int
+            x11.XFlush.argtypes = [ctypes.c_void_p]
+            x11.XFlush.restype = ctypes.c_int
+            x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
+            x11.XStringToKeysym.restype = ctypes.c_ulong
+            x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+            x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+            xtst.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
+            xtst.XTestFakeMotionEvent.restype = ctypes.c_int
+            xtst.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+            xtst.XTestFakeButtonEvent.restype = ctypes.c_int
+            xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+            xtst.XTestFakeKeyEvent.restype = ctypes.c_int
+            self._x11 = x11
+            self._xtst = xtst
+            self._libs_ok = True
+        except Exception:
+            self._libs_ok = False
+        return self._libs_ok
+
+    def is_library_available(self) -> bool:
+        with self._lock:
+            return self._ensure_libs()
+
+    def _get_display(self, env: dict):
+        if not self._ensure_libs():
+            return None
+        disp = (env.get("DISPLAY") or "").strip()
+        xauth = (env.get("XAUTHORITY") or "").strip()
+        if not disp:
+            return None
+        key = (disp, xauth)
+        if self._dpy and self._dpy_key == key:
+            return self._dpy
+        if self._dpy:
+            try:
+                self._x11.XCloseDisplay(self._dpy)
+            except Exception:
+                pass
+            self._dpy = None
+            self._dpy_key = None
+        prev_xauth = os.environ.get("XAUTHORITY")
+        try:
+            if xauth:
+                os.environ["XAUTHORITY"] = xauth
+            elif "XAUTHORITY" in os.environ:
+                del os.environ["XAUTHORITY"]
+            dpy = self._x11.XOpenDisplay(disp.encode("utf-8"))
+        finally:
+            if prev_xauth is not None:
+                os.environ["XAUTHORITY"] = prev_xauth
+            elif "XAUTHORITY" in os.environ:
+                del os.environ["XAUTHORITY"]
+        if not dpy:
+            return None
+        self._dpy = dpy
+        self._dpy_key = key
+        return dpy
+
+    def close(self):
+        with self._lock:
+            if self._dpy and self._x11:
+                try:
+                    self._x11.XCloseDisplay(self._dpy)
+                except Exception:
+                    pass
+            self._dpy = None
+            self._dpy_key = None
+
+    def click(self, env: dict, x: int, y: int, button: str) -> bool:
+        with self._lock:
+            dpy = self._get_display(env)
+            if not dpy:
+                return False
+            btn = 3 if button == "right" else (2 if button == "middle" else 1)
+            reps = 2 if button == "double" else 1
+            self._xtst.XTestFakeMotionEvent(dpy, -1, int(x), int(y), 0)
+            for idx in range(reps):
+                self._xtst.XTestFakeButtonEvent(dpy, btn, 1, 0)
+                self._xtst.XTestFakeButtonEvent(dpy, btn, 0, 0)
+                self._x11.XFlush(dpy)
+                if idx + 1 < reps:
+                    time.sleep(0.045)
+            return True
+
+    def drag(self, env: dict, sx: int, sy: int, ex: int, ey: int, button: str) -> bool:
+        with self._lock:
+            dpy = self._get_display(env)
+            if not dpy:
+                return False
+            btn = 3 if button == "right" else (2 if button == "middle" else 1)
+            self._xtst.XTestFakeMotionEvent(dpy, -1, int(sx), int(sy), 0)
+            self._x11.XFlush(dpy)
+            time.sleep(0.015)
+            self._xtst.XTestFakeButtonEvent(dpy, btn, 1, 0)
+            self._x11.XFlush(dpy)
+            time.sleep(0.03)
+            steps = 8
+            for step in range(1, steps + 1):
+                mx = int(round(sx + (ex - sx) * (step / steps)))
+                my = int(round(sy + (ey - sy) * (step / steps)))
+                self._xtst.XTestFakeMotionEvent(dpy, -1, mx, my, 0)
+                self._x11.XFlush(dpy)
+                time.sleep(0.012)
+            time.sleep(0.02)
+            self._xtst.XTestFakeButtonEvent(dpy, btn, 0, 0)
+            self._x11.XFlush(dpy)
+            return True
+
+    def scroll(self, env: dict, x: int, y: int, dx: int, dy: int) -> bool:
+        with self._lock:
+            dpy = self._get_display(env)
+            if not dpy:
+                return False
+            self._xtst.XTestFakeMotionEvent(dpy, -1, int(x), int(y), 0)
+            if dy != 0:
+                btn = 4 if dy > 0 else 5
+                for _ in range(max(1, min(20, abs(dy)))):
+                    self._xtst.XTestFakeButtonEvent(dpy, btn, 1, 0)
+                    self._xtst.XTestFakeButtonEvent(dpy, btn, 0, 0)
+            if dx != 0:
+                btn = 6 if dx < 0 else 7
+                for _ in range(max(1, min(20, abs(dx)))):
+                    self._xtst.XTestFakeButtonEvent(dpy, btn, 1, 0)
+                    self._xtst.XTestFakeButtonEvent(dpy, btn, 0, 0)
+            self._x11.XFlush(dpy)
+            return True
+
+    def hotkey(self, env: dict, keys: list) -> bool:
+        with self._lock:
+            dpy = self._get_display(env)
+            if not dpy:
+                return False
+            keycodes = []
+            for k in keys:
+                mapped = map_linux_key(str(k))
+                ks = self._x11.XStringToKeysym(mapped.encode("utf-8"))
+                if not ks:
+                    return False
+                kc = self._x11.XKeysymToKeycode(dpy, ks)
+                if not kc:
+                    return False
+                keycodes.append(kc)
+            for kc in keycodes:
+                self._xtst.XTestFakeKeyEvent(dpy, kc, 1, 0)
+            for kc in reversed(keycodes):
+                self._xtst.XTestFakeKeyEvent(dpy, kc, 0, 0)
+            self._x11.XFlush(dpy)
+            return True
+
+    def type_text(self, env: dict, text: str, press_enter: bool) -> bool:
+        if any(ord(ch) > 127 for ch in text):
+            return False
+        with self._lock:
+            dpy = self._get_display(env)
+            if not dpy:
+                return False
+            shift_ks = self._x11.XStringToKeysym(b"Shift_L")
+            shift_kc = self._x11.XKeysymToKeycode(dpy, shift_ks) if shift_ks else 0
+            seq = []
+            for ch in text:
+                needs_shift = False
+                if ch in self.SHIFT_CHARS:
+                    ks_name = self.SHIFT_CHARS[ch]
+                    needs_shift = True
+                elif ch in self.UNSHIFT_CHARS:
+                    ks_name = self.UNSHIFT_CHARS[ch]
+                elif "A" <= ch <= "Z":
+                    ks_name = ch
+                    needs_shift = True
+                elif ("a" <= ch <= "z") or ("0" <= ch <= "9"):
+                    ks_name = ch
+                else:
+                    return False
+                ks = self._x11.XStringToKeysym(ks_name.encode("utf-8"))
+                kc = self._x11.XKeysymToKeycode(dpy, ks) if ks else 0
+                if not kc or (needs_shift and not shift_kc):
+                    return False
+                seq.append((kc, needs_shift))
+            if press_enter:
+                ret_ks = self._x11.XStringToKeysym(b"Return")
+                ret_kc = self._x11.XKeysymToKeycode(dpy, ret_ks) if ret_ks else 0
+                if ret_kc:
+                    seq.append((ret_kc, False))
+            for kc, needs_shift in seq:
+                if needs_shift:
+                    self._xtst.XTestFakeKeyEvent(dpy, shift_kc, 1, 0)
+                self._xtst.XTestFakeKeyEvent(dpy, kc, 1, 0)
+                self._xtst.XTestFakeKeyEvent(dpy, kc, 0, 0)
+                if needs_shift:
+                    self._xtst.XTestFakeKeyEvent(dpy, shift_kc, 0, 0)
+            self._x11.XFlush(dpy)
+            return True
+
+
+FAST_X11_INPUT = FastX11Input()
+
+
+class FastUInputDriver:
+    """Pure Python Linux /dev/uinput virtual keyboard + absolute pointer driver for Wayland."""
+
+    EV_SYN = 0x00
+    EV_KEY = 0x01
+    EV_REL = 0x02
+    EV_ABS = 0x03
+    SYN_REPORT = 0x00
+    REL_WHEEL = 0x08
+    REL_HWHEEL = 0x06
+    ABS_X = 0x00
+    ABS_Y = 0x01
+    BTN_LEFT = 0x110
+    BTN_RIGHT = 0x111
+    BTN_MIDDLE = 0x112
+    UI_SET_EVBIT = 0x40045564
+    UI_SET_KEYBIT = 0x40045565
+    UI_SET_RELBIT = 0x40045566
+    UI_SET_ABSBIT = 0x40045567
+    UI_DEV_CREATE = 0x5501
+    UI_DEV_DESTROY = 0x5502
+
+    KEYMAP = {
+        "escape": 1, "esc": 1, "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7,
+        "7": 8, "8": 9, "9": 10, "0": 11, "-": 12, "=": 13, "backspace": 14,
+        "tab": 15, "q": 16, "w": 17, "e": 18, "r": 19, "t": 20, "y": 21, "u": 22,
+        "i": 23, "o": 24, "p": 25, "[": 26, "]": 27, "return": 28, "enter": 28,
+        "ctrl": 29, "control": 29, "control_l": 29, "a": 30, "s": 31, "d": 32,
+        "f": 33, "g": 34, "h": 35, "j": 36, "k": 37, "l": 38, ";": 39, "'": 40,
+        "`": 41, "shift": 42, "shift_l": 42, "\\": 43, "z": 44, "x": 45, "c": 46,
+        "v": 47, "b": 48, "n": 49, "m": 50, ",": 51, ".": 52, "/": 53,
+        "alt": 56, "option": 56, "alt_l": 56, "space": 57, " ": 57,
+        "f1": 59, "f2": 60, "f3": 61, "f4": 62, "f5": 63, "f6": 64,
+        "f7": 65, "f8": 66, "f9": 67, "f10": 68, "f11": 87, "f12": 88,
+        "home": 102, "up": 103, "arrowup": 103, "pageup": 104, "prior": 104,
+        "left": 105, "arrowleft": 105, "right": 106, "arrowright": 106,
+        "end": 107, "down": 108, "arrowdown": 108, "pagedown": 109, "next": 109,
+        "delete": 111, "super": 125, "super_l": 125, "cmd": 125, "command": 125, "meta": 125,
+    }
+    SHIFTED = {
+        "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7",
+        "*": "8", "(": "9", ")": "0", "_": "-", "+": "=", "{": "[", "}": "]",
+        "|": "\\", ":": ";", "\"": "'", "<": ",", ">": ".", "?": "/", "~": "`",
+    }
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._fd = None
+        self._ev_fmt = "qqHHi" if struct.calcsize("l") == 8 else "iiHHi"
+
+    def _ensure_open(self) -> bool:
+        if self._fd is not None:
+            return True
+        if fcntl is None or not has_uinput_access():
+            return False
+        try:
+            fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+            fcntl.ioctl(fd, self.UI_SET_EVBIT, self.EV_SYN)
+            fcntl.ioctl(fd, self.UI_SET_EVBIT, self.EV_KEY)
+            fcntl.ioctl(fd, self.UI_SET_EVBIT, self.EV_ABS)
+            fcntl.ioctl(fd, self.UI_SET_EVBIT, self.EV_REL)
+            fcntl.ioctl(fd, self.UI_SET_RELBIT, self.REL_WHEEL)
+            fcntl.ioctl(fd, self.UI_SET_RELBIT, self.REL_HWHEEL)
+            fcntl.ioctl(fd, self.UI_SET_ABSBIT, self.ABS_X)
+            fcntl.ioctl(fd, self.UI_SET_ABSBIT, self.ABS_Y)
+            for code in range(1, 128):
+                fcntl.ioctl(fd, self.UI_SET_KEYBIT, code)
+            for btn in (self.BTN_LEFT, self.BTN_RIGHT, self.BTN_MIDDLE):
+                fcntl.ioctl(fd, self.UI_SET_KEYBIT, btn)
+            name = b"Sherman St Virtual Input".ljust(80, b"\x00")
+            absmax = [0] * 64
+            absmin = [0] * 64
+            absfuzz = [0] * 64
+            absflat = [0] * 64
+            absmax[self.ABS_X] = 65535
+            absmax[self.ABS_Y] = 65535
+            udev = struct.pack(
+                "80sHHHHI64i64i64i64i",
+                name, 0x03, 0x1234, 0x5678, 1, 0,
+                *absmax, *absmin, *absfuzz, *absflat,
+            )
+            os.write(fd, udev)
+            fcntl.ioctl(fd, self.UI_DEV_CREATE)
+            time.sleep(0.08)
+            self._fd = fd
+            return True
+        except Exception:
+            return False
+
+    def _emit(self, ev_type: int, code: int, value: int):
+        os.write(self._fd, struct.pack(self._ev_fmt, 0, 0, ev_type, code, int(value)))
+
+    def _syn(self):
+        self._emit(self.EV_SYN, self.SYN_REPORT, 0)
+
+    def _move_abs(self, x: int, y: int, w: int, h: int):
+        ax = max(0, min(65535, int(round((x / max(1, w)) * 65535))))
+        ay = max(0, min(65535, int(round((y / max(1, h)) * 65535))))
+        self._emit(self.EV_ABS, self.ABS_X, ax)
+        self._emit(self.EV_ABS, self.ABS_Y, ay)
+        self._syn()
+
+    def click(self, x: int, y: int, button: str, w: int, h: int) -> bool:
+        with self._lock:
+            if not self._ensure_open():
+                return False
+            btn = self.BTN_RIGHT if button == "right" else (self.BTN_MIDDLE if button == "middle" else self.BTN_LEFT)
+            reps = 2 if button == "double" else 1
+            self._move_abs(x, y, w, h)
+            for idx in range(reps):
+                self._emit(self.EV_KEY, btn, 1)
+                self._syn()
+                self._emit(self.EV_KEY, btn, 0)
+                self._syn()
+                if idx + 1 < reps:
+                    time.sleep(0.05)
+            return True
+
+    def drag(self, sx: int, sy: int, ex: int, ey: int, button: str, w: int, h: int) -> bool:
+        with self._lock:
+            if not self._ensure_open():
+                return False
+            btn = self.BTN_RIGHT if button == "right" else (self.BTN_MIDDLE if button == "middle" else self.BTN_LEFT)
+            self._move_abs(sx, sy, w, h)
+            time.sleep(0.02)
+            self._emit(self.EV_KEY, btn, 1)
+            self._syn()
+            time.sleep(0.03)
+            steps = 8
+            for step in range(1, steps + 1):
+                mx = int(round(sx + (ex - sx) * (step / steps)))
+                my = int(round(sy + (ey - sy) * (step / steps)))
+                self._move_abs(mx, my, w, h)
+                time.sleep(0.012)
+            self._emit(self.EV_KEY, btn, 0)
+            self._syn()
+            return True
+
+    def scroll(self, x: int, y: int, dx: int, dy: int, w: int, h: int) -> bool:
+        with self._lock:
+            if not self._ensure_open():
+                return False
+            self._move_abs(x, y, w, h)
+            if dy != 0:
+                self._emit(self.EV_REL, self.REL_WHEEL, max(-20, min(20, dy)))
+            if dx != 0:
+                self._emit(self.EV_REL, self.REL_HWHEEL, max(-20, min(20, dx)))
+            self._syn()
+            return True
+
+    def type_text(self, text: str, press_enter: bool) -> bool:
+        with self._lock:
+            if not self._ensure_open():
+                return False
+            for ch in text:
+                shift = False
+                if ch == "\n":
+                    code = 28
+                elif ch == "\t":
+                    code = 15
+                elif ch in self.SHIFTED:
+                    shift = True
+                    code = self.KEYMAP[self.SHIFTED[ch]]
+                elif "A" <= ch <= "Z":
+                    shift = True
+                    code = self.KEYMAP[ch.lower()]
+                elif ch.lower() in self.KEYMAP:
+                    code = self.KEYMAP[ch.lower()]
+                else:
+                    continue
+                if shift:
+                    self._emit(self.EV_KEY, 42, 1)
+                    self._syn()
+                self._emit(self.EV_KEY, code, 1)
+                self._syn()
+                self._emit(self.EV_KEY, code, 0)
+                self._syn()
+                if shift:
+                    self._emit(self.EV_KEY, 42, 0)
+                    self._syn()
+            if press_enter:
+                self._emit(self.EV_KEY, 28, 1)
+                self._syn()
+                self._emit(self.EV_KEY, 28, 0)
+                self._syn()
+            return True
+
+    def hotkey(self, keys: list) -> bool:
+        with self._lock:
+            if not self._ensure_open():
+                return False
+            codes = []
+            for k in keys:
+                c = self.KEYMAP.get(str(k).strip().lower())
+                if c is None:
+                    return False
+                codes.append(c)
+            for c in codes:
+                self._emit(self.EV_KEY, c, 1)
+                self._syn()
+            for c in reversed(codes):
+                self._emit(self.EV_KEY, c, 0)
+                self._syn()
+            return True
+
+
+FAST_UINPUT = FastUInputDriver()
+
+
+class WaylandPortalSession:
+    """Native GNOME/KDE Wayland RemoteDesktop + ScreenCast D-Bus portal client with restore_token."""
+
+    PORTAL_BUS = "org.freedesktop.portal.Desktop"
+    PORTAL_PATH = "/org/freedesktop/portal/desktop"
+    RD_IFACE = "org.freedesktop.portal.RemoteDesktop"
+    SC_IFACE = "org.freedesktop.portal.ScreenCast"
+    REQ_IFACE = "org.freedesktop.portal.Request"
+
+    KEYSYM_MAP = {
+        "return": 0xFF0D, "enter": 0xFF0D, "tab": 0xFF09, "escape": 0xFF1B, "esc": 0xFF1B,
+        "backspace": 0xFF08, "delete": 0xFFFF, "space": 0x0020, "home": 0xFF50, "end": 0xFF57,
+        "left": 0xFF51, "up": 0xFF52, "right": 0xFF53, "down": 0xFF54,
+        "pageup": 0xFF55, "prior": 0xFF55, "pagedown": 0xFF56, "next": 0xFF56,
+        "shift": 0xFFE1, "shift_l": 0xFFE1, "ctrl": 0xFFE3, "control": 0xFFE3, "control_l": 0xFFE3,
+        "alt": 0xFFE9, "alt_l": 0xFFE9, "option": 0xFFE9, "super": 0xFFEB, "super_l": 0xFFEB,
+        "cmd": 0xFFEB, "command": 0xFFEB, "meta": 0xFFEB,
+    }
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.is_active = False
+        self.session_handle = None
+        self.node_id = None
+        self.pw_fd = None
+        self.logical_size = (0, 0)
+        self._bus = None
+        self._last_error = None
+
+    @staticmethod
+    def token_path() -> str:
+        return os.path.join(os.path.expanduser("~"), ".cache", "shermanst", "portal-restore-token.json")
+
+    def has_saved_restore_token(self) -> bool:
+        try:
+            with open(self.token_path(), "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return bool(isinstance(data, dict) and data.get("restore_token"))
+        except Exception:
+            return False
+
+    def _load_restore_token(self):
+        try:
+            with open(self.token_path(), "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and isinstance(data.get("restore_token"), str) and data["restore_token"]:
+                return data["restore_token"]
+        except Exception:
+            pass
+        return None
+
+    def _save_restore_token(self, token: str):
+        if not token:
+            return
+        try:
+            p = self.token_path()
+            os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+            tmp = p + ".tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, json.dumps({"restore_token": token, "updated_at": time.time()}).encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.replace(tmp, p)
+        except Exception:
+            pass
+
+    def close(self):
+        with self._lock:
+            self.is_active = False
+            if self.pw_fd is not None:
+                try:
+                    os.close(self.pw_fd)
+                except OSError:
+                    pass
+                self.pw_fd = None
+            if self._bus is not None and self.session_handle:
+                try:
+                    from gi.repository import Gio
+                    self._bus.call_sync(
+                        self.PORTAL_BUS, self.session_handle, "org.freedesktop.portal.Session",
+                        "Close", None, None, Gio.DBusCallFlags.NONE, 2000, None
+                    )
+                except Exception:
+                    pass
+            self.session_handle = None
+            self.node_id = None
+
+    def start(self, env: dict, timeout_seconds: float = 75.0) -> tuple:
+        """Start or restore a GNOME/KDE RemoteDesktop + ScreenCast portal session."""
+        with self._lock:
+            if self.is_active and self.pw_fd is not None and self.node_id is not None:
+                return True, "Wayland portal session already active."
+        try:
+            import gi
+            gi.require_version("Gio", "2.0")
+            from gi.repository import Gio, GLib
+        except Exception as exc:
+            return False, f"PORTAL_DEPS_MISSING: python3-gi (PyGObject) is required for Wayland Portal ({exc}). Click 'Setup Unattended Wayland' to install dependencies."
+
+        dbus_addr = (env.get("DBUS_SESSION_BUS_ADDRESS") or os.environ.get("DBUS_SESSION_BUS_ADDRESS") or "").strip()
+        if not dbus_addr:
+            uid = os.getuid() if hasattr(os, "getuid") else 1000
+            cand = f"/run/user/{uid}/bus"
+            if os.path.exists(cand):
+                dbus_addr = f"unix:path={cand}"
+        if not dbus_addr:
+            return False, "No active DBUS_SESSION_BUS_ADDRESS found for Wayland desktop session."
+
+        try:
+            bus = Gio.DBusConnection.new_for_address_sync(
+                dbus_addr,
+                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+                None, None,
+            )
+        except Exception as exc:
+            return False, f"Failed to connect to desktop D-Bus session ({exc})."
+
+        sender_name = bus.get_unique_name().lstrip(":").replace(".", "_")
+
+        def call_portal_request(iface: str, method: str, params_variant, wait_sec: float):
+            token = f"shermanst_{int(time.time() * 1000)}_{os.getpid()}"
+            expected_path = f"/org/freedesktop/portal/desktop/request/{sender_name}/{token}"
+            result_box = {"done": False, "code": -1, "results": {}}
+            loop = GLib.MainLoop()
+
+            def _on_response(conn, sender, obj_path, interface_name, signal_name, parameters, user_data):
+                code, results = parameters.unpack()
+                result_box["code"] = int(code)
+                result_box["results"] = results if isinstance(results, dict) else {}
+                result_box["done"] = True
+                loop.quit()
+
+            sub_id = bus.signal_subscribe(
+                self.PORTAL_BUS, self.REQ_IFACE, "Response", expected_path,
+                None, Gio.DBusSignalFlags.NO_MATCH_RULE, _on_response, None
+            )
+            timeout_id = GLib.timeout_add(int(wait_sec * 1000), lambda: (loop.quit(), False)[1])
+            try:
+                bus.call_sync(
+                    self.PORTAL_BUS, self.PORTAL_PATH, iface, method,
+                    params_variant(token), None, Gio.DBusCallFlags.NONE, 10000, None
+                )
+                if not result_box["done"]:
+                    loop.run()
+            finally:
+                GLib.source_remove(timeout_id)
+                bus.signal_unsubscribe(sub_id)
+            if not result_box["done"]:
+                return -2, {"error": "Timed out waiting for Wayland portal response."}
+            return result_box["code"], result_box["results"]
+
+        try:
+            sess_token = f"shermanst_sess_{int(time.time())}"
+            code, res = call_portal_request(
+                self.RD_IFACE, "CreateSession",
+                lambda tok: GLib.Variant("(a{sv})", ({
+                    "handle_token": GLib.Variant("s", tok),
+                    "session_handle_token": GLib.Variant("s", sess_token),
+                },)),
+                10.0,
+            )
+            if code != 0 or not res.get("session_handle"):
+                return False, f"Wayland RemoteDesktop.CreateSession failed (code={code})."
+            session_handle = str(res["session_handle"])
+
+            saved_token = self._load_restore_token()
+            dev_opts = {
+                "types": GLib.Variant("u", 3),
+                "persist_mode": GLib.Variant("u", 2),
+            }
+            if saved_token:
+                dev_opts["restore_token"] = GLib.Variant("s", saved_token)
+            try:
+                code, _ = call_portal_request(
+                    self.RD_IFACE, "SelectDevices",
+                    lambda tok: GLib.Variant("(oa{sv})", (session_handle, {**dev_opts, "handle_token": GLib.Variant("s", tok)})),
+                    10.0,
+                )
+            except Exception as sel_exc:
+                if "InvalidArgument" in str(sel_exc) or "persist" in str(sel_exc).lower():
+                    code, _ = call_portal_request(
+                        self.RD_IFACE, "SelectDevices",
+                        lambda tok: GLib.Variant("(oa{sv})", (session_handle, {"types": GLib.Variant("u", 3), "handle_token": GLib.Variant("s", tok)})),
+                        10.0,
+                    )
+                else:
+                    raise
+            if code != 0:
+                return False, f"Wayland RemoteDesktop.SelectDevices failed (code={code})."
+
+            # xdg-desktop-portal forbids persist_mode/restore_token on ScreenCast.SelectSources
+            # when attached to a RemoteDesktop session (persistence is owned by SelectDevices).
+            sc_opts = {
+                "types": GLib.Variant("u", 1),
+                "multiple": GLib.Variant("b", False),
+                "cursor_mode": GLib.Variant("u", 2),
+            }
+            code, _ = call_portal_request(
+                self.SC_IFACE, "SelectSources",
+                lambda tok: GLib.Variant("(oa{sv})", (session_handle, {**sc_opts, "handle_token": GLib.Variant("s", tok)})),
+                10.0,
+            )
+            if code != 0:
+                return False, f"Wayland ScreenCast.SelectSources failed (code={code})."
+
+            code, start_res = call_portal_request(
+                self.RD_IFACE, "Start",
+                lambda tok: GLib.Variant("(osa{sv})", (session_handle, "", {"handle_token": GLib.Variant("s", tok)})),
+                timeout_seconds,
+            )
+            if code != 0:
+                if code == 1:
+                    return False, "Wayland portal consent dialog was cancelled on the remote desktop."
+                return False, f"Wayland RemoteDesktop.Start failed (code={code}). Approve the Share Screen dialog on the Linux desktop."
+
+            new_token = start_res.get("restore_token")
+            if isinstance(new_token, str) and new_token:
+                self._save_restore_token(new_token)
+
+            streams = start_res.get("streams") or []
+            if not streams:
+                return False, "Wayland portal did not return any PipeWire monitor streams."
+            node_id, stream_props = streams[0]
+            node_id = int(node_id)
+            size = stream_props.get("size") if isinstance(stream_props, dict) else None
+            w = int(size[0]) if isinstance(size, (list, tuple)) and len(size) >= 2 else 0
+            h = int(size[1]) if isinstance(size, (list, tuple)) and len(size) >= 2 else 0
+
+            ret_variant, fd_list = bus.call_with_unix_fd_list_sync(
+                self.PORTAL_BUS, self.PORTAL_PATH, self.SC_IFACE, "OpenPipeWireRemote",
+                GLib.Variant("(oa{sv})", (session_handle, {})),
+                None, Gio.DBusCallFlags.NONE, 10000, None, None
+            )
+            fd_idx = int(ret_variant.unpack()[0])
+            pw_fd = os.dup(fd_list.get(fd_idx))
+            os.set_inheritable(pw_fd, True)
+
+            with self._lock:
+                self._bus = bus
+                self.session_handle = session_handle
+                self.node_id = node_id
+                self.pw_fd = pw_fd
+                self.logical_size = (w, h)
+                self.is_active = True
+            return True, f"Connected Wayland Portal (PipeWire node {node_id}, {w}x{h})."
+        except Exception as exc:
+            return False, f"Wayland portal error: {exc}"
+
+    def _notify(self, method: str, variant, flush: bool = False):
+        with self._lock:
+            if not self.is_active or self._bus is None or not self.session_handle:
+                return False
+            bus = self._bus
+        try:
+            from gi.repository import Gio
+            bus.call(
+                self.PORTAL_BUS, self.PORTAL_PATH, self.RD_IFACE, method,
+                variant, None, Gio.DBusCallFlags.NONE, -1, None, None, None
+            )
+            if flush:
+                bus.flush_sync(None)
+            return True
+        except Exception:
+            return False
+
+    def _flush(self):
+        with self._lock:
+            bus = self._bus
+        if bus is not None:
+            try:
+                bus.flush_sync(None)
+            except Exception:
+                pass
+
+    def click(self, x: int, y: int, button: str) -> bool:
+        try:
+            from gi.repository import GLib
+        except Exception:
+            return False
+        btn = 0x111 if button == "right" else (0x112 if button == "middle" else 0x110)
+        reps = 2 if button == "double" else 1
+        if not self._notify("NotifyPointerMotionAbsolute", GLib.Variant("(oa{sv}udd)", (self.session_handle, {}, int(self.node_id or 0), float(x), float(y)))):
+            return False
+        for idx in range(reps):
+            self._notify("NotifyPointerButton", GLib.Variant("(oa{sv}iu)", (self.session_handle, {}, btn, 1)))
+            self._notify("NotifyPointerButton", GLib.Variant("(oa{sv}iu)", (self.session_handle, {}, btn, 0)), flush=True)
+            if idx + 1 < reps:
+                time.sleep(0.04)
+        return True
+
+    def drag(self, sx: int, sy: int, ex: int, ey: int, button: str) -> bool:
+        try:
+            from gi.repository import GLib
+        except Exception:
+            return False
+        btn = 0x111 if button == "right" else (0x112 if button == "middle" else 0x110)
+        nid = int(self.node_id or 0)
+        if not self._notify("NotifyPointerMotionAbsolute", GLib.Variant("(oa{sv}udd)", (self.session_handle, {}, nid, float(sx), float(sy)))):
+            return False
+        self._notify("NotifyPointerButton", GLib.Variant("(oa{sv}iu)", (self.session_handle, {}, btn, 1)), flush=True)
+        time.sleep(0.02)
+        steps = 8
+        for step in range(1, steps + 1):
+            mx = sx + (ex - sx) * (step / steps)
+            my = sy + (ey - sy) * (step / steps)
+            self._notify("NotifyPointerMotionAbsolute", GLib.Variant("(oa{sv}udd)", (self.session_handle, {}, nid, float(mx), float(my))), flush=True)
+            time.sleep(0.008)
+        self._notify("NotifyPointerButton", GLib.Variant("(oa{sv}iu)", (self.session_handle, {}, btn, 0)), flush=True)
+        return True
+
+    def scroll(self, x: int, y: int, dx: int, dy: int) -> bool:
+        try:
+            from gi.repository import GLib
+        except Exception:
+            return False
+        nid = int(self.node_id or 0)
+        self._notify("NotifyPointerMotionAbsolute", GLib.Variant("(oa{sv}udd)", (self.session_handle, {}, nid, float(x), float(y))))
+        if dy != 0:
+            self._notify("NotifyPointerAxisDiscrete", GLib.Variant("(oa{sv}ui)", (self.session_handle, {}, 0, int(-dy))))
+        if dx != 0:
+            self._notify("NotifyPointerAxisDiscrete", GLib.Variant("(oa{sv}ui)", (self.session_handle, {}, 1, int(dx))))
+        self._flush()
+        return True
+
+    def type_text(self, text: str, press_enter: bool) -> bool:
+        try:
+            from gi.repository import GLib
+        except Exception:
+            return False
+        for ch in text:
+            ks = 0xFF0D if ch == "\n" else (0xFF09 if ch == "\t" else (ord(ch) if ord(ch) < 0x100 else (0x01000000 | ord(ch))))
+            self._notify("NotifyKeyboardKeysym", GLib.Variant("(oa{sv}iu)", (self.session_handle, {}, ks, 1)))
+            self._notify("NotifyKeyboardKeysym", GLib.Variant("(oa{sv}iu)", (self.session_handle, {}, ks, 0)))
+        if press_enter:
+            self._notify("NotifyKeyboardKeysym", GLib.Variant("(oa{sv}iu)", (self.session_handle, {}, 0xFF0D, 1)))
+            self._notify("NotifyKeyboardKeysym", GLib.Variant("(oa{sv}iu)", (self.session_handle, {}, 0xFF0D, 0)))
+        self._flush()
+        return True
+
+    def hotkey(self, keys: list) -> bool:
+        try:
+            from gi.repository import GLib
+        except Exception:
+            return False
+        syms = []
+        for k in keys:
+            low = str(k).strip().lower()
+            if low in self.KEYSYM_MAP:
+                syms.append(self.KEYSYM_MAP[low])
+            elif len(low) == 1:
+                syms.append(ord(low))
+            else:
+                return False
+        for ks in syms:
+            self._notify("NotifyKeyboardKeysym", GLib.Variant("(oa{sv}iu)", (self.session_handle, {}, ks, 1)))
+        for ks in reversed(syms):
+            self._notify("NotifyKeyboardKeysym", GLib.Variant("(oa{sv}iu)", (self.session_handle, {}, ks, 0)))
+        self._flush()
+        return True
+
+
+WAYLAND_PORTAL_SESSION = WaylandPortalSession()
+
+
+class LiveVideoStreamer:
+    """Pushes continuous binary KIND_VIDEO_FRAME (0x20) MJPEG frames over FrameTransport."""
+
+    def __init__(self, session):
+        self.session = session
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._proc = None
+        self._seq = 0
+        self.latest_frame = None  # (logical_w, logical_h, jpeg_bytes, monotonic_ts)
+
+    def start(self, fps: int = 10, max_width: int = 1280, quality: int = 75) -> tuple:
+        self.stop()
+        ctx = self.session.current_display_context()
+        gate_err = check_display_context_usable(ctx)
+        if gate_err:
+            return False, gate_err
+        fps = max(1, min(30, int(fps or 10)))
+        max_width = max(320, min(1920, int(max_width or 1280)))
+        quality = max(30, min(95, int(quality or 75)))
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            args=(ctx, fps, max_width, quality),
+            daemon=True,
+        )
+        self._thread.start()
+        return True, f"Live video stream started ({ctx['display_backend']}, {fps} fps)."
+
+    def stop(self):
+        self._stop_event.set()
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        t = self._thread
+        self._thread = None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=1.5)
+
+    def _emit_jpeg(self, logical_w: int, logical_h: int, jpeg_bytes: bytes, last_digest_box: list, min_interval: float = 0.04):
+        if not jpeg_bytes or len(jpeg_bytes) > (MAX_PAYLOAD_BYTES - 8):
+            return True
+        now = time.monotonic()
+        self.latest_frame = (logical_w, logical_h, jpeg_bytes, now)
+        if (now - last_digest_box[2]) < min_interval:
+            return True
+        digest = hashlib.blake2b(jpeg_bytes, digest_size=8).digest()
+        if digest == last_digest_box[0] and (now - last_digest_box[1]) < 3.0:
+            return True
+        last_digest_box[0] = digest
+        last_digest_box[1] = now
+        last_digest_box[2] = now
+        self._seq = (self._seq + 1) & 0xFFFFFFFF
+        header = struct.pack(">HHI", max(1, min(65535, int(logical_w))), max(1, min(65535, int(logical_h))), self._seq)
+        return self.session.transport.send_raw(KIND_VIDEO_FRAME, 0, header + jpeg_bytes)
+
+    def _stream_mjpeg_pipe(self, cmd: list, env: dict, logical_w: int, logical_h: int, pass_fds=(), fps: int = 20):
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            pass_fds=pass_fds,
+        )
+        with self._lock:
+            self._proc = proc
+        buf = bytearray()
+        last_digest = [None, 0.0, 0.0]
+        min_interval = 1.0 / max(1, min(30, int(fps or 20)))
+        try:
+            out_fd = proc.stdout.fileno()
+            while not self._stop_event.is_set():
+                r, _, _ = select.select([out_fd], [], [], 0.25)
+                if not r:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                chunk = os.read(out_fd, 262144)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                latest_complete = None
+                while True:
+                    soi = buf.find(b"\xff\xd8")
+                    if soi < 0:
+                        if len(buf) > 4:
+                            del buf[:-2]
+                        break
+                    if soi > 0:
+                        del buf[:soi]
+                    eoi = buf.find(b"\xff\xd9", 2)
+                    if eoi < 0:
+                        if len(buf) > 2_097_152:
+                            buf.clear()
+                        break
+                    latest_complete = bytes(buf[: eoi + 2])
+                    del buf[: eoi + 2]
+                if latest_complete is not None:
+                    if not self._emit_jpeg(logical_w, logical_h, latest_complete, last_digest, min_interval=min_interval):
+                        self._stop_event.set()
+                        return
+        finally:
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
+
+    def _run_loop(self, ctx: dict, fps: int, max_width: int, quality: int):
+        env = ctx["env"]
+        logical_w = int(ctx["width"] or 1440)
+        logical_h = int(ctx["height"] or 900)
+        backend = ctx["display_backend"]
+        search_path = env.get("PATH") or DEFAULT_PATH
+        ffmpeg_bin = shutil.which("ffmpeg", path=search_path)
+        gst_bin = shutil.which("gst-launch-1.0", path=search_path)
+        q_ffmpeg = str(max(2, min(18, int(round((100 - quality) / 4.5)) + 2)))
+
+        if backend == "wayland_portal" and WAYLAND_PORTAL_SESSION.is_active and gst_bin and WAYLAND_PORTAL_SESSION.pw_fd is not None:
+            pw_fd = WAYLAND_PORTAL_SESSION.pw_fd
+            node_id = WAYLAND_PORTAL_SESSION.node_id
+            cmd = [
+                gst_bin, "-q",
+                "pipewiresrc", f"fd={pw_fd}", f"path={node_id}", "do-timestamp=true", "always-copy=true",
+                "!", "queue", "max-size-buffers=1", "leaky=downstream",
+                "!", "videoconvert", "n-threads=2",
+            ]
+            if logical_w > max_width and logical_h > 0:
+                target_h = max(2, int(round(logical_h * (max_width / float(logical_w)))) & ~1)
+                cmd.extend([
+                    "!", "videoscale", "method=bilinear", "add-borders=false",
+                    "!", f"video/x-raw,width={max_width},height={target_h}",
+                ])
+            cmd.extend([
+                "!", "jpegenc", f"quality={quality}", "idct-method=fastest",
+                "!", "fdsink", "fd=1", "sync=false",
+            ])
+            self._stream_mjpeg_pipe(cmd, env, logical_w, logical_h, pass_fds=(pw_fd,), fps=fps)
+            return
+
+        if backend == "wayland_portal" and ffmpeg_bin and has_kmsgrab_access(env):
+            cmd = [
+                ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+                "-fflags", "nobuffer", "-flags", "low_delay",
+                "-f", "kmsgrab", "-framerate", str(fps), "-i", "-",
+                "-vf", f"hwdownload,format=bgr0,scale=w='min(iw,{max_width})':h=-2:flags=fast_bilinear",
+                "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", q_ffmpeg, "-",
+            ]
+            self._stream_mjpeg_pipe(cmd, env, logical_w, logical_h, fps=fps)
+            return
+
+        if backend in ("x11", "virtual_x11") and ffmpeg_bin:
+            disp = env.get("DISPLAY") or ":0"
+            cmd = [
+                ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+                "-fflags", "nobuffer", "-flags", "low_delay",
+                "-f", "x11grab", "-draw_mouse", "1",
+                "-framerate", str(fps),
+                "-video_size", f"{logical_w}x{logical_h}",
+                "-i", f"{disp}+0,0",
+                "-vf", f"scale=w='min(iw,{max_width})':h=-2:flags=fast_bilinear",
+                "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", q_ffmpeg, "-",
+            ]
+            self._stream_mjpeg_pipe(cmd, env, logical_w, logical_h, fps=fps)
+            return
+
+        # Fast fallback loop using scrot/grim without JSON/base64 overhead
+        scrot_bin = shutil.which("scrot", path=search_path)
+        grim_bin = shutil.which("grim", path=search_path)
+        convert_bin = shutil.which("convert", path=search_path)
+        interval = max(0.25, 1.0 / min(fps, 4))
+        last_digest = [None, 0.0, 0.0]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            raw_path = os.path.join(tmpdir, "frame.jpg")
+            scaled_path = os.path.join(tmpdir, "scaled.jpg")
+            while not self._stop_event.is_set():
+                t0 = time.monotonic()
+                ok = False
+                try:
+                    if backend == "wayland_wlroots" and grim_bin:
+                        p = subprocess.run([grim_bin, "-t", "jpeg", "-q", str(quality), raw_path], env=env, capture_output=True, timeout=4)
+                        ok = (p.returncode == 0 and os.path.exists(raw_path))
+                    elif scrot_bin:
+                        p = subprocess.run([scrot_bin, "-o", "-z", "-q", str(quality), raw_path], env=env, capture_output=True, timeout=4)
+                        ok = (p.returncode == 0 and os.path.exists(raw_path))
+                    if ok:
+                        out_p = raw_path
+                        if convert_bin and logical_w > max_width:
+                            cp = subprocess.run([convert_bin, raw_path, "-resize", f"{max_width}x>", "-quality", str(quality), scaled_path], env=env, capture_output=True, timeout=4)
+                            if cp.returncode == 0 and os.path.exists(scaled_path):
+                                out_p = scaled_path
+                        with open(out_p, "rb") as fh:
+                            data = fh.read()
+                        if not self._emit_jpeg(logical_w, logical_h, data, last_digest):
+                            break
+                except Exception:
+                    pass
+                elapsed = time.monotonic() - t0
+                if elapsed < interval:
+                    self._stop_event.wait(interval - elapsed)
+
+
 # MARK: - Agent Session & Handlers
 
 
@@ -895,15 +3195,31 @@ class AgentSession:
         self.cwd = pinned_fs.root_path
         self.lock = threading.Lock()
         self.active_procs = {}
+        self.canceled_ops = set()
         self.uploads = {}
+        self.streamer = LiveVideoStreamer(self)
+        live_virtual = VIRTUAL_DISPLAY_MANAGER.load_live_state()
+        if live_virtual is not None and int(live_virtual.get("version") or 1) < VIRTUAL_DISPLAY_MANAGER.CURRENT_VERSION:
+            upgraded, _ = VIRTUAL_DISPLAY_MANAGER.ensure_virtual(
+                width=int(live_virtual.get("width") or 1440),
+                height=int(live_virtual.get("height") or 900),
+            )
+            live_virtual = upgraded
+            invalidate_display_context_cache()
+        self.active_mode = "virtual" if live_virtual is not None else "existing"
+
+    def current_display_context(self) -> dict:
+        return resolve_display_context(self.active_mode)
 
     def build_hello_metadata(self) -> dict:
-        env, width, height, has_display = gui_environment_and_geometry()
-        gui_ready = has_display and has_gui_input_tools(env)
-        capture_ready = has_display and has_screen_capture_tools(env)
-        search_path = env.get("PATH") or DEFAULT_PATH
-        clip_ready = has_display and (shutil.which("xclip", path=search_path) is not None or shutil.which("xsel", path=search_path) is not None)
-        return {
+        ctx = self.current_display_context()
+        env = ctx["env"]
+        has_display = ctx["has_display"]
+        backend = ctx["display_backend"]
+        gui_ready = has_display and has_gui_input_tools(env, backend)
+        capture_ready = has_display and has_screen_capture_tools(env, backend)
+        clip_ready = has_display and has_clipboard_tools(env, backend)
+        meta = {
             "status": "ready",
             "protocol_version": 2,
             "agent_sha256": AGENT_SHA256,
@@ -912,11 +3228,16 @@ class AgentSession:
             "os_version": read_os_pretty_name(),
             "arch": platform.machine(),
             "hostname": socket.gethostname(),
+            "mac_address": read_primary_mac_address(),
             "pinned_root_realpath": self.pinned_fs.root_path,
             "cwd": self.cwd,
             "has_display": has_display,
-            "logical_width": width,
-            "logical_height": height,
+            "logical_width": ctx["width"],
+            "logical_height": ctx["height"],
+            "display_backend": backend,
+            "display_state": ctx["display_state"],
+            "active_desktop_mode": ctx["active_desktop_mode"],
+            "virtual_desktop_available": ctx["virtual_desktop_available"],
             "accessibility_granted": gui_ready,
             "screen_recording_granted": capture_ready,
             "guest_pid": os.getpid(),
@@ -929,6 +3250,9 @@ class AgentSession:
                 "clipboard": clip_ready,
             },
         }
+        if ctx["display_state_detail"]:
+            meta["display_state_detail"] = ctx["display_state_detail"]
+        return meta
 
     def handle_cancel(self, payload_bytes: bytes):
         try:
@@ -939,6 +3263,7 @@ class AgentSession:
         if not op_id:
             return
         with self.lock:
+            self.canceled_ops.add(op_id)
             proc = self.active_procs.get(op_id)
         if proc is None:
             return
@@ -1035,8 +3360,16 @@ class AgentSession:
                 req_id,
                 ok=True,
                 text="telemetry",
-                metadata=read_telemetry_snapshot(self.pinned_fs, self.cwd),
+                metadata=read_telemetry_snapshot(self.pinned_fs, self.cwd, self.active_mode),
             )
+        elif method == "display.ensure_virtual":
+            resp = self._handle_display_ensure_virtual(req_id, args)
+        elif method == "display.stop_virtual":
+            resp = self._handle_display_stop_virtual(req_id)
+        elif method == "display.set_mode":
+            resp = self._handle_display_set_mode(req_id, args)
+        elif method == "display.wake":
+            resp = self._handle_display_wake(req_id, args)
         elif method == "terminal.run":
             resp = self._handle_terminal_run(req_id, stream_id, args)
         elif method == "file.list":
@@ -1081,26 +3414,335 @@ class AgentSession:
         elif method == "bridge.begin_download":
             resp = self._handle_begin_download(req_id, stream_id, args)
         elif method == "clipboard.get":
-            resp = handle_clipboard_get(req_id)
+            resp = handle_clipboard_get(req_id, self.current_display_context())
         elif method == "clipboard.set":
-            resp = handle_clipboard_set(req_id, args)
+            resp = handle_clipboard_set(req_id, args, self.current_display_context())
         elif method == "screen.capture":
-            resp = handle_screen_capture(req_id, args)
+            resp = handle_screen_capture(req_id, args, self.current_display_context(), streamer=self.streamer)
+        elif method == "screen.stream_start":
+            ok, msg = self.streamer.start(
+                fps=int(args.get("fps") or 10),
+                max_width=int(args.get("max_width") or 1280),
+                quality=int(args.get("quality") or 75),
+            )
+            resp = make_result(req_id, ok=ok, text=msg if ok else "", error=None if ok else msg, metadata=self.build_hello_metadata())
+        elif method == "screen.stream_stop":
+            self.streamer.stop()
+            resp = make_result(req_id, ok=True, text="Live video stream stopped.")
+        elif method == "wayland.start_portal":
+            resp = self._handle_wayland_start_portal(req_id, args)
+        elif method == "wayland.setup_unattended":
+            resp = self._handle_wayland_setup_unattended(req_id, args)
         elif method == "gui.inspect_target":
-            env, _, _, has_display = gui_environment_and_geometry()
-            if not has_display:
-                resp = make_result(req_id, ok=False, error="HEADLESS_NO_DISPLAY: No active display detected.")
+            ctx = self.current_display_context()
+            gate_err = check_display_context_usable(ctx)
+            if gate_err:
+                resp = make_result(req_id, ok=False, error=gate_err)
             else:
-                meta = inspect_x11_target(env, args.get("x"), args.get("y"))
+                meta = inspect_x11_target(ctx["env"], args.get("x"), args.get("y"))
                 resp = make_result(req_id, ok=True, text=meta.get("target_app") or "", metadata=meta)
-        elif method in ("gui.click", "gui.type", "gui.hotkey", "gui.scroll"):
-            resp = handle_gui_action(req_id, method, args)
+        elif method in ("gui.click", "gui.drag", "gui.type", "gui.hotkey", "gui.scroll"):
+            resp = handle_gui_action(req_id, method, args, self.current_display_context())
         elif method == "app.open":
-            resp = handle_app_open(req_id, args)
+            resp = handle_app_open(req_id, args, self.current_display_context())
+        elif method == "gui.install_tools":
+            resp = self._handle_gui_install_tools(req_id, args)
         else:
             resp = make_result(req_id, ok=False, error=f"Unknown method: {method}")
 
         self.transport.send_json(KIND_RPC_RESPONSE, resp, stream_id=stream_id)
+
+    def _handle_display_ensure_virtual(self, req_id: str, args: dict) -> dict:
+        self.streamer.stop()
+        width = int(args.get("width") or 1440)
+        height = int(args.get("height") or 900)
+        live, err = VIRTUAL_DISPLAY_MANAGER.ensure_virtual(width=width, height=height)
+        invalidate_display_context_cache()
+        if err:
+            return make_result(req_id, ok=False, error=err, metadata=self.build_hello_metadata())
+        self.active_mode = "virtual"
+        return make_result(
+            req_id,
+            ok=True,
+            text=f"Virtual Linux Desktop active on {live['display']} ({live['width']}x{live['height']}).",
+            metadata=self.build_hello_metadata(),
+        )
+
+    def _handle_display_stop_virtual(self, req_id: str) -> dict:
+        self.streamer.stop()
+        stopped = VIRTUAL_DISPLAY_MANAGER.stop_virtual()
+        self.active_mode = "existing"
+        invalidate_display_context_cache()
+        return make_result(
+            req_id,
+            ok=True,
+            text="Stopped managed Virtual Linux Desktop." if stopped else "No managed Virtual Linux Desktop was running.",
+            metadata=self.build_hello_metadata(),
+        )
+
+    def _handle_display_set_mode(self, req_id: str, args: dict) -> dict:
+        self.streamer.stop()
+        mode = str(args.get("mode") or "").strip().lower()
+        if mode not in ("virtual", "existing"):
+            return make_result(req_id, ok=False, error=f"Invalid display mode '{mode}'. Expected 'virtual' or 'existing'.", metadata=self.build_hello_metadata())
+        if mode == "virtual":
+            return self._handle_display_ensure_virtual(req_id, args)
+        self.active_mode = "existing"
+        invalidate_display_context_cache()
+        return make_result(req_id, ok=True, text="Switched to Existing Desktop mode.", metadata=self.build_hello_metadata())
+
+    def _handle_wayland_start_portal(self, req_id: str, args: dict) -> dict:
+        self.streamer.stop()
+        self.active_mode = "existing"
+        invalidate_display_context_cache()
+        ctx = self.current_display_context()
+        timeout_sec = float(args.get("timeout_seconds") or 75.0)
+        ok, msg = WAYLAND_PORTAL_SESSION.start(ctx["env"], timeout_seconds=timeout_sec)
+        invalidate_display_context_cache()
+        if ok:
+            return make_result(req_id, ok=True, text=msg, metadata=self.build_hello_metadata())
+        return make_result(req_id, ok=False, error=msg, metadata=self.build_hello_metadata())
+
+    def _handle_wayland_setup_unattended(self, req_id: str, args: dict) -> dict:
+        env = ensure_standard_path(os.environ.copy())
+        search_path = env.get("PATH") or DEFAULT_PATH
+        user_name = os.environ.get("USER") or ""
+        if not user_name:
+            try:
+                import pwd
+                user_name = pwd.getpwuid(os.getuid()).pw_name
+            except Exception:
+                user_name = ""
+        if shutil.which("apt-get", path=search_path):
+            pkg_cmd = "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-good python3-gi python3-dbus"
+        elif shutil.which("dnf", path=search_path):
+            pkg_cmd = "dnf install -y ffmpeg gstreamer1 gstreamer1-plugins-good pipewire-gstreamer python3-gobject"
+        elif shutil.which("yum", path=search_path):
+            pkg_cmd = "yum install -y ffmpeg gstreamer1 gstreamer1-plugins-good pipewire-gstreamer python3-gobject"
+        elif shutil.which("pacman", path=search_path):
+            pkg_cmd = "pacman -Sy --noconfirm ffmpeg gstreamer gst-plugins-good gst-plugin-pipewire python-gobject"
+        elif shutil.which("apk", path=search_path):
+            pkg_cmd = "apk add --no-cache ffmpeg gstreamer gst-plugins-good pipewire-gst py3-gobject3"
+        elif shutil.which("zypper", path=search_path):
+            pkg_cmd = "zypper --non-interactive install ffmpeg gstreamer gstreamer-plugins-good pipewire-spa-plugins-0_2 python3-gobject"
+        else:
+            pkg_cmd = "true"
+        udev_rule = 'KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"'
+        user_clause = f" && usermod -aG input,video,render {shlex.quote(user_name)}" if user_name else ""
+        setup_shell = (
+            f"{pkg_cmd} && "
+            f"printf '%s\\n' {shlex.quote(udev_rule)} > /etc/udev/rules.d/99-shermanst-uinput.rules && "
+            f"(modprobe uinput || true) && "
+            f"(udevadm control --reload-rules && udevadm trigger --name-match=uinput || true) && "
+            f"(chgrp input /dev/uinput && chmod 0660 /dev/uinput || true)"
+            f"{user_clause}"
+        )
+        is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+        sudo_bin = shutil.which("sudo", path=search_path)
+        sudo_pw = args.get("sudo_password")
+        stdin_bytes = None
+        if is_root:
+            cmd = ["/bin/sh", "-c", setup_shell]
+        elif sudo_bin:
+            can_nopass = False
+            try:
+                chk = subprocess.run([sudo_bin, "-n", "true"], env=env, capture_output=True, timeout=5)
+                can_nopass = (chk.returncode == 0)
+            except Exception:
+                can_nopass = False
+            if can_nopass:
+                cmd = [sudo_bin, "-n", "/bin/sh", "-c", setup_shell]
+            elif isinstance(sudo_pw, str) and sudo_pw:
+                cmd = [sudo_bin, "-S", "-p", "", "/bin/sh", "-c", setup_shell]
+                stdin_bytes = (sudo_pw + "\n").encode("utf-8")
+            else:
+                return make_result(req_id, ok=False, error="SUDO_PASSWORD_REQUIRED: One-time sudo password needed to configure /dev/uinput, PipeWire GStreamer, and ffmpeg.")
+        else:
+            return make_result(req_id, ok=False, error="SUDO_UNAVAILABLE: sudo is not installed on target host.")
+        try:
+            proc = subprocess.run(cmd, env=env, input=stdin_bytes, capture_output=True, timeout=240)
+        except subprocess.TimeoutExpired:
+            return make_result(req_id, ok=False, error="Timed out configuring Unattended Wayland.")
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace").strip()[-300:]
+            if "incorrect password" in err.lower() or "sorry, try again" in err.lower():
+                return make_result(req_id, ok=False, error="SUDO_PASSWORD_INVALID: Incorrect sudo password.")
+            return make_result(req_id, ok=False, error=f"Unattended Wayland setup failed: {err}")
+        invalidate_display_context_cache()
+        return make_result(
+            req_id,
+            ok=True,
+            text="Configured Unattended Wayland (/dev/uinput udev rule, input/video/render groups, ffmpeg, PipeWire GStreamer, python3-gi). Reconnect or log out/in if group membership just changed.",
+            metadata=self.build_hello_metadata(),
+        )
+
+    def _handle_display_wake(self, req_id: str, args: dict) -> dict:
+        invalidate_display_context_cache()
+        env, _, _, has_x11, auth_ok, auth_err = gui_environment_and_geometry_detailed()
+        if not has_x11:
+            return make_result(req_id, ok=False, error="HEADLESS_NO_DISPLAY: No existing X11 display to wake.", metadata=self.build_hello_metadata())
+        search_path = env.get("PATH") or DEFAULT_PATH
+        xset = shutil.which("xset", path=search_path)
+        if auth_ok and xset:
+            try:
+                subprocess.run([xset, "dpms", "force", "on"], env=env, capture_output=True, timeout=3)
+                subprocess.run([xset, "s", "reset"], env=env, capture_output=True, timeout=3)
+            except Exception:
+                pass
+        if auth_ok:
+            state, detail = inspect_x11_display_health(env)
+            if state == "active":
+                invalidate_display_context_cache()
+                return make_result(req_id, ok=True, text="Woke existing X11 display.", metadata=self.build_hello_metadata())
+        else:
+            state, detail = "locked_or_blanked", (auth_err or "X11 authentication rejected.")
+
+        sid = find_seat0_session_id(env)
+        loginctl = shutil.which("loginctl", path=search_path)
+        unlock_sudo = bool(args.get("unlock_session_with_sudo", False))
+        sudo_pw = args.get("sudo_password")
+        if sid and loginctl:
+            try:
+                subprocess.run([loginctl, "unlock-session", sid], env=env, capture_output=True, timeout=3)
+            except Exception:
+                pass
+            if unlock_sudo:
+                sudo_bin = shutil.which("sudo", path=search_path)
+                is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+                wake_shell = f"{shlex.quote(loginctl)} unlock-session {shlex.quote(sid)} && {shlex.quote(loginctl)} activate {shlex.quote(sid)}"
+                cmd = None
+                stdin_bytes = None
+                if is_root:
+                    cmd = ["/bin/sh", "-c", wake_shell]
+                elif sudo_bin:
+                    can_nopass = False
+                    try:
+                        chk = subprocess.run([sudo_bin, "-n", "true"], env=env, capture_output=True, timeout=4)
+                        can_nopass = (chk.returncode == 0)
+                    except Exception:
+                        can_nopass = False
+                    if can_nopass:
+                        cmd = [sudo_bin, "-n", "/bin/sh", "-c", wake_shell]
+                    elif isinstance(sudo_pw, str) and sudo_pw:
+                        cmd = [sudo_bin, "-S", "-p", "", "/bin/sh", "-c", wake_shell]
+                        stdin_bytes = (sudo_pw + "\n").encode("utf-8")
+                    else:
+                        return make_result(
+                            req_id,
+                            ok=False,
+                            error="SUDO_PASSWORD_REQUIRED: Unlocking and activating the seat0 session requires a one-time sudo password.",
+                            metadata=self.build_hello_metadata(),
+                        )
+                if cmd:
+                    subprocess.run(cmd, input=stdin_bytes, env=env, capture_output=True, timeout=10)
+                    time.sleep(0.5)
+
+        invalidate_display_context_cache()
+        env, _, _, has_x11, auth_ok, auth_err = gui_environment_and_geometry_detailed()
+        if has_x11 and auth_ok:
+            if xset:
+                try:
+                    subprocess.run([xset, "dpms", "force", "on"], env=env, capture_output=True, timeout=3)
+                    subprocess.run([xset, "s", "reset"], env=env, capture_output=True, timeout=3)
+                except Exception:
+                    pass
+            state, detail = inspect_x11_display_health(env)
+            if state == "active":
+                invalidate_display_context_cache()
+                return make_result(req_id, ok=True, text="Unlocked and activated existing X11 display.", metadata=self.build_hello_metadata())
+        else:
+            detail = auth_err or detail or "X11 display could not be authenticated after wake."
+        return make_result(
+            req_id,
+            ok=False,
+            error=f"DISPLAY_LOCKED: {detail or 'Display is still locked or blanked.'}",
+            metadata=self.build_hello_metadata(),
+        )
+
+    def _handle_gui_install_tools(self, req_id: str, args: dict) -> dict:
+        env = ensure_standard_path(os.environ.copy())
+        search_path = env.get("PATH") or DEFAULT_PATH
+        include_virtual = bool(args.get("include_virtual_desktop", False))
+        has_capture = has_screen_capture_tools(env, "x11")
+        has_input = has_gui_input_tools(env, "x11")
+        has_clip = has_clipboard_tools(env, "x11")
+        has_convert = shutil.which("convert", path=search_path) is not None
+        has_virtual = (
+            VIRTUAL_DISPLAY_MANAGER.is_available(env)
+            and shutil.which("xhost", path=search_path) is not None
+            and any(shutil.which(wm, path=search_path) is not None for wm in ("openbox", "fluxbox", "xfwm4", "metacity", "icewm"))
+        )
+        if has_capture and has_input and has_clip and has_convert and (not include_virtual or has_virtual):
+            return make_result(req_id, ok=True, text="GUI tools already installed.", metadata=self.build_hello_metadata())
+
+        if shutil.which("apt-get", path=search_path):
+            pkgs = "scrot xdotool xclip imagemagick ffmpeg" + (" xvfb openbox x11-xserver-utils xauth xterm" if include_virtual else "")
+            install_shell = f"DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq {pkgs}"
+        elif shutil.which("dnf", path=search_path):
+            pkgs = "scrot xdotool xclip ImageMagick ffmpeg" + (" xorg-x11-server-Xvfb openbox xorg-x11-xauth xterm xsetroot" if include_virtual else "")
+            install_shell = f"dnf install -y {pkgs}"
+        elif shutil.which("yum", path=search_path):
+            pkgs = "scrot xdotool xclip ImageMagick ffmpeg" + (" xorg-x11-server-Xvfb openbox xorg-x11-xauth xterm xsetroot" if include_virtual else "")
+            install_shell = f"yum install -y {pkgs}"
+        elif shutil.which("pacman", path=search_path):
+            pkgs = "scrot xdotool xclip imagemagick ffmpeg" + (" xorg-server-xvfb openbox xorg-xauth xterm xorg-xsetroot" if include_virtual else "")
+            install_shell = f"pacman -Sy --noconfirm {pkgs}"
+        elif shutil.which("apk", path=search_path):
+            pkgs = "scrot xdotool xclip imagemagick ffmpeg" + (" xvfb openbox xauth xterm" if include_virtual else "")
+            install_shell = f"apk add --no-cache {pkgs}"
+        elif shutil.which("zypper", path=search_path):
+            pkgs = "scrot xdotool xclip ImageMagick ffmpeg" + (" xorg-x11-server-Xvfb openbox xauth xterm" if include_virtual else "")
+            install_shell = f"zypper --non-interactive install {pkgs}"
+        else:
+            return make_result(req_id, ok=False, error="UNSUPPORTED_PKG_MANAGER: No supported package manager (apt/dnf/yum/pacman/apk/zypper) found.")
+
+        is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+        sudo_bin = shutil.which("sudo", path=search_path)
+        sudo_pw = args.get("sudo_password")
+        stdin_bytes = None
+
+        if is_root:
+            cmd = ["/bin/sh", "-c", install_shell]
+        elif sudo_bin:
+            can_nopass = False
+            try:
+                chk = subprocess.run([sudo_bin, "-n", "true"], env=env, capture_output=True, timeout=5)
+                can_nopass = (chk.returncode == 0)
+            except Exception:
+                can_nopass = False
+
+            if can_nopass:
+                cmd = [sudo_bin, "-n", "/bin/sh", "-c", install_shell]
+            elif isinstance(sudo_pw, str) and sudo_pw:
+                cmd = [sudo_bin, "-S", "-p", "", "/bin/sh", "-c", install_shell]
+                stdin_bytes = (sudo_pw + "\n").encode("utf-8")
+            else:
+                return make_result(
+                    req_id,
+                    ok=False,
+                    error="SUDO_PASSWORD_REQUIRED: Remote host requires a sudo password to install GUI tools.",
+                    metadata=self.build_hello_metadata(),
+                )
+        else:
+            return make_result(req_id, ok=False, error="SUDO_UNAVAILABLE: Neither root nor sudo is available on remote host.")
+
+        try:
+            proc = subprocess.run(cmd, input=stdin_bytes, env=env, capture_output=True, timeout=180)
+        except subprocess.TimeoutExpired:
+            return make_result(req_id, ok=False, error="INSTALL_TIMEOUT: Timed out installing GUI tools.", metadata=self.build_hello_metadata())
+        except OSError as exc:
+            return make_result(req_id, ok=False, error=f"INSTALL_FAILED: {exc}", metadata=self.build_hello_metadata())
+
+        if proc.returncode != 0:
+            err_tail = proc.stderr.decode("utf-8", errors="replace").strip()[-300:]
+            return make_result(
+                req_id,
+                ok=False,
+                error=f"INSTALL_FAILED: {err_tail or 'Package install failed.'}",
+                metadata=self.build_hello_metadata(),
+            )
+        label = "Virtual Desktop & GUI tools" if include_virtual else "GUI tools"
+        return make_result(req_id, ok=True, text=f"Installed {label}.", metadata=self.build_hello_metadata())
 
     def _handle_terminal_run(self, req_id: str, stream_id: int, args: dict) -> dict:
         command = args.get("command")
@@ -1133,14 +3775,27 @@ class AgentSession:
         shell = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
         cwd_fd, cwd_track_file = tempfile.mkstemp(prefix=".shermanst.cwd.")
         os.close(cwd_fd)
-        wrapped_cmd = f"{command}\n__sherman_ec=$?\npwd > {shlex.quote(cwd_track_file)}\nexit $__sherman_ec"
+        wrapped_cmd = (
+            f"__shermanst_save_cwd() {{ pwd > {shlex.quote(cwd_track_file)} 2>/dev/null || true; }}\n"
+            f"trap __shermanst_save_cwd EXIT\n"
+            f"{command}\n"
+        )
         shell_args = [shell, "-lc", wrapped_cmd] if shell.endswith("bash") else [shell, "-c", wrapped_cmd]
 
-        env = os.environ.copy()
-        env.setdefault("PATH", DEFAULT_PATH)
+        env = ensure_standard_path(os.environ.copy())
         env.setdefault("TERM", "xterm-256color")
         env.setdefault("LANG", "C.UTF-8")
+        if self.active_mode == "virtual":
+            v_ctx = self.current_display_context()
+            v_env = v_ctx.get("env") if isinstance(v_ctx, dict) else None
+            if isinstance(v_env, dict) and v_env.get("DISPLAY"):
+                for k in ("WAYLAND_DISPLAY", "WAYLAND_SOCKET", "GNOME_DESKTOP_SESSION_ID"):
+                    env.pop(k, None)
+                for k in ("DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_TYPE", "GDK_BACKEND", "QT_QPA_PLATFORM", "MOZ_ENABLE_WAYLAND", "ELECTRON_OZONE_PLATFORM_HINT", "OZONE_PLATFORM", "CLUTTER_BACKEND", "SDL_VIDEODRIVER", "NO_AT_BRIDGE"):
+                    if k in v_env:
+                        env[k] = v_env[k]
 
+        remote_started_at_ms = int(time.time() * 1000)
         try:
             proc = subprocess.Popen(
                 shell_args,
@@ -1162,9 +3817,15 @@ class AgentSession:
 
         stdout_buf = bytearray()
         stderr_buf = bytearray()
+        output_meta = {
+            "stdout_truncated": False,
+            "stderr_truncated": False,
+            "total_stdout_bytes": 0,
+            "total_stderr_bytes": 0,
+        }
         buf_lock = threading.Lock()
 
-        def pump(stream, kind_name: str, target_buf: bytearray):
+        def pump(stream, kind_name: str, target_buf: bytearray, total_key: str, trunc_key: str):
             if stream is None:
                 return
             while True:
@@ -1172,9 +3833,14 @@ class AgentSession:
                 if not chunk:
                     break
                 with buf_lock:
+                    output_meta[total_key] += len(chunk)
                     if len(target_buf) < MAX_CAPTURE_BYTES:
                         remaining = MAX_CAPTURE_BYTES - len(target_buf)
+                        if len(chunk) > remaining:
+                            output_meta[trunc_key] = True
                         target_buf.extend(chunk[:remaining])
+                    else:
+                        output_meta[trunc_key] = True
                 text = chunk.decode("utf-8", errors="replace")
                 if text:
                     self.transport.send_json(
@@ -1183,8 +3849,16 @@ class AgentSession:
                         stream_id=stream_id,
                     )
 
-        t_out = threading.Thread(target=pump, args=(proc.stdout, "stdout_chunk", stdout_buf), daemon=True)
-        t_err = threading.Thread(target=pump, args=(proc.stderr, "stderr_chunk", stderr_buf), daemon=True)
+        t_out = threading.Thread(
+            target=pump,
+            args=(proc.stdout, "stdout_chunk", stdout_buf, "total_stdout_bytes", "stdout_truncated"),
+            daemon=True,
+        )
+        t_err = threading.Thread(
+            target=pump,
+            args=(proc.stderr, "stderr_chunk", stderr_buf, "total_stderr_bytes", "stderr_truncated"),
+            daemon=True,
+        )
         t_out.start()
         t_err.start()
 
@@ -1204,9 +3878,19 @@ class AgentSession:
         finally:
             with self.lock:
                 self.active_procs.pop(req_id, None)
+                was_canceled = req_id in self.canceled_ops
+                self.canceled_ops.discard(req_id)
 
-        t_out.join(timeout=2)
-        t_err.join(timeout=2)
+        t_out.join(timeout=0.5)
+        t_err.join(timeout=0.5)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        t_out.join(timeout=0.2)
+        t_err.join(timeout=0.2)
 
         final_cwd = run_cwd
         try:
@@ -1223,20 +3907,63 @@ class AgentSession:
             except OSError:
                 pass
 
-        stdout_text = stdout_buf.decode("utf-8", errors="replace")
-        stderr_text = stderr_buf.decode("utf-8", errors="replace")
+        def decode_clean_utf8(raw_bytes: bytearray, truncated: bool) -> str:
+            if not raw_bytes:
+                return ""
+            end = len(raw_bytes)
+            if truncated:
+                # Trim incomplete trailing UTF-8 multibyte sequence at capture boundary.
+                i = max(0, end - 3)
+                while i < end:
+                    b = raw_bytes[i]
+                    if b < 0x80:
+                        i += 1
+                        continue
+                    if (b & 0xE0) == 0xC0:
+                        seq_len = 2
+                    elif (b & 0xF0) == 0xE0:
+                        seq_len = 3
+                    elif (b & 0xF8) == 0xF0:
+                        seq_len = 4
+                    else:
+                        i += 1
+                        continue
+                    if i + seq_len > end:
+                        end = i
+                        break
+                    i += seq_len
+            return bytes(raw_bytes[:end]).decode("utf-8", errors="replace")
+
+        with buf_lock:
+            stdout_truncated = bool(output_meta["stdout_truncated"])
+            stderr_truncated = bool(output_meta["stderr_truncated"])
+            total_stdout_bytes = int(output_meta["total_stdout_bytes"])
+            total_stderr_bytes = int(output_meta["total_stderr_bytes"])
+
+        stdout_text = decode_clean_utf8(stdout_buf, stdout_truncated)
+        stderr_text = decode_clean_utf8(stderr_buf, stderr_truncated)
         exit_code = int(proc.returncode if proc.returncode is not None else -1)
+        any_truncated = stdout_truncated or stderr_truncated
 
         return make_result(
             req_id,
-            ok=(not timed_out and exit_code == 0),
+            ok=(not was_canceled),
             text=stdout_text,
+            error=("Command canceled by user." if was_canceled else None),
             metadata={
                 "exit_code": exit_code,
                 "stdout": stdout_text,
                 "stderr": stderr_text,
+                "truncated": any_truncated,
+                "stdout_truncated": stdout_truncated,
+                "stderr_truncated": stderr_truncated,
+                "total_stdout_bytes": total_stdout_bytes,
+                "total_stderr_bytes": total_stderr_bytes,
+                "capture_limit_bytes": MAX_CAPTURE_BYTES,
                 "timed_out": timed_out,
+                "canceled": was_canceled,
                 "working_directory": final_cwd,
+                "remote_started_at_ms": remote_started_at_ms,
             },
         )
 
@@ -1247,7 +3974,9 @@ class AgentSession:
         expected_size = int(args.get("expected_size") or 0)
         expected_sha256 = str(args.get("expected_sha256") or "").strip().lower()
         if expected_size < 0 or len(expected_sha256) != 64:
-            return make_result(req_id, ok=False, error="bridge.begin_upload requires valid expected_size and 64-char sha256.")
+            return make_result(req_id, ok=False, error="INVALID_ARGUMENT: bridge.begin_upload requires valid expected_size and 64-char sha256.")
+        if expected_size > MAX_BRIDGE_BYTES:
+            return make_result(req_id, ok=False, error=f"PAYLOAD_TOO_LARGE: Transfer size ({expected_size} bytes) exceeds {MAX_BRIDGE_BYTES} byte limit.")
         try:
             parent_fd, tmp_fd, tmp_name, leaf, canonical = self.pinned_fs.open_upload_staging(target_path)
             transfer = UploadTransfer(
@@ -1298,6 +4027,15 @@ class AgentSession:
         except PinnedRootError as exc:
             return make_result(req_id, ok=False, error=str(exc))
 
+        if total_size > MAX_BRIDGE_BYTES:
+            os.close(file_fd)
+            return make_result(
+                req_id,
+                ok=False,
+                error=f"PAYLOAD_TOO_LARGE: Target file '{canonical}' ({total_size} bytes) exceeds {MAX_BRIDGE_BYTES} byte bridge limit.",
+                metadata={"total_bytes": total_size, "target_path": canonical},
+            )
+
         def stream_chunks():
             hasher = hashlib.sha256()
             sent = 0
@@ -1334,87 +4072,205 @@ class AgentSession:
         )
 
 
-def handle_clipboard_get(req_id: str) -> dict:
-    env, _, _, has_display = gui_environment_and_geometry()
-    if not has_display:
-        return make_result(req_id, ok=False, error="HEADLESS_NO_DISPLAY: No active display for clipboard access.")
+def check_display_context_usable(ctx: dict):
+    if not ctx["has_display"]:
+        return "HEADLESS_NO_DISPLAY: Remote host is headless or has no active graphical display."
+    state = ctx["display_state"]
+    detail = ctx.get("display_state_detail") or ""
+    if state == "locked_or_blanked":
+        return f"DISPLAY_LOCKED: {detail or 'Existing desktop display is locked or blanked.'} Unlock the screen, run display.wake (with unlock_session_with_sudo if on greeter VT), or switch to Virtual Desktop mode."
+    if state == "portal_consent_required":
+        return f"PORTAL_CONSENT_REQUIRED: {detail or 'GNOME/KDE Wayland requires portal consent or Virtual Desktop mode.'}"
+    return None
+
+
+def attempt_dpms_wake_if_needed(ctx: dict) -> tuple:
+    detail = ctx.get("display_state_detail") or ""
+    if (
+        ctx.get("has_display")
+        and ctx.get("display_state") == "locked_or_blanked"
+        and ctx.get("display_backend", "").startswith("x11")
+        and "DPMS" in detail
+    ):
+        env = ctx.get("env") or ensure_standard_path(os.environ.copy())
+        xset = shutil.which("xset", path=env.get("PATH") or DEFAULT_PATH)
+        if xset:
+            try:
+                subprocess.run([xset, "dpms", "force", "on"], env=env, capture_output=True, timeout=3)
+                subprocess.run([xset, "s", "reset"], env=env, capture_output=True, timeout=3)
+            except Exception:
+                pass
+            invalidate_display_context_cache()
+            ctx = resolve_display_context("existing")
+    return ctx, check_display_context_usable(ctx)
+
+
+def handle_clipboard_get(req_id: str, ctx=None) -> dict:
+    ctx = ctx or resolve_display_context("existing")
+    gate_err = check_display_context_usable(ctx)
+    if gate_err:
+        return make_result(req_id, ok=False, error=gate_err)
+    env = ctx["env"]
+    backend = ctx["display_backend"]
     search_path = env.get("PATH") or DEFAULT_PATH
-    xclip = shutil.which("xclip", path=search_path)
-    xsel = shutil.which("xsel", path=search_path)
-    if xclip:
-        proc = subprocess.run([xclip, "-selection", "clipboard", "-o"], env=env, capture_output=True, timeout=3)
-        content = proc.stdout.decode("utf-8", errors="replace") if proc.returncode == 0 else ""
-    elif xsel:
-        proc = subprocess.run([xsel, "--clipboard", "--output"], env=env, capture_output=True, timeout=3)
+    if backend in ("wayland_wlroots", "wayland_portal"):
+        wl_paste = shutil.which("wl-paste", path=search_path)
+        if not wl_paste:
+            return make_result(req_id, ok=False, error="wl-clipboard (wl-paste) not installed.")
+        proc = subprocess.run([wl_paste, "--no-newline"], env=env, capture_output=True, timeout=3)
         content = proc.stdout.decode("utf-8", errors="replace") if proc.returncode == 0 else ""
     else:
-        return make_result(req_id, ok=False, error="Clipboard tools (xclip/xsel) not installed.")
+        xclip = shutil.which("xclip", path=search_path)
+        xsel = shutil.which("xsel", path=search_path)
+        if xclip:
+            proc = subprocess.run([xclip, "-selection", "clipboard", "-o"], env=env, capture_output=True, timeout=3)
+            content = proc.stdout.decode("utf-8", errors="replace") if proc.returncode == 0 else ""
+        elif xsel:
+            proc = subprocess.run([xsel, "--clipboard", "--output"], env=env, capture_output=True, timeout=3)
+            content = proc.stdout.decode("utf-8", errors="replace") if proc.returncode == 0 else ""
+        else:
+            return make_result(req_id, ok=False, error="Clipboard tools (xclip/xsel) not installed.")
 
     bounded = content.encode("utf-8")[:MAX_CLIPBOARD_BYTES].decode("utf-8", errors="ignore")
     return make_result(req_id, ok=True, text=bounded, metadata={"byte_count": len(bounded.encode("utf-8"))})
 
 
-def handle_clipboard_set(req_id: str, args: dict) -> dict:
+def handle_clipboard_set(req_id: str, args: dict, ctx=None) -> dict:
     text = args.get("text")
     if not isinstance(text, str):
         return make_result(req_id, ok=False, error="clipboard.set requires string text.")
     bounded = text.encode("utf-8")[:MAX_CLIPBOARD_BYTES].decode("utf-8", errors="ignore")
-    env, _, _, has_display = gui_environment_and_geometry()
-    if not has_display:
-        return make_result(req_id, ok=False, error="HEADLESS_NO_DISPLAY: No active display for clipboard access.")
+    ctx = ctx or resolve_display_context("existing")
+    gate_err = check_display_context_usable(ctx)
+    if gate_err:
+        return make_result(req_id, ok=False, error=gate_err)
+    env = ctx["env"]
+    backend = ctx["display_backend"]
     search_path = env.get("PATH") or DEFAULT_PATH
-    xclip = shutil.which("xclip", path=search_path)
-    xsel = shutil.which("xsel", path=search_path)
-    if xclip:
-        cmd = [xclip, "-selection", "clipboard", "-i"]
-    elif xsel:
-        cmd = [xsel, "--clipboard", "--input"]
+    if backend in ("wayland_wlroots", "wayland_portal"):
+        wl_copy = shutil.which("wl-copy", path=search_path)
+        if not wl_copy:
+            return make_result(req_id, ok=False, error="wl-clipboard (wl-copy) not installed.")
+        cmd = [wl_copy]
     else:
-        return make_result(req_id, ok=False, error="Clipboard tools (xclip/xsel) not installed.")
+        xclip = shutil.which("xclip", path=search_path)
+        xsel = shutil.which("xsel", path=search_path)
+        if xclip:
+            cmd = [xclip, "-selection", "clipboard", "-i"]
+        elif xsel:
+            cmd = [xsel, "--clipboard", "--input"]
+        else:
+            return make_result(req_id, ok=False, error="Clipboard tools (xclip/xsel) not installed.")
     proc = subprocess.run(cmd, input=bounded.encode("utf-8"), env=env, capture_output=True, timeout=3)
     if proc.returncode != 0:
-        return make_result(req_id, ok=False, error="Failed to update X11 clipboard.")
+        return make_result(req_id, ok=False, error="Failed to update remote clipboard.")
     nbytes = len(bounded.encode("utf-8"))
     return make_result(req_id, ok=True, text=f"Pushed {nbytes} byte(s) to target clipboard.", metadata={"byte_count": nbytes})
 
 
-def handle_screen_capture(req_id: str, args: dict) -> dict:
-    env, logical_w, logical_h, has_display = gui_environment_and_geometry()
-    if not has_display:
-        return make_result(
-            req_id,
-            ok=False,
-            error="HEADLESS_NO_DISPLAY: Remote host is headless or has no active graphical X11/Wayland display.",
-        )
+def handle_screen_capture(req_id: str, args: dict, ctx=None, streamer=None) -> dict:
+    ctx = ctx or resolve_display_context("existing")
+    ctx, gate_err = attempt_dpms_wake_if_needed(ctx)
+    if gate_err:
+        return make_result(req_id, ok=False, error=gate_err)
+    env = ctx["env"]
+    logical_w = ctx["width"]
+    logical_h = ctx["height"]
+    backend = ctx["display_backend"]
     search_path = env.get("PATH") or DEFAULT_PATH
-    scrot_bin = shutil.which("scrot", path=search_path)
-    import_bin = shutil.which("import", path=search_path)
-    grim_bin = shutil.which("grim", path=search_path)
     convert_bin = shutil.which("convert", path=search_path)
-    if not (scrot_bin or import_bin or grim_bin):
-        return make_result(
-            req_id,
-            ok=False,
-            error="No capture binary (scrot/import/grim) installed on remote host.",
-        )
     max_width = max(320, min(1920, int(args.get("max_width") or 1280)))
     fmt = "png" if args.get("format") == "png" else "jpeg"
     ext = "png" if fmt == "png" else "jpg"
     mime = "image/png" if fmt == "png" else "image/jpeg"
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        raw_path = os.path.join(tmpdir, f"capture.{ext}")
-        scaled_path = os.path.join(tmpdir, f"scaled.{ext}")
+    if streamer is not None and fmt == "jpeg" and streamer.latest_frame is not None:
+        lw, lh, jpeg_data, ts = streamer.latest_frame
+        if (time.monotonic() - ts) < 1.2 and len(jpeg_data) <= MAX_IMAGE_RAW_BYTES:
+            return make_result(
+                req_id,
+                ok=True,
+                image_b64=base64.b64encode(jpeg_data).decode("ascii"),
+                image_mime="image/jpeg",
+                metadata={
+                    "display_id": 1,
+                    "logical_width": lw,
+                    "logical_height": lh,
+                    "scale_factor": 1.0,
+                    "image_width": lw,
+                    "image_height": lh,
+                    "display_backend": backend,
+                    "redacted_window_count": 0,
+                },
+            )
 
-        if scrot_bin:
-            proc = subprocess.run([scrot_bin, "-z", raw_path], env=env, capture_output=True, text=True, timeout=6)
-        elif import_bin:
-            proc = subprocess.run([import_bin, "-window", "root", raw_path], env=env, capture_output=True, text=True, timeout=6)
-        else:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        if backend == "wayland_portal":
+            raw_path = os.path.join(tmpdir, f"capture.{ext}")
+            scaled_path = os.path.join(tmpdir, f"scaled.{ext}")
+            gst_bin = shutil.which("gst-launch-1.0", path=search_path)
+            ffmpeg_bin = shutil.which("ffmpeg", path=search_path)
+            if WAYLAND_PORTAL_SESSION.is_active and gst_bin and WAYLAND_PORTAL_SESSION.pw_fd is not None:
+                pw_fd = WAYLAND_PORTAL_SESSION.pw_fd
+                node_id = WAYLAND_PORTAL_SESSION.node_id
+                enc = "pngenc" if fmt == "png" else "jpegenc quality=80"
+                cmd = [
+                    gst_bin, "-q",
+                    "pipewiresrc", f"fd={pw_fd}", f"path={node_id}", "num-buffers=1",
+                    "!", "videoconvert", "!", *enc.split(),
+                    "!", "filesink", f"location={raw_path}",
+                ]
+                proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=8, pass_fds=(pw_fd,))
+            elif ffmpeg_bin and has_kmsgrab_access(env):
+                cmd = [
+                    ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "kmsgrab", "-i", "-", "-frames:v", "1",
+                    "-vf", f"hwdownload,format=bgr0,scale=w='min(iw,{max_width})':h=-2",
+                    raw_path,
+                ]
+                proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=8)
+            else:
+                return make_result(req_id, ok=False, error="PORTAL_CONSENT_REQUIRED: Connect Wayland Portal or configure Unattended Wayland (gstreamer1.0-pipewire / ffmpeg kmsgrab).")
+        elif backend == "wayland_wlroots":
+            grim_bin = shutil.which("grim", path=search_path)
+            if not grim_bin:
+                return make_result(req_id, ok=False, error="grim is not installed for Wayland capture.")
+            raw_path = os.path.join(tmpdir, "capture.png")
+            scaled_path = os.path.join(tmpdir, f"scaled.{ext}")
+            if not convert_bin:
+                mime = "image/png"
             proc = subprocess.run([grim_bin, raw_path], env=env, capture_output=True, text=True, timeout=6)
+        else:
+            scrot_bin = shutil.which("scrot", path=search_path)
+            import_bin = shutil.which("import", path=search_path)
+            xfce_shot_bin = shutil.which("xfce4-screenshooter", path=search_path)
+            if not (scrot_bin or import_bin or xfce_shot_bin):
+                return make_result(
+                    req_id,
+                    ok=False,
+                    error="No capture binary (scrot/import/xfce4-screenshooter) installed on remote host.",
+                )
+            raw_ext = "png" if (not scrot_bin and not import_bin and xfce_shot_bin) else ext
+            raw_path = os.path.join(tmpdir, f"capture.{raw_ext}")
+            scaled_path = os.path.join(tmpdir, f"scaled.{ext}")
+            if raw_ext == "png" and not convert_bin:
+                mime = "image/png"
+            if scrot_bin:
+                proc = subprocess.run([scrot_bin, "-z", raw_path], env=env, capture_output=True, text=True, timeout=6)
+            elif import_bin:
+                proc = subprocess.run([import_bin, "-window", "root", raw_path], env=env, capture_output=True, text=True, timeout=6)
+            else:
+                proc = subprocess.run([xfce_shot_bin, "-f", "-s", raw_path], env=env, capture_output=True, text=True, timeout=6)
 
         if proc.returncode != 0 or not os.path.exists(raw_path):
-            return make_result(req_id, ok=False, error=f"DISPLAY_DISCONNECTED: Screen capture failed: {proc.stderr.strip()}")
+            err_text = (proc.stderr or proc.stdout or "").strip()
+            if is_x11_auth_error(err_text):
+                return make_result(
+                    req_id,
+                    ok=False,
+                    error=f"DISPLAY_LOCKED: X11 authentication rejected ({err_text[:160]}). Switch to Virtual Desktop for an isolated session, or grant local X11 access.",
+                )
+            return make_result(req_id, ok=False, error=f"DISPLAY_DISCONNECTED: Screen capture failed: {err_text}")
 
         final_path = raw_path
         img_w, img_h = logical_w, logical_h
@@ -1453,16 +4309,138 @@ def handle_screen_capture(req_id: str, args: dict) -> dict:
                 "scale_factor": 1.0,
                 "image_width": img_w,
                 "image_height": img_h,
+                "display_backend": backend,
                 "redacted_window_count": 0,
             },
         )
 
 
-def handle_gui_action(req_id: str, method: str, args: dict) -> dict:
-    env, logical_w, logical_h, has_display = gui_environment_and_geometry()
-    if not has_display:
-        return make_result(req_id, ok=False, error="HEADLESS_NO_DISPLAY: No active graphical display on target.")
+def handle_gui_action(req_id: str, method: str, args: dict, ctx=None) -> dict:
+    ctx = ctx or resolve_display_context("existing")
+    ctx, gate_err = attempt_dpms_wake_if_needed(ctx)
+    if gate_err:
+        return make_result(req_id, ok=False, error=gate_err)
+    env = ctx["env"]
+    logical_w = ctx["width"]
+    logical_h = ctx["height"]
+    backend = ctx["display_backend"]
     search_path = env.get("PATH") or DEFAULT_PATH
+
+    if backend == "wayland_portal":
+        use_portal = WAYLAND_PORTAL_SESSION.is_active
+        use_uinput = (not use_portal) and has_uinput_access()
+        if not use_portal and not use_uinput:
+            return make_result(req_id, ok=False, error="PORTAL_CONSENT_REQUIRED: Connect Wayland Portal or configure /dev/uinput for Wayland input.")
+        if method == "gui.click":
+            x, y = args.get("x"), args.get("y")
+            if x is None or y is None:
+                return make_result(req_id, ok=False, error="gui.click requires numeric x and y.")
+            button = str(args.get("button") or "left").lower()
+            ix, iy = int(round(float(x))), int(round(float(y)))
+            ok = WAYLAND_PORTAL_SESSION.click(ix, iy, button) if use_portal else FAST_UINPUT.click(ix, iy, button, logical_w, logical_h)
+            if ok:
+                return make_result(req_id, ok=True, text=f"Clicked ({ix}, {iy}) [{button}] via {'portal' if use_portal else 'uinput'}.", metadata={"logical_width": logical_w, "logical_height": logical_h})
+            return make_result(req_id, ok=False, error="Wayland click injection failed.")
+        if method == "gui.drag":
+            sx, sy, ex, ey = args.get("start_x"), args.get("start_y"), args.get("end_x"), args.get("end_y")
+            if None in (sx, sy, ex, ey):
+                return make_result(req_id, ok=False, error="gui.drag requires numeric start_x, start_y, end_x, and end_y.")
+            button = str(args.get("button") or "left").lower()
+            isx, isy, iex, iey = int(round(float(sx))), int(round(float(sy))), int(round(float(ex))), int(round(float(ey)))
+            ok = WAYLAND_PORTAL_SESSION.drag(isx, isy, iex, iey, button) if use_portal else FAST_UINPUT.drag(isx, isy, iex, iey, button, logical_w, logical_h)
+            if ok:
+                return make_result(req_id, ok=True, text=f"Dragged ({isx}, {isy}) -> ({iex}, {iey}) [{button}].", metadata={"logical_width": logical_w, "logical_height": logical_h})
+            return make_result(req_id, ok=False, error="Wayland drag injection failed.")
+        if method == "gui.scroll":
+            x, y = args.get("x"), args.get("y")
+            if x is None or y is None:
+                return make_result(req_id, ok=False, error="gui.scroll requires numeric x and y.")
+            dx, dy = int(args.get("delta_x") or 0), int(args.get("delta_y") or 0)
+            ix, iy = int(round(float(x))), int(round(float(y)))
+            ok = WAYLAND_PORTAL_SESSION.scroll(ix, iy, dx, dy) if use_portal else FAST_UINPUT.scroll(ix, iy, dx, dy, logical_w, logical_h)
+            if ok:
+                return make_result(req_id, ok=True, text=f"Scrolled at ({ix}, {iy}) delta=({dx}, {dy}).", metadata={"logical_width": logical_w, "logical_height": logical_h})
+            return make_result(req_id, ok=False, error="Wayland scroll injection failed.")
+        if method == "gui.type":
+            text = args.get("text")
+            if not isinstance(text, str):
+                return make_result(req_id, ok=False, error="gui.type requires string text.")
+            press_enter = bool(args.get("press_enter", False))
+            ok = WAYLAND_PORTAL_SESSION.type_text(text, press_enter) if use_portal else FAST_UINPUT.type_text(text, press_enter)
+            if ok:
+                return make_result(req_id, ok=True, text=f"Typed {len(text)} char(s).")
+            return make_result(req_id, ok=False, error="Wayland type injection failed.")
+        if method == "gui.hotkey":
+            keys = args.get("keys") or []
+            if not isinstance(keys, list) or not keys:
+                return make_result(req_id, ok=False, error="gui.hotkey requires non-empty keys array.")
+            ok = WAYLAND_PORTAL_SESSION.hotkey(keys) if use_portal else FAST_UINPUT.hotkey(keys)
+            if ok:
+                return make_result(req_id, ok=True, text=f"Sent hotkey {'+'.join(str(k) for k in keys)}.")
+            return make_result(req_id, ok=False, error="Wayland hotkey injection failed.")
+        return make_result(req_id, ok=False, error=f"Unsupported GUI method: {method}")
+
+    if backend == "wayland_wlroots":
+        wtype = shutil.which("wtype", path=search_path)
+        if method == "gui.type" and wtype:
+            text = args.get("text")
+            if not isinstance(text, str):
+                return make_result(req_id, ok=False, error="gui.type requires string text.")
+            proc = subprocess.run([wtype, "--", text], env=env, capture_output=True, text=True, timeout=15)
+            if proc.returncode != 0:
+                return make_result(req_id, ok=False, error=proc.stderr.strip() or "wtype failed.")
+            if bool(args.get("press_enter", False)):
+                subprocess.run([wtype, "-k", "Return"], env=env, capture_output=True, timeout=3)
+            return make_result(req_id, ok=True, text=f"Typed {len(text)} char(s) via wtype.")
+        return make_result(req_id, ok=False, error="Wayland wlroots pointer/hotkey injection requires Virtual Desktop mode or ydotool daemon.")
+
+    # Fast in-process X11 XTest path (<5ms) before falling back to xdotool subprocess
+    if method == "gui.click":
+        x, y = args.get("x"), args.get("y")
+        if x is not None and y is not None:
+            button = str(args.get("button") or "left").lower()
+            ix, iy = int(round(float(x))), int(round(float(y)))
+            if FAST_X11_INPUT.click(env, ix, iy, button):
+                return make_result(req_id, ok=True, text=f"Clicked ({ix}, {iy}) [{button}] via XTest.", metadata={"logical_width": logical_w, "logical_height": logical_h})
+    elif method == "gui.drag":
+        sx, sy, ex, ey = args.get("start_x"), args.get("start_y"), args.get("end_x"), args.get("end_y")
+        if None not in (sx, sy, ex, ey):
+            button = str(args.get("button") or "left").lower()
+            isx, isy, iex, iey = int(round(float(sx))), int(round(float(sy))), int(round(float(ex))), int(round(float(ey)))
+            if FAST_X11_INPUT.drag(env, isx, isy, iex, iey, button):
+                return make_result(req_id, ok=True, text=f"Dragged ({isx}, {isy}) -> ({iex}, {iey}) [{button}] via XTest.", metadata={"logical_width": logical_w, "logical_height": logical_h})
+    elif method == "gui.scroll":
+        x, y = args.get("x"), args.get("y")
+        if x is not None and y is not None:
+            dx, dy = int(args.get("delta_x") or 0), int(args.get("delta_y") or 0)
+            ix, iy = int(round(float(x))), int(round(float(y)))
+            if FAST_X11_INPUT.scroll(env, ix, iy, dx, dy):
+                return make_result(req_id, ok=True, text=f"Scrolled at ({ix}, {iy}) delta=({dx}, {dy}) via XTest.", metadata={"logical_width": logical_w, "logical_height": logical_h})
+    elif method == "gui.hotkey":
+        keys = args.get("keys") or []
+        if isinstance(keys, list) and keys and FAST_X11_INPUT.hotkey(env, keys):
+            return make_result(req_id, ok=True, text=f"Sent hotkey {'+'.join(str(k) for k in keys)} via XTest.")
+    elif method == "gui.type":
+        text = args.get("text")
+        press_enter = bool(args.get("press_enter", False))
+        if isinstance(text, str):
+            # Fast multiline / long-payload path (>200 chars or multiline): use clipboard paste
+            # via xclip/xsel + Ctrl+V so 1,000+ character inputs finish in milliseconds.
+            if len(text) > 200 or "\n" in text:
+                clip_bin = shutil.which("xclip", path=search_path) or shutil.which("xsel", path=search_path)
+                if clip_bin:
+                    try:
+                        clip_cmd = [clip_bin, "-selection", "clipboard"] if clip_bin.endswith("xclip") else [clip_bin, "-b", "-i"]
+                        proc = subprocess.run(clip_cmd, input=text.encode("utf-8"), env=env, timeout=3, check=False)
+                        if proc.returncode == 0 and FAST_X11_INPUT.hotkey(env, ["ctrl", "v"]):
+                            if press_enter:
+                                FAST_X11_INPUT.hotkey(env, ["return"])
+                            return make_result(req_id, ok=True, text=f"Pasted {len(text)} char(s) via clipboard + XTest Ctrl+V.")
+                    except Exception:
+                        pass
+            if FAST_X11_INPUT.type_text(env, text, press_enter):
+                return make_result(req_id, ok=True, text=f"Typed {len(text)} char(s) via XTest.")
+
     xdotool = shutil.which("xdotool", path=search_path)
     if not xdotool:
         return make_result(req_id, ok=False, error="xdotool is not installed on target host.")
@@ -1476,13 +4454,34 @@ def handle_gui_action(req_id: str, method: str, args: dict) -> dict:
         if button == "right":
             cmd = [xdotool, "mousemove", "--sync", str(ix), str(iy), "click", "3"]
         elif button == "double":
-            cmd = [xdotool, "mousemove", "--sync", str(ix), str(iy), "click", "--repeat", "2", "1"]
+            cmd = [xdotool, "mousemove", "--sync", str(ix), str(iy), "click", "--repeat", "2", "--delay", "60", "1"]
         else:
             cmd = [xdotool, "mousemove", "--sync", str(ix), str(iy), "click", "1"]
         proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=5)
         if proc.returncode != 0:
             return make_result(req_id, ok=False, error=proc.stderr.strip() or "xdotool click failed.")
         return make_result(req_id, ok=True, text=f"Clicked ({ix}, {iy}) [{button}].", metadata={"logical_width": logical_w, "logical_height": logical_h})
+
+    if method == "gui.drag":
+        sx, sy = args.get("start_x"), args.get("start_y")
+        ex, ey = args.get("end_x"), args.get("end_y")
+        if sx is None or sy is None or ex is None or ey is None:
+            return make_result(req_id, ok=False, error="gui.drag requires numeric start_x, start_y, end_x, and end_y.")
+        button = str(args.get("button") or "left").lower()
+        btn_num = "3" if button == "right" else ("2" if button == "middle" else "1")
+        isx, isy = int(round(float(sx))), int(round(float(sy)))
+        iex, iey = int(round(float(ex))), int(round(float(ey)))
+        cmd = [xdotool, "mousemove", "--sync", str(isx), str(isy), "mousedown", btn_num, "sleep", "0.05"]
+        steps = 5
+        for step in range(1, steps + 1):
+            mx = int(round(isx + (iex - isx) * (step / steps)))
+            my = int(round(isy + (iey - isy) * (step / steps)))
+            cmd.extend(["mousemove", "--sync", str(mx), str(my), "sleep", "0.02"])
+        cmd.extend(["sleep", "0.03", "mouseup", btn_num])
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=8)
+        if proc.returncode != 0:
+            return make_result(req_id, ok=False, error=proc.stderr.strip() or "xdotool drag failed.")
+        return make_result(req_id, ok=True, text=f"Dragged ({isx}, {isy}) -> ({iex}, {iey}) [{button}].", metadata={"logical_width": logical_w, "logical_height": logical_h})
 
     if method == "gui.type":
         text = args.get("text")
@@ -1541,14 +4540,16 @@ def handle_gui_action(req_id: str, method: str, args: dict) -> dict:
     return make_result(req_id, ok=False, error=f"Unsupported GUI method: {method}")
 
 
-def handle_app_open(req_id: str, args: dict) -> dict:
+def handle_app_open(req_id: str, args: dict, ctx=None) -> dict:
     app_id = args.get("bundle_identifier")
     if not isinstance(app_id, str) or not app_id.strip():
         return make_result(req_id, ok=False, error="app.open requires bundle_identifier / application name.")
     target = app_id.strip()
-    env, _, _, has_display = gui_environment_and_geometry()
-    if not has_display:
-        return make_result(req_id, ok=False, error="HEADLESS_NO_DISPLAY: Cannot open GUI application on a headless host.")
+    ctx = ctx or resolve_display_context("existing")
+    gate_err = check_display_context_usable(ctx)
+    if gate_err:
+        return make_result(req_id, ok=False, error=gate_err)
+    env = ctx["env"]
     search_path = env.get("PATH") or DEFAULT_PATH
     candidate = target.split(".")[-1] if "." in target else target
     exe = (
@@ -1593,6 +4594,7 @@ def serve_transport(transport: FrameTransport, pinned_root: str, emit_hello: boo
                 if isinstance(req, dict):
                     threading.Thread(target=session.handle_request, args=(stream_id, req), daemon=True).start()
     finally:
+        session.streamer.stop()
         with session.lock:
             for transfer in list(session.uploads.values()):
                 transfer.abort()
@@ -1600,11 +4602,79 @@ def serve_transport(transport: FrameTransport, pinned_root: str, emit_hello: boo
         pinned_fs.close()
 
 
+def _current_agent_sha256() -> str:
+    try:
+        if os.path.isfile(__file__):
+            with open(__file__, "rb") as fh:
+                return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        pass
+    return AGENT_SHA256
+
+
+def _terminate_pid_safely(pid: int):
+    if not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return
+        time.sleep(0.05)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
 def serve_attach_relay(sock_path: str, pinned_root: str, session_id: str):
     cache_dir = os.path.join(os.path.expanduser("~"), ".cache", "shermanst")
     os.makedirs(cache_dir, mode=0o700, exist_ok=True)
     os.chmod(cache_dir, 0o700)
     resolved_sock = os.path.abspath(os.path.expanduser(sock_path or os.path.join(cache_dir, f"session-{session_id}.sock")))
+    meta_path = resolved_sock + ".meta.json"
+    expected_sha = _current_agent_sha256()
+    expected_root = os.path.realpath(os.path.expanduser(pinned_root))
+
+    def _handle_exit_signal(signum, frame):
+        raise SystemExit(0)
+
+    for sig_name in ("SIGTERM", "SIGHUP", "SIGINT"):
+        sig_val = getattr(signal, sig_name, None)
+        if sig_val is not None:
+            try:
+                signal.signal(sig_val, _handle_exit_signal)
+            except Exception:
+                pass
+
+    if os.path.exists(resolved_sock):
+        stale = False
+        stale_pid = None
+        try:
+            with open(meta_path, "r", encoding="utf-8") as fh:
+                meta = json.load(fh)
+            if not isinstance(meta, dict):
+                stale = True
+            else:
+                stale_pid = meta.get("pid")
+                if meta.get("agent_sha256") != expected_sha or meta.get("pinned_root") != expected_root:
+                    stale = True
+        except Exception:
+            stale = True
+        if stale:
+            if isinstance(stale_pid, int):
+                _terminate_pid_safely(stale_pid)
+            for p in (resolved_sock, meta_path):
+                try:
+                    if os.path.exists(p):
+                        os.unlink(p)
+                except OSError:
+                    pass
 
     def try_connect():
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1617,11 +4687,12 @@ def serve_attach_relay(sock_path: str, pinned_root: str, session_id: str):
 
     client = try_connect()
     if client is None and os.path.exists(__file__):
-        try:
-            if os.path.exists(resolved_sock):
-                os.unlink(resolved_sock)
-        except OSError:
-            pass
+        for p in (resolved_sock, meta_path):
+            try:
+                if os.path.exists(p):
+                    os.unlink(p)
+            except OSError:
+                pass
         subprocess.Popen(
             [sys.executable, "-u", os.path.abspath(__file__), "--daemon-socket", resolved_sock, "--root", pinned_root],
             stdin=subprocess.DEVNULL,
@@ -1658,28 +4729,54 @@ def serve_attach_relay(sock_path: str, pinned_root: str, session_id: str):
                 sent = 0
                 while sent < len(chunk):
                     sent += os.write(out_fd, mv[sent:])
+    except (SystemExit, BrokenPipeError, ConnectionResetError, OSError):
+        pass
     finally:
-        client.close()
+        try:
+            client.close()
+        except OSError:
+            pass
 
 
 def run_daemon_socket(sock_path: str, pinned_root: str):
     parent = os.path.dirname(sock_path)
     os.makedirs(parent, mode=0o700, exist_ok=True)
     os.chmod(parent, 0o700)
+    meta_path = sock_path + ".meta.json"
     if os.path.exists(sock_path):
         os.unlink(sock_path)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(sock_path)
     os.chmod(sock_path, 0o600)
-    srv.listen(4)
+    srv.listen(8)
     pinned_fs = PinnedRootFS(pinned_root)
     shared_cwd = {"cwd": pinned_fs.root_path}
+    cwd_lock = threading.Lock()
+    active_conn_lock = threading.Lock()
+    active_conn = {"sock": None}
+
     try:
-        while True:
-            conn, _ = srv.accept()
-            t = FrameTransport.from_socket(conn, v2_default=True)
-            session = AgentSession(pinned_fs, t)
+        meta_tmp = f"{meta_path}.{os.getpid()}.tmp"
+        meta_payload = json.dumps({
+            "pid": os.getpid(),
+            "agent_sha256": _current_agent_sha256(),
+            "pinned_root": pinned_fs.root_path,
+        }).encode("utf-8")
+        fd = os.open(meta_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, meta_payload)
+        finally:
+            os.close(fd)
+        os.replace(meta_tmp, meta_path)
+    except OSError:
+        pass
+
+    def _serve_client(conn):
+        t = FrameTransport.from_socket(conn, v2_default=True)
+        session = AgentSession(pinned_fs, t)
+        with cwd_lock:
             session.cwd = shared_cwd["cwd"]
+        try:
             t.send_json(KIND_RPC_EVENT, {"kind": "hello", "ok": True, "metadata": session.build_hello_metadata()}, stream_id=0)
             while True:
                 frame = t.recv_frame()
@@ -1687,15 +4784,67 @@ def run_daemon_socket(sock_path: str, pinned_root: str):
                     break
                 kind, stream_id, payload = frame
                 if kind == KIND_RPC_CANCEL:
-                    session.handle_cancel(payload)
+                    threading.Thread(target=session.handle_cancel, args=(payload,), daemon=True).start()
                 elif kind == KIND_FILE_CHUNK:
                     session.handle_file_chunk(stream_id, payload)
                 elif kind == KIND_RPC_REQUEST:
-                    req = json.loads(payload.decode("utf-8"))
-                    session.handle_request(stream_id, req)
-                    shared_cwd["cwd"] = session.cwd
-            conn.close()
+                    try:
+                        req = json.loads(payload.decode("utf-8"))
+                    except Exception:
+                        continue
+                    if isinstance(req, dict):
+                        def _run_req(sid=stream_id, r=req):
+                            session.handle_request(sid, r)
+                            with cwd_lock:
+                                shared_cwd["cwd"] = session.cwd
+                        threading.Thread(target=_run_req, daemon=True).start()
+        except OSError:
+            pass
+        finally:
+            session.streamer.stop()
+            with session.lock:
+                for transfer in list(session.uploads.values()):
+                    transfer.abort()
+                session.uploads.clear()
+            with active_conn_lock:
+                if active_conn["sock"] is conn:
+                    active_conn["sock"] = None
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    try:
+        while True:
+            conn, _ = srv.accept()
+            with active_conn_lock:
+                prev = active_conn["sock"]
+                active_conn["sock"] = conn
+            if prev is not None:
+                try:
+                    prev.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    prev.close()
+                except OSError:
+                    pass
+            threading.Thread(target=_serve_client, args=(conn,), daemon=True).start()
     finally:
+        with active_conn_lock:
+            prev = active_conn["sock"]
+            active_conn["sock"] = None
+        if prev is not None:
+            try:
+                prev.close()
+            except OSError:
+                pass
+        for p in (meta_path, sock_path):
+            try:
+                if os.path.exists(p):
+                    os.unlink(p)
+            except OSError:
+                pass
         pinned_fs.close()
         srv.close()
 
@@ -1761,13 +4910,40 @@ def run_self_test() -> int:
             assert rd["ok"] is True and base64.b64decode(rd["metadata"]["content_base64"]) == b"v1.1-remote"
 
             sym = rpc_roundtrip("t-sym", "file.read", {"path": "escape-link.txt"})
-            assert sym["ok"] is False
+            assert sym["ok"] is False and "SYMLINK_BLOCKED:" in (sym.get("errorMessage") or "")
             trav = rpc_roundtrip("t-trav", "file.read", {"path": "../outside/secret.txt"})
-            assert trav["ok"] is False
+            assert trav["ok"] is False and "PATH_TRAVERSAL_BLOCKED:" in (trav.get("errorMessage") or "")
             abs_esc = rpc_roundtrip("t-abs", "file.read", {"path": secret_outside})
-            assert abs_esc["ok"] is False
+            assert abs_esc["ok"] is False and "PATH_TRAVERSAL_BLOCKED:" in (abs_esc.get("errorMessage") or "")
+            miss = rpc_roundtrip("t-miss", "file.read", {"path": "missing-file.txt"})
+            assert miss["ok"] is False and "PATH_NOT_FOUND:" in (miss.get("errorMessage") or "")
             perm = rpc_roundtrip("t-del", "file.permanent_delete", {"path": "sub/hello.txt"})
             assert perm["ok"] is False
+
+            # 3b. terminal.run non-zero exit preservation, cwd tracking trap, and truncation metadata (A2/A3/A9)
+            nz = rpc_roundtrip("t-nz", "terminal.run", {"command": "cd sub && echo out_ok && echo err_ok >&2 && exit 3"})
+            assert nz["ok"] is True
+            assert nz["metadata"]["exit_code"] == 3
+            assert "out_ok" in nz["metadata"]["stdout"] and "err_ok" in nz["metadata"]["stderr"]
+            assert nz["metadata"]["working_directory"] == os.path.realpath(os.path.join(pinned_dir, "sub"))
+            assert nz["metadata"]["truncated"] is False
+            assert nz["metadata"]["capture_limit_bytes"] == MAX_CAPTURE_BYTES
+            assert isinstance(nz["metadata"]["remote_started_at_ms"], int)
+
+            trunc_res = rpc_roundtrip(
+                "t-trunc",
+                "terminal.run",
+                {"command": "python3 -c 'import sys; sys.stdout.buffer.write((\"A\" * 140000 + \"\\n\").encode())'"},
+            )
+            assert trunc_res["ok"] is True
+            assert trunc_res["metadata"]["exit_code"] == 0
+            assert trunc_res["metadata"]["truncated"] is True
+            assert trunc_res["metadata"]["stdout_truncated"] is True
+            assert trunc_res["metadata"]["stderr_truncated"] is False
+            assert trunc_res["metadata"]["total_stdout_bytes"] > MAX_CAPTURE_BYTES
+
+            vdm = VirtualDisplayManager()
+            assert not vdm.xauth_path.startswith("/tmp/"), f"xauth_path should not be in world-writable /tmp: {vdm.xauth_path}"
 
             tr = rpc_roundtrip("t-trash", "file.move_to_trash", {"path": "sub/hello.txt"})
             assert tr["ok"] is True and tr["metadata"]["trash_entry"].startswith(".shermanst-trash/")
@@ -1859,7 +5035,73 @@ def run_self_test() -> int:
                     if proc.poll() is None:
                         proc.kill()
 
-            print("PASS: shermanst-guest-agent.py self-test succeeded (11 checks).")
+            # 8. Phase 5 Universal Linux Desktop checks (X11 health, Wayland classification, display RPCs)
+            assert "display_backend" in hello_obj["metadata"]
+            assert "display_state" in hello_obj["metadata"]
+            assert "active_desktop_mode" in hello_obj["metadata"]
+            assert "virtual_desktop_available" in hello_obj["metadata"]
+            assert "display_backend" in tel["metadata"]
+
+            st_dpms, _ = parse_x11_health_outputs("DPMS is Enabled\n  Monitor is Off", "")
+            assert st_dpms == "locked_or_blanked"
+            st_lock, _ = parse_x11_health_outputs("Monitor is On", "0x123 \"light-locker\": (\"light-locker\" \"Light-locker\")")
+            assert st_lock == "locked_or_blanked"
+            st_seat, _ = parse_x11_health_outputs("Monitor is On", "", "LockedHint=no\nActive=no\nState=online")
+            assert st_seat == "locked_or_blanked"
+            st_auth, st_auth_detail = parse_x11_health_outputs("", "", "", "Authorization required, but no authorization protocol specified")
+            assert st_auth == "locked_or_blanked" and "X11 authentication rejected" in (st_auth_detail or "")
+            st_ok, _ = parse_x11_health_outputs("Monitor is On", "0x123 \"xfce4-panel\"", "LockedHint=no\nActive=yes\nState=active")
+            assert st_ok == "active"
+
+            assert classify_wayland_compositor("", {"sway"}) == "wayland_wlroots"
+            assert classify_wayland_compositor("Hyprland", set()) == "wayland_wlroots"
+            assert classify_wayland_compositor("ubuntu:GNOME", {"gnome-shell"}) == "wayland_portal"
+            assert classify_wayland_compositor("KDE", {"kwin_wayland"}) == "wayland_portal"
+
+            bad_mode = rpc_roundtrip("t-mode-bad", "display.set_mode", {"mode": "invalid"})
+            assert bad_mode["ok"] is False
+            stop_v = rpc_roundtrip("t-stop-v", "display.stop_virtual")
+            assert stop_v["ok"] is True
+
+            # 17. Daemon socket reconnect preemption + meta.json verification
+            daemon_sock = os.path.join(tmp, "daemon-preempt.sock")
+            daemon_thread = threading.Thread(
+                target=run_daemon_socket,
+                args=(daemon_sock, pinned_dir),
+                daemon=True,
+            )
+            daemon_thread.start()
+            for _ in range(40):
+                if os.path.exists(daemon_sock) and os.path.exists(daemon_sock + ".meta.json"):
+                    break
+                time.sleep(0.05)
+            assert os.path.exists(daemon_sock), "daemon socket did not bind"
+            with open(daemon_sock + ".meta.json", "r", encoding="utf-8") as fh:
+                dmeta = json.load(fh)
+            assert dmeta.get("agent_sha256") == _current_agent_sha256()
+            assert dmeta.get("pinned_root") == os.path.realpath(pinned_dir)
+
+            c1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c1.settimeout(3.0)
+            c1.connect(daemon_sock)
+            t1 = FrameTransport.from_socket(c1, v2_default=True)
+            hello1 = t1.recv_frame()
+            assert hello1 is not None and json.loads(hello1[2].decode("utf-8")).get("kind") == "hello"
+
+            # Connect client 2 while client 1 is still open; client 2 must preempt immediately
+            c2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c2.settimeout(3.0)
+            c2.connect(daemon_sock)
+            t2 = FrameTransport.from_socket(c2, v2_default=True)
+            hello2 = t2.recv_frame()
+            assert hello2 is not None and json.loads(hello2[2].decode("utf-8")).get("kind") == "hello"
+            t2.send_json(KIND_RPC_REQUEST, {"id": "reconn-ping", "method": "ping", "args": {}}, stream_id=1)
+            pong2 = t2.recv_frame()
+            assert pong2 is not None and json.loads(pong2[2].decode("utf-8")).get("ok") is True
+            c2.close()
+            c1.close()
+
+            print("PASS: shermanst-guest-agent.py self-test succeeded (17 checks).")
             return 0
         finally:
             try:
@@ -1939,7 +5181,7 @@ After=network.target
 [Service]
 Type=simple
 ExecStartPre=-/bin/sh -c 'if [ -f /mnt/shermanst-shared/shermanst-guest-agent.py ] && ! cmp -s /mnt/shermanst-shared/shermanst-guest-agent.py /usr/local/bin/shermanst-guest-agent.py; then cp /mnt/shermanst-shared/shermanst-guest-agent.py /usr/local/bin/shermanst-guest-agent.py && chmod 0755 /usr/local/bin/shermanst-guest-agent.py; fi'
-ExecStart=/usr/bin/python3 /usr/local/bin/shermanst-guest-agent.py --cid 2 --port 5050
+ExecStart=/usr/bin/env python3 /usr/local/bin/shermanst-guest-agent.py --cid 2 --port 5050
 Restart=always
 RestartSec=2
 
@@ -1952,8 +5194,8 @@ EOF
 elif command -v rc-service >/dev/null 2>&1; then
   sudo tee /etc/init.d/shermanst-guest-agent >/dev/null <<'EOF'
 #!/sbin/openrc-run
-command="/usr/bin/python3"
-command_args="/usr/local/bin/shermanst-guest-agent.py --cid 2 --port 5050"
+command="/usr/bin/env"
+command_args="python3 /usr/local/bin/shermanst-guest-agent.py --cid 2 --port 5050"
 command_background="yes"
 pidfile="/run/shermanst-guest-agent.pid"
 depend() {

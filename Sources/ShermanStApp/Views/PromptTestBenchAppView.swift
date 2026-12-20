@@ -188,6 +188,7 @@ struct PromptTestBenchAppView: View {
                 }
             }
             .padding(8)
+            .padding(.bottom, 76)
         }
     }
 

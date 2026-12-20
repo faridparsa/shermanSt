@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import ShermanStCore
 import SwiftUI
 
@@ -643,6 +644,10 @@ struct SpatialCanvasWorkspaceView: View {
                 accessibilityGranted: accessibilityGranted,
                 agentVMManager: agentVMManager,
                 virtualDisplayManager: virtualDisplayManager,
+                connectionManager: connectionManager,
+                activityLog: activityLog,
+                sshConnectionManager: sshConnectionManager,
+                projectWorkspaceManager: projectWorkspaceManager,
                 onSwitchMode: onSwitchMode
             )
             #else
@@ -653,6 +658,10 @@ struct SpatialCanvasWorkspaceView: View {
                 screenRecordingGranted: screenRecordingGranted,
                 accessibilityGranted: accessibilityGranted,
                 virtualDisplayManager: virtualDisplayManager,
+                connectionManager: connectionManager,
+                activityLog: activityLog,
+                sshConnectionManager: sshConnectionManager,
+                projectWorkspaceManager: projectWorkspaceManager,
                 onSwitchMode: onSwitchMode
             )
             #endif
@@ -1143,6 +1152,7 @@ struct LiveScreenFeedContentView: View {
     var showReplayDeck: Bool = true
     let onToggleTakeover: () -> Void
     let onOpenSettingsSection: (SettingsSection) -> Void
+    var onOpenSSHStudio: (() -> Void)? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1335,7 +1345,11 @@ struct LiveScreenFeedContentView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .obsidianContextMenu(controller: .shared, title: "Live Screen Feed") {
+            .obsidianContextMenu(
+                controller: .shared,
+                title: "Live Screen Feed",
+                isEnabled: !isInteractiveRemoteDesktopActive
+            ) {
                 liveScreenMenuItems()
             }
 
@@ -1347,6 +1361,14 @@ struct LiveScreenFeedContentView: View {
                 )
             }
         }
+    }
+
+    private var isInteractiveRemoteDesktopActive: Bool {
+        selectedMode == .remoteSSH
+            && sshConnectionManager?.isConnected == true
+            && sshConnectionManager?.capabilities.gui == true
+            && sshConnectionManager?.displayState == .active
+            && (!showReplayDeck || screenPreviewModel.displayedFlightFrame == nil)
     }
 
     private func liveScreenMenuItems() -> [ObsidianContextMenuItem] {
@@ -1409,7 +1431,7 @@ struct LiveScreenFeedContentView: View {
             onToggleTakeover()
         })
         items.append(.divider(id: "screen.div2"))
-        items.append(.action(id: "screen.studio", title: "Open VM & Display Studio…", symbol: "server.rack") {
+        items.append(.action(id: "screen.studio", title: "Open VM, SSH & Display Studio…", symbol: "server.rack") {
             NotificationCenter.default.post(name: SpatialCommandNotifications.openVMAndDisplayStudio, object: nil)
         })
         items.append(.action(id: "screen.copyInfo", title: "Copy Viewport Info", symbol: "doc.on.doc") {
@@ -1538,7 +1560,8 @@ struct LiveScreenFeedContentView: View {
                 RemoteSSHLiveViewportCard(
                     sshConnectionManager: sshConnectionManager,
                     screenPreviewModel: screenPreviewModel,
-                    telemetryModel: telemetryModel
+                    telemetryModel: telemetryModel,
+                    onManageTargets: onOpenSSHStudio
                 )
             } else {
                 VStack(spacing: 8) {
@@ -1733,6 +1756,8 @@ struct LiveGovernanceTelemetryContentView: View {
     @ObservedObject var virtualDisplayManager: VirtualDisplayManager
     var connectionManager: ControlPlaneConnectionManager? = nil
     var activityLog: LocalActivityLog? = nil
+    var sshConnectionManager: SSHGuestConnectionManager? = nil
+    var projectWorkspaceManager: ProjectWorkspaceManager? = nil
     var onOpenReadinessChecklist: (() -> Void)? = nil
     let onSwitchMode: (ExecutionTargetMode) -> Void
 
@@ -1748,6 +1773,8 @@ struct LiveGovernanceTelemetryContentView: View {
             virtualDisplayManager: virtualDisplayManager,
             connectionManager: connectionManager,
             activityLog: activityLog,
+            sshConnectionManager: sshConnectionManager,
+            projectWorkspaceManager: projectWorkspaceManager,
             onOpenReadinessChecklist: onOpenReadinessChecklist,
             onSwitchMode: onSwitchMode
         )
@@ -1761,6 +1788,8 @@ struct LiveGovernanceTelemetryContentView: View {
             virtualDisplayManager: virtualDisplayManager,
             connectionManager: connectionManager,
             activityLog: activityLog,
+            sshConnectionManager: sshConnectionManager,
+            projectWorkspaceManager: projectWorkspaceManager,
             onOpenReadinessChecklist: onOpenReadinessChecklist,
             onSwitchMode: onSwitchMode
         )
@@ -1783,35 +1812,56 @@ private final class QuickSettingsPanelModel: ObservableObject {
     @Published var miniHUDAutoHide: Bool
 
     private let policyStore: SupervisedGUIPolicyStore
+    private let scopeStore: ScopedProfileStore
+    private let scopeState: ProfileScopeUIState
+    private var cancellables: Set<AnyCancellable> = []
 
-    init(policyStore: SupervisedGUIPolicyStore = .shared) {
+    init(
+        policyStore: SupervisedGUIPolicyStore = .shared,
+        scopeStore: ScopedProfileStore = .shared,
+        scopeState: ProfileScopeUIState = .shared
+    ) {
         self.policyStore = policyStore
-        self.selectedSessionDuration = policyStore.sessionDuration
+        self.scopeStore = scopeStore
+        self.scopeState = scopeState
+        let profile = scopeStore.profile(for: scopeState.selectedScopeID)
+        self.selectedSessionDuration = SupervisedGUISessionDuration(rawValue: profile.guiSessionDuration) ?? .perCommand
         self.selectedKillSwitch = policyStore.killSwitchShortcut
         self.effectiveKillSwitchSymbol = policyStore.effectiveKillSwitchShortcut.displaySymbol
-        self.selectedActionBudget = policyStore.actionBudget
-        self.selectedTerminalDuration = policyStore.terminalSessionDuration
-        self.selectedTerminalBudget = policyStore.terminalCommandBudget
-        self.forwardSSHAgent = UserDefaults.standard.bool(forKey: TerminalExecutionPolicy.forwardSSHAgentSocketKey)
+        self.selectedActionBudget = SupervisedGUIActionBudget(rawValue: profile.guiActionBudget) ?? .fifteen
+        self.selectedTerminalDuration = SupervisedTerminalSessionDuration(rawValue: profile.terminalSessionDuration) ?? .perCommand
+        self.selectedTerminalBudget = SupervisedTerminalCommandBudget(rawValue: profile.terminalCommandBudget) ?? .twentyFive
+        self.forwardSSHAgent = profile.forwardSSHAgentSocket
         self.miniHUDAutoShow = policyStore.miniHUDAutoShowOnActivity
         self.miniHUDAutoHide = policyStore.miniHUDAutoHideWhenIdle
+
+        NotificationCenter.default.publisher(for: ScopedProfileStore.didChangeNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.reload() }
+            .store(in: &cancellables)
+        scopeState.$selectedConnectionID.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.reload() }.store(in: &cancellables)
+        scopeState.$selectedTargetID.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.reload() }.store(in: &cancellables)
     }
 
     func reload() {
-        selectedSessionDuration = policyStore.sessionDuration
+        let profile = scopeStore.profile(for: scopeState.selectedScopeID)
+        selectedSessionDuration = SupervisedGUISessionDuration(rawValue: profile.guiSessionDuration) ?? .perCommand
         selectedKillSwitch = policyStore.killSwitchShortcut
         effectiveKillSwitchSymbol = policyStore.effectiveKillSwitchShortcut.displaySymbol
-        selectedActionBudget = policyStore.actionBudget
-        selectedTerminalDuration = policyStore.terminalSessionDuration
-        selectedTerminalBudget = policyStore.terminalCommandBudget
-        forwardSSHAgent = UserDefaults.standard.bool(forKey: TerminalExecutionPolicy.forwardSSHAgentSocketKey)
+        selectedActionBudget = SupervisedGUIActionBudget(rawValue: profile.guiActionBudget) ?? .fifteen
+        selectedTerminalDuration = SupervisedTerminalSessionDuration(rawValue: profile.terminalSessionDuration) ?? .perCommand
+        selectedTerminalBudget = SupervisedTerminalCommandBudget(rawValue: profile.terminalCommandBudget) ?? .twentyFive
+        forwardSSHAgent = profile.forwardSSHAgentSocket
         miniHUDAutoShow = policyStore.miniHUDAutoShowOnActivity
         miniHUDAutoHide = policyStore.miniHUDAutoHideWhenIdle
     }
 
     func setSessionDuration(_ duration: SupervisedGUISessionDuration) {
         selectedSessionDuration = duration
-        policyStore.sessionDuration = duration
+        scopeStore.mutateProfile(for: scopeState.selectedScopeID) {
+            $0.guiSessionDuration = duration.rawValue
+            $0.guiApprovalRequired = (duration == .perCommand) || $0.guiApprovalRequired
+        }
     }
 
     func setKillSwitch(_ shortcut: EmergencyKillSwitchShortcut) {
@@ -1833,22 +1883,25 @@ private final class QuickSettingsPanelModel: ObservableObject {
 
     func setActionBudget(_ budget: SupervisedGUIActionBudget) {
         selectedActionBudget = budget
-        policyStore.actionBudget = budget
+        scopeStore.mutateProfile(for: scopeState.selectedScopeID) { $0.guiActionBudget = budget.rawValue }
     }
 
     func setTerminalDuration(_ duration: SupervisedTerminalSessionDuration) {
         selectedTerminalDuration = duration
-        policyStore.terminalSessionDuration = duration
+        scopeStore.mutateProfile(for: scopeState.selectedScopeID) {
+            $0.terminalSessionDuration = duration.rawValue
+            $0.terminalApprovalRequired = (duration == .perCommand) || $0.terminalApprovalRequired
+        }
     }
 
     func setTerminalBudget(_ budget: SupervisedTerminalCommandBudget) {
         selectedTerminalBudget = budget
-        policyStore.terminalCommandBudget = budget
+        scopeStore.mutateProfile(for: scopeState.selectedScopeID) { $0.terminalCommandBudget = budget.rawValue }
     }
 
     func setForwardSSHAgent(_ enabled: Bool) {
         forwardSSHAgent = enabled
-        UserDefaults.standard.set(enabled, forKey: TerminalExecutionPolicy.forwardSSHAgentSocketKey)
+        scopeStore.mutateProfile(for: scopeState.selectedScopeID) { $0.forwardSSHAgentSocket = enabled }
     }
 
     func setMiniHUDAutoShow(_ enabled: Bool) {
@@ -1893,91 +1946,11 @@ struct SpatialQuickSettingsModuleView: View {
                     )
                 }
 
-                // Execution Mode Quick Switcher
-                VStack(alignment: .leading, spacing: 7) {
-                    Text("EXECUTION MODE")
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    HStack(spacing: 6) {
-                        ForEach(ExecutionTargetMode.allCases) { mode in
-                            let isSelected = selectedMode == mode
-                            Button {
-                                onSwitchMode(mode)
-                            } label: {
-                                Text(mode.displayName)
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(isSelected ? .white : .secondary)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 6)
-                                    .frame(maxWidth: .infinity)
-                                    .contentShape(Rectangle())
-                                    .background(isSelected ? mode.modeAccentColor.opacity(0.24) : Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 8)
-                                            .strokeBorder(isSelected ? mode.modeAccentColor.opacity(0.75) : Color.white.opacity(0.08), lineWidth: 1)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .padding(10)
-                .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(ObsidianPalette.cyan.opacity(0.18), lineWidth: 1))
+                ProfileScopeSelectorBar(compact: true, showLifecycleActions: false)
 
-                // Visual Theme & Accent Quick Switcher
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("THEME & NEON ACCENT")
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                executionModeSection
 
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(AppThemePreset.allCases) { preset in
-                                let active = themeStore.themePreset == preset
-                                Button {
-                                    themeStore.themePreset = preset
-                                } label: {
-                                    Text(preset.displayName)
-                                        .font(.system(size: 10, weight: active ? .bold : .medium, design: .monospaced))
-                                        .foregroundStyle(active ? themeStore.accentColor : .secondary)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4.5)
-                                        .background(active ? themeStore.accentColor.opacity(0.16) : Color.white.opacity(0.03), in: Capsule())
-                                        .overlay(Capsule().strokeBorder(active ? themeStore.accentColor.opacity(0.60) : Color.white.opacity(0.08), lineWidth: 1))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    HStack(spacing: 8) {
-                        Text("Accent")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        HStack(spacing: 6) {
-                            ForEach(ThemeAccentPalette.allCases) { palette in
-                                Button {
-                                    themeStore.accentPalette = palette
-                                } label: {
-                                    Circle()
-                                        .fill(palette.color)
-                                        .frame(width: 17, height: 17)
-                                        .overlay(
-                                            Circle()
-                                                .strokeBorder(.white, lineWidth: themeStore.accentPalette == palette ? 2 : 0)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                                .help(palette.displayName)
-                            }
-                        }
-                    }
-                }
-                .padding(10)
-                .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(ObsidianPalette.cyan.opacity(0.18), lineWidth: 1))
+                themeAndAccentSection
 
                 // GUI Supervision & Security
                 VStack(alignment: .leading, spacing: 9) {
@@ -2207,8 +2180,106 @@ struct SpatialQuickSettingsModuleView: View {
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(ObsidianPalette.cyan.opacity(0.20), lineWidth: 1))
             }
             .padding(14)
+            .padding(.bottom, 76)
         }
         .background(ObsidianPalette.canvas.opacity(0.75))
+    }
+
+    @ViewBuilder
+    private var executionModeSection: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("EXECUTION MODE")
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                ForEach(ExecutionTargetMode.allCases) { mode in
+                    let isSelected = selectedMode == mode
+                    Button {
+                        onSwitchMode(mode)
+                    } label: {
+                        Text(mode.displayName)
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .lineLimit(1)
+                            .foregroundStyle(isSelected ? .white : .secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity)
+                            .contentShape(Rectangle())
+                            .background(isSelected ? mode.modeAccentColor.opacity(0.24) : Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .strokeBorder(isSelected ? mode.modeAccentColor.opacity(0.75) : Color.white.opacity(0.08), lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(ObsidianPalette.cyan.opacity(0.18), lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private var themeAndAccentSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("THEME & NEON ACCENT")
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .foregroundStyle(.secondary)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(AppThemePreset.allCases) { preset in
+                        let active = themeStore.themePreset == preset
+                        Button {
+                            themeStore.themePreset = preset
+                        } label: {
+                            Text(preset.displayName)
+                                .font(.system(size: 10, weight: active ? .bold : .medium, design: .monospaced))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(active ? themeStore.accentColor : .secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4.5)
+                                .contentShape(Rectangle())
+                                .background(active ? themeStore.accentColor.opacity(0.16) : Color.white.opacity(0.03), in: Capsule())
+                                .overlay(Capsule().strokeBorder(active ? themeStore.accentColor.opacity(0.60) : Color.white.opacity(0.08), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text("Accent")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                HStack(spacing: 6) {
+                    ForEach(ThemeAccentPalette.allCases) { palette in
+                        Button {
+                            themeStore.accentPalette = palette
+                        } label: {
+                            Circle()
+                                .fill(palette.color)
+                                .frame(width: 17, height: 17)
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(.white, lineWidth: themeStore.accentPalette == palette ? 2 : 0)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
+                        .help(palette.displayName)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(ObsidianPalette.cyan.opacity(0.18), lineWidth: 1))
     }
 }
 

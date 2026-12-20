@@ -354,7 +354,7 @@ public enum AgentVMVsockFrameCodec {
         kind: AgentVMFrameKind,
         streamID: UInt32 = 0
     ) -> Result<Data, AgentVMVsockFrameError> {
-        guard kind != .fileChunk else { return .failure(.unknownFrameKind) }
+        guard kind != .fileChunk && kind != .videoFrame else { return .failure(.unknownFrameKind) }
         let jsonData: Data
         do {
             let encoder = JSONEncoder()
@@ -430,11 +430,13 @@ public enum AgentVMRoutingPolicy {
     public static let vmForwardedOperations: Set<RemoteOperation> = [
         .screenCapture,
         .guiClick,
+        .guiDrag,
         .guiType,
         .guiHotkey,
         .guiScroll,
         .appOpen,
-        .terminalRun
+        .terminalRun,
+        .terminalCancel
     ]
 
     public static let vmTargetScopedFileOperations: Set<RemoteOperation> = [
@@ -447,6 +449,7 @@ public enum AgentVMRoutingPolicy {
     public static let virtualDisplayForwardedOperations: Set<RemoteOperation> = [
         .screenCapture,
         .guiClick,
+        .guiDrag,
         .guiType,
         .guiHotkey,
         .guiScroll,
@@ -460,11 +463,13 @@ public enum AgentVMRoutingPolicy {
         .fileMoveToTrash,
         .screenCapture,
         .guiClick,
+        .guiDrag,
         .guiType,
         .guiHotkey,
         .guiScroll,
         .appOpen,
-        .terminalRun
+        .terminalRun,
+        .terminalCancel
     ]
 
     public static func evaluate(
@@ -480,7 +485,7 @@ public enum AgentVMRoutingPolicy {
             return .failClosed(reason: ShermanStMCPCatalog.permanentDeleteDisabledMessage)
         }
 
-        if operation == .sessionWait {
+        if operation == .sessionWait || operation == .targetList || operation == .targetSelect {
             return .executeOnHost
         }
 

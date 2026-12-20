@@ -46,7 +46,7 @@ func runAIClientConnectionCatalogChecks() -> Int {
         let sherman = servers?["sherman-st"] as? [String: Any]
         require(obj?["globalShortcut"] as? String == "CommandOrControl+Space", "mergeJSONConfig preserves unrelated root keys")
         require(ctx7?["command"] as? String == "npx", "mergeJSONConfig preserves sibling MCP servers")
-        require(sherman?["command"] as? String == binPath && (sherman?["args"] as? [String]) == ["--local-mode"], "mergeJSONConfig sets sherman-st stdio entry")
+        require(sherman?["command"] as? String == binPath && (sherman?["args"] as? [String]) == AIClientConfigMerger.localModeArgs(for: .claudeDesktop), "mergeJSONConfig sets sherman-st stdio entry")
         require(AIClientConfigMerger.isConfigured(existingData: merged, client: .claudeDesktop, expectedBinaryPath: binPath) == .connected, "isConfigured detects .connected state")
         require(AIClientConfigMerger.isConfigured(existingData: merged, client: .claudeDesktop, expectedBinaryPath: "/opt/Other/ShermanStMCPServer") == .staleBinaryPath, "isConfigured detects .staleBinaryPath on mismatched helper")
 
@@ -164,12 +164,16 @@ func runAIClientConnectionCatalogChecks() -> Int {
     // 6. Shared MCP catalog integrity & HTTP snippet
     let toolNames = ShermanStMCPCatalog.v1ToolDefinitions.compactMap { $0["name"] as? String }
     require(
-        toolNames.count == 16 &&
+        toolNames.count == 20 &&
+            toolNames.contains("target.list") &&
+            toolNames.contains("target.select") &&
+            toolNames.contains("gui.drag") &&
+            toolNames.contains("terminal.cancel") &&
             toolNames.contains("bridge.push_to_target") &&
             toolNames.contains("bridge.pull_from_target") &&
             toolNames.contains("session.wait") &&
             !toolNames.contains("file.permanent_delete"),
-        "ShermanStMCPCatalog exposes 16 active tools (including bridge.* and session.wait) and excludes file.permanent_delete"
+        "ShermanStMCPCatalog exposes 20 active tools (including target.*, gui.drag, terminal.cancel, bridge.* and session.wait) and excludes file.permanent_delete"
     )
     let httpSnippet = AIClientConfigMerger.streamableHTTPSnippet(port: 48765, bearerToken: "abc123")
     require(httpSnippet.contains("http://127.0.0.1:48765/mcp") && httpSnippet.contains("Bearer abc123"), "streamableHTTPSnippet emits loopback URL and Bearer header")

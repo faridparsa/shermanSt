@@ -29,7 +29,7 @@ public struct ScopedLocation: Equatable, Sendable {
     }
 }
 
-public enum SensitiveDataCategory: String, Equatable, Sendable {
+public enum SensitiveDataCategory: String, Codable, Equatable, Sendable {
     case password
     case privateKey
 }
@@ -85,19 +85,22 @@ public struct OperationContext: Equatable, Sendable {
     public let purpose: String?
     public let grant: SensitiveDataGrant?
     public let localApprovalAvailable: Bool
+    public let scopeID: ProfileScopeID?
 
     public init(
         intent: OperationIntent,
         target: ScopedLocation? = nil,
         purpose: String? = nil,
         grant: SensitiveDataGrant? = nil,
-        localApprovalAvailable: Bool = true
+        localApprovalAvailable: Bool = true,
+        scopeID: ProfileScopeID? = nil
     ) {
         self.intent = intent
         self.target = target
         self.purpose = purpose
         self.grant = grant
         self.localApprovalAvailable = localApprovalAvailable
+        self.scopeID = scopeID
     }
 }
 
@@ -173,6 +176,35 @@ public enum OperationPolicy {
         case let .sensitiveRead(category):
             return evaluateSensitiveRead(context, category: category, now: now)
         }
+    }
+
+    /// Evaluates a request strictly within the resolved `(ConnectionID, TargetID)` profile.
+    /// Grants from any other `ProfileScopeID` are never visible or inherited here.
+    public static func evaluate(
+        _ context: OperationContext,
+        profile: ScopedConnectionTargetProfile,
+        now: Date
+    ) -> PolicyDecision {
+        if let scopeID = context.scopeID, scopeID != profile.scopeID {
+            return .deny(.grantScopeMismatch)
+        }
+        if case let .sensitiveRead(category) = context.intent {
+            let scopedGrant: SensitiveDataGrant? = {
+                if let grant = context.grant { return grant }
+                guard let target = context.target else { return nil }
+                return profile.matchingSensitiveGrant(for: target, category: category, now: now)
+            }()
+            let scopedContext = OperationContext(
+                intent: context.intent,
+                target: context.target,
+                purpose: context.purpose,
+                grant: scopedGrant,
+                localApprovalAvailable: context.localApprovalAvailable,
+                scopeID: profile.scopeID
+            )
+            return evaluate(scopedContext, now: now)
+        }
+        return evaluate(context, now: now)
     }
 
     private static func approval(

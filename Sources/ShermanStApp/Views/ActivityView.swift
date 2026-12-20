@@ -3,6 +3,8 @@ import SwiftUI
 @MainActor
 private final class ActivityFilterModel: ObservableObject {
     @Published var selectedOutcome: ActivityOutcome? = nil
+    @Published var selectedConnectionID: String? = nil
+    @Published var selectedTargetID: String? = nil
 }
 
 struct ActivityView: View {
@@ -10,11 +12,41 @@ struct ActivityView: View {
     @ObservedObject var liveTerminal: LiveTerminalSessionModel
     @StateObject private var filterModel = ActivityFilterModel()
 
-    private var filteredEntries: [LocalActivityEntry] {
-        guard let selected = filterModel.selectedOutcome else {
-            return activityLog.entries
+    private var availableConnections: [(raw: String, label: String)] {
+        var seen = Set<String>()
+        var result: [(raw: String, label: String)] = []
+        for e in activityLog.entries {
+            if let raw = e.connectionIDRaw, seen.insert(raw).inserted {
+                result.append((raw, e.connectionDisplayName ?? raw))
+            }
         }
-        return activityLog.entries.filter { $0.outcome == selected }
+        return result.sorted { $0.label < $1.label }
+    }
+
+    private var availableTargets: [(raw: String, label: String)] {
+        var seen = Set<String>()
+        var result: [(raw: String, label: String)] = []
+        for e in activityLog.entries {
+            if let raw = e.targetIDRaw, seen.insert(raw).inserted {
+                result.append((raw, e.targetDisplayName ?? raw))
+            }
+        }
+        return result.sorted { $0.label < $1.label }
+    }
+
+    private var filteredEntries: [LocalActivityEntry] {
+        activityLog.entries.filter { entry in
+            if let selectedOutcome = filterModel.selectedOutcome, entry.outcome != selectedOutcome {
+                return false
+            }
+            if let conn = filterModel.selectedConnectionID, entry.connectionIDRaw != conn {
+                return false
+            }
+            if let tgt = filterModel.selectedTargetID, entry.targetIDRaw != tgt {
+                return false
+            }
+            return true
+        }
     }
 
     var body: some View {
@@ -30,6 +62,62 @@ struct ActivityView: View {
                         tint: color(for: outcome)
                     ) {
                         filterModel.selectedOutcome = outcome
+                    }
+                }
+
+                if !availableConnections.isEmpty {
+                    let connTitle = filterModel.selectedConnectionID.flatMap { raw in
+                        availableConnections.first(where: { $0.raw == raw })?.label
+                    } ?? "All Connections"
+                    ObsidianDropdownMenuButton(
+                        title: connTitle,
+                        symbol: "cable.connector",
+                        tint: ObsidianPalette.teal,
+                        compact: true,
+                        menuTitle: "Filter by Connection",
+                        minWidth: 210
+                    ) {
+                        var items: [ObsidianContextMenuItem] = [
+                            .action(id: "act.conn.all", title: "All Connections", isChecked: filterModel.selectedConnectionID == nil) {
+                                filterModel.selectedConnectionID = nil
+                            }
+                        ]
+                        for item in availableConnections {
+                            items.append(
+                                .action(id: "act.conn.\(item.raw)", title: item.label, isChecked: filterModel.selectedConnectionID == item.raw) {
+                                    filterModel.selectedConnectionID = item.raw
+                                }
+                            )
+                        }
+                        return items
+                    }
+                }
+
+                if !availableTargets.isEmpty {
+                    let tgtTitle = filterModel.selectedTargetID.flatMap { raw in
+                        availableTargets.first(where: { $0.raw == raw })?.label
+                    } ?? "All Targets"
+                    ObsidianDropdownMenuButton(
+                        title: tgtTitle,
+                        symbol: "desktopcomputer",
+                        tint: ObsidianPalette.amber,
+                        compact: true,
+                        menuTitle: "Filter by Target",
+                        minWidth: 200
+                    ) {
+                        var items: [ObsidianContextMenuItem] = [
+                            .action(id: "act.tgt.all", title: "All Targets", isChecked: filterModel.selectedTargetID == nil) {
+                                filterModel.selectedTargetID = nil
+                            }
+                        ]
+                        for item in availableTargets {
+                            items.append(
+                                .action(id: "act.tgt.\(item.raw)", title: item.label, isChecked: filterModel.selectedTargetID == item.raw) {
+                                    filterModel.selectedTargetID = item.raw
+                                }
+                            )
+                        }
+                        return items
                     }
                 }
 
@@ -100,6 +188,17 @@ struct ActivityView: View {
                                         Text(entry.transport.rawValue)
                                             .font(.system(size: 9, design: .monospaced))
                                             .foregroundStyle(.secondary)
+                                        if let connLabel = entry.connectionDisplayName ?? entry.connectionIDRaw,
+                                           let tgtLabel = entry.targetDisplayName ?? entry.targetIDRaw {
+                                            Text("\(connLabel) → \(tgtLabel)")
+                                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
+                                                .foregroundStyle(ObsidianPalette.teal)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(ObsidianPalette.teal.opacity(0.14), in: Capsule())
+                                        }
                                         Spacer()
                                         Text(entry.timestamp.formatted(date: .omitted, time: .standard))
                                             .font(.system(size: 9, design: .monospaced))
@@ -123,6 +222,7 @@ struct ActivityView: View {
                         }
                     }
                     .padding(10)
+                    .padding(.bottom, 76)
                 }
             }
         }
@@ -133,6 +233,8 @@ struct ActivityView: View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 9, weight: isSelected ? .bold : .medium, design: .monospaced))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(isSelected ? tint : .secondary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
@@ -141,6 +243,7 @@ struct ActivityView: View {
                 .overlay(Capsule().strokeBorder(isSelected ? tint.opacity(0.42) : Color.white.opacity(0.08), lineWidth: 1))
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .help("Filter activity log by \(title)")
     }
 

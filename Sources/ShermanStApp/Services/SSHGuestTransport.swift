@@ -8,14 +8,17 @@ import ShermanStCore
 ///
 /// Enforces $I_8$ (never falls back to host shell), $I_9$ (`ControlMaster=no`,
 /// `RemoteCommand=none`, `RequestTTY=no`, `ForwardAgent=no`, `ForwardX11=no`,
-/// `ClearAllForwardings=yes`, `SendEnv=`), and $I_{10}$ (SHA-256 pinned bootstrap).
+/// `ClearAllForwardings=yes`, `SendEnv=-*`), and $I_{10}$ (SHA-256 pinned bootstrap).
 final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
     struct TransportError: LocalizedError, Sendable {
         let code: RemoteTargetErrorCode
         let message: String
 
         var errorDescription: String? {
-            "\(code.rawValue): \(message)"
+            if message.hasPrefix("\(code.rawValue):") || message == code.rawValue {
+                return message
+            }
+            return "\(code.rawValue): \(message)"
         }
     }
 
@@ -32,6 +35,7 @@ final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
     private var _capabilities: GuestCapabilities = .none
     private var _helloMetadata: [String: AgentVMJSONValue] = [:]
     private var process: Process?
+    private var stdinPipe: Pipe?
     private var stdinWriteFD: Int32 = -1
     private var stdoutReadFD: Int32 = -1
     private var stderrAccumulator = Data()
@@ -73,6 +77,7 @@ final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
     private var activeDownloads: [UInt32: DownloadBuffer] = [:]
     private var frameContinuations: [UUID: AsyncThrowingStream<AgentVMFrame, Error>.Continuation] = [:]
     private var helloContinuation: CheckedContinuation<[String: AgentVMJSONValue], Error>?
+    private var videoFrameHandler: (@Sendable (Int, Int, UInt32, Data) -> Void)?
     private var nextStreamCounter: UInt32 = 100
 
     init(
@@ -111,6 +116,22 @@ final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
         return _helloMetadata
     }
 
+    func updateHelloMetadata(_ metadata: [String: AgentVMJSONValue]) {
+        lock.lock()
+        _helloMetadata = metadata
+        if let capsObj = metadata["capabilities"],
+           case let .object(capMap) = capsObj {
+            _capabilities = GuestCapabilities(metadata: capMap)
+        }
+        lock.unlock()
+    }
+
+    func setVideoFrameHandler(_ handler: (@Sendable (Int, Int, UInt32, Data) -> Void)?) {
+        lock.lock()
+        videoFrameHandler = handler
+        lock.unlock()
+    }
+
     func nextStreamID() -> UInt32 {
         lock.lock(); defer { lock.unlock() }
         nextStreamCounter &+= 1
@@ -143,11 +164,11 @@ final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
             "-o", "ForwardX11=no",
             "-o", "ClearAllForwardings=yes",
             "-o", "StrictHostKeyChecking=yes",
-            "-o", "UserKnownHostsFile=\(knownHostsPath)",
+            "-o", "UserKnownHostsFile=\"\(knownHostsPath)\"",
             "-o", "ServerAliveInterval=15",
             "-o", "ServerAliveCountMax=3",
             "-o", "ConnectTimeout=10",
-            "-o", "SendEnv=",
+            "-o", "SendEnv=-*",
             "-p", "\(profile.port)"
         ]
         if profile.authMethod == .dedicatedKey,
@@ -159,16 +180,39 @@ final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
         return args
     }
 
+    struct HelloEventPayload: Decodable, Sendable {
+        let kind: String
+        let ok: Bool?
+        let metadata: [String: AgentVMJSONValue]?
+    }
+
+    /// Decodes unsolicited guest-agent `hello` event frames (`{"kind":"hello","ok":true,"metadata":{...}}`),
+    /// which intentionally omit an RPC `id`.
+    static func decodeHelloEventPayload(from data: Data) -> [String: AgentVMJSONValue]? {
+        guard case let .success(hello) = AgentVMVsockFrameCodec.decodePayload(HelloEventPayload.self, from: data),
+              hello.kind == "hello" else {
+            return nil
+        }
+        return hello.metadata ?? [:]
+    }
+
     /// Builds the remote probe-and-upload shell command staging into `~/.cache/shermanst/agent-<sha>.py`
     /// (`0700` dir, `0600` regular file, never `/tmp`, SHA-256 verified before rename).
     static func bootstrapProbeCommand(expectedSHA256: String, pinnedRoot: String) -> String {
         let shaQ = shellSingleQuote(expectedSHA256)
-        let rootQ = shellSingleQuote(pinnedRoot)
+        let rootExpr: String
+        if pinnedRoot == "~" {
+            rootExpr = "\"$HOME\""
+        } else if pinnedRoot.hasPrefix("~/") {
+            rootExpr = "\"$HOME/\"\(shellSingleQuote(String(pinnedRoot.dropFirst(2))))"
+        } else {
+            rootExpr = shellSingleQuote(pinnedRoot)
+        }
         return """
         sh -c 'set -eu
         CACHE_DIR="$HOME/.cache/shermanst"
         mkdir -p "$CACHE_DIR" && chmod 0700 "$CACHE_DIR"
-        mkdir -p \(rootQ)
+        mkdir -p \(rootExpr)
         TARGET="$CACHE_DIR/agent-"\(shaQ)".py"
         if [ -f "$TARGET" ] && [ ! -L "$TARGET" ]; then
           GOT="$(python3 -c "import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],\\"rb\\").read()).hexdigest())" "$TARGET" 2>/dev/null || true)"
@@ -256,20 +300,285 @@ final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
         return (.agentUnreachable, trimmed.isEmpty ? "Remote guest agent unavailable (exit \(exitCode))." : trimmed)
     }
 
+    enum RemoteHostOS: Equatable, Sendable {
+        case linux
+        case macos(arch: String)
+        case windows
+
+        var isWindows: Bool {
+            if case .windows = self { return true }
+            return false
+        }
+
+        var isMacOS: Bool {
+            if case .macos = self { return true }
+            return false
+        }
+    }
+
+    static func locateBundledMacOSGuestAgentURL() -> URL? {
+        let fm = FileManager.default
+        let candidates: [URL] = [
+            Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ShermanStGuestAgent"),
+            Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("ShermanStGuestAgent")
+        ].compactMap { $0 }
+        return candidates.first { fm.isExecutableFile(atPath: $0.path) }
+    }
+
+    static func macOSBootstrapProbeCommand(expectedSHA256: String, pinnedRoot: String) -> String {
+        let shaQ = shellSingleQuote(expectedSHA256)
+        let rootExpr: String
+        if pinnedRoot == "~" {
+            rootExpr = "\"$HOME\""
+        } else if pinnedRoot.hasPrefix("~/") {
+            rootExpr = "\"$HOME/\"\(shellSingleQuote(String(pinnedRoot.dropFirst(2))))"
+        } else {
+            rootExpr = shellSingleQuote(pinnedRoot)
+        }
+        return """
+        sh -c 'set -eu
+        CACHE_DIR="$HOME/.cache/shermanst"
+        mkdir -p "$CACHE_DIR" && chmod 0700 "$CACHE_DIR"
+        mkdir -p \(rootExpr)
+        TARGET="$CACHE_DIR/agent-macos-"\(shaQ)
+        if [ -f "$TARGET" ] && [ ! -L "$TARGET" ] && [ -x "$TARGET" ]; then
+          GOT="$(/usr/bin/shasum -a 256 "$TARGET" | awk "{print \\$1}")"
+          if [ "$GOT" = \(shaQ) ]; then
+            echo "__SHERMANST_AGENT_OK__"
+            exit 0
+          fi
+        fi
+        exit 42'
+        """
+    }
+
+    static func macOSBootstrapUploadCommand(expectedSHA256: String) -> String {
+        let shaQ = shellSingleQuote(expectedSHA256)
+        return """
+        sh -c 'set -eu
+        CACHE_DIR="$HOME/.cache/shermanst"
+        mkdir -p "$CACHE_DIR" && chmod 0700 "$CACHE_DIR"
+        TARGET="$CACHE_DIR/agent-macos-"\(shaQ)
+        TMP="$(mktemp "$CACHE_DIR/.agent-macos.XXXXXX")"
+        trap "rm -f \\"$TMP\\"" EXIT INT TERM
+        cat > "$TMP"
+        chmod 0700 "$TMP"
+        GOT="$(/usr/bin/shasum -a 256 "$TMP" | awk "{print \\$1}")"
+        if [ "$GOT" != \(shaQ) ]; then
+          echo "SHA256_MISMATCH:$GOT" >&2
+          exit 43
+        fi
+        mv -f "$TMP" "$TARGET"
+        trap - EXIT INT TERM
+        if [ -x /usr/bin/codesign ]; then
+          /usr/bin/codesign --force --sign - "$TARGET" >/dev/null 2>&1 || true
+        fi
+        echo "__SHERMANST_AGENT_UPLOADED__"'
+        """
+    }
+
+    static func macOSAgentLaunchCommand(expectedSHA256: String, pinnedRoot: String) -> String {
+        let shaQ = shellSingleQuote(expectedSHA256)
+        let rootQ = shellSingleQuote(pinnedRoot)
+        return """
+        sh -c 'set -eu
+        TARGET="$HOME/.cache/shermanst/agent-macos-"\(shaQ)
+        [ -f "$TARGET" ] && [ ! -L "$TARGET" ] && [ -x "$TARGET" ] || { echo "AGENT_MISSING" >&2; exit 44; }
+        exec "$TARGET" --stdio --root \(rootQ)'
+        """
+    }
+
+    /// Encodes a PowerShell script as UTF-16LE Base64 for `-EncodedCommand`, which executes
+    /// identically under Windows OpenSSH regardless of whether `DefaultShell` is `cmd.exe`
+    /// or `powershell.exe` / `pwsh.exe`.
+    static func powershellEncodedCommand(_ script: String) -> String {
+        let utf16 = script.data(using: .utf16LittleEndian) ?? Data()
+        let b64 = utf16.base64EncodedString()
+        return "powershell.exe -NoLogo -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -EncodedCommand \(b64)"
+    }
+
+    static func powershellSingleQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "''") + "'"
+    }
+
+    static func windowsBootstrapProbeCommand(expectedSHA256: String, pinnedRoot: String) -> String {
+        let sha = expectedSHA256.lowercased()
+        let rootLiteral = powershellSingleQuote(pinnedRoot)
+        let ps = """
+        $ErrorActionPreference = 'Stop'
+        $cacheDir = Join-Path $env:LOCALAPPDATA 'ShermanSt'
+        New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+        $rawRoot = \(rootLiteral)
+        if ($rawRoot -eq '~') { $resolvedRoot = $env:USERPROFILE }
+        elseif ($rawRoot.StartsWith('~/') -or $rawRoot.StartsWith('~\\')) { $resolvedRoot = Join-Path $env:USERPROFILE $rawRoot.Substring(2) }
+        else { $resolvedRoot = $rawRoot }
+        New-Item -ItemType Directory -Force -Path $resolvedRoot | Out-Null
+        $target = Join-Path $cacheDir ('agent-' + '\(sha)' + '.ps1')
+        if (Test-Path -LiteralPath $target -PathType Leaf) {
+            $got = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($got -eq '\(sha)') {
+                Write-Output '__SHERMANST_AGENT_OK__'
+                exit 0
+            }
+        }
+        exit 42
+        """
+        return powershellEncodedCommand(ps)
+    }
+
+    static func windowsBootstrapUploadCommand(expectedSHA256: String) -> String {
+        let sha = expectedSHA256.lowercased()
+        let ps = """
+        $ErrorActionPreference = 'Stop'
+        $cacheDir = Join-Path $env:LOCALAPPDATA 'ShermanSt'
+        New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+        $target = Join-Path $cacheDir ('agent-' + '\(sha)' + '.ps1')
+        $tmp = Join-Path $cacheDir ('.agent-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+        try {
+            $stdin = [Console]::OpenStandardInput()
+            $fs = [IO.File]::Create($tmp)
+            try {
+                $buf = New-Object byte[] 65536
+                while (($n = $stdin.Read($buf, 0, $buf.Length)) -gt 0) {
+                    $fs.Write($buf, 0, $n)
+                }
+            } finally {
+                $fs.Dispose()
+            }
+            $got = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($got -ne '\(sha)') {
+                [Console]::Error.WriteLine('SHA256_MISMATCH:' + $got)
+                exit 43
+            }
+            Move-Item -LiteralPath $tmp -Destination $target -Force
+            Write-Output '__SHERMANST_AGENT_UPLOADED__'
+            exit 0
+        } finally {
+            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+        }
+        """
+        return powershellEncodedCommand(ps)
+    }
+
+    static func windowsAgentLaunchCommand(expectedSHA256: String, pinnedRoot: String) -> String {
+        let sha = expectedSHA256.lowercased()
+        let rootLiteral = powershellSingleQuote(pinnedRoot)
+        let ps = """
+        $ErrorActionPreference = 'Stop'
+        $target = Join-Path (Join-Path $env:LOCALAPPDATA 'ShermanSt') ('agent-' + '\(sha)' + '.ps1')
+        if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+            [Console]::Error.WriteLine('AGENT_MISSING')
+            exit 44
+        }
+        $got = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($got -ne '\(sha)') {
+            [Console]::Error.WriteLine('AGENT_SHA256_MISMATCH')
+            exit 45
+        }
+        & $target -Stdio -Root \(rootLiteral)
+        """
+        return powershellEncodedCommand(ps)
+    }
+
     // MARK: - Connect & Bootstrap Lifecycle
+
+    private func detectRemoteOS() async throws -> RemoteHostOS {
+        let unameArgs = Self.hardenedSSHArguments(
+            profile: profile,
+            knownHostsPath: knownHostsPath,
+            privateKeyPath: privateKeyPath,
+            remoteCommand: "uname -sm"
+        )
+        let unameRes = try await Self.runOneShotSSH(
+            executablePath: sshExecutablePath,
+            arguments: unameArgs,
+            stdinData: nil
+        )
+        let trimmed = unameRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let outUpper = trimmed.uppercased()
+        if unameRes.exitCode == 0 {
+            if outUpper.contains("MINGW") || outUpper.contains("MSYS") || outUpper.contains("CYGWIN") {
+                return .windows
+            }
+            if outUpper.hasPrefix("DARWIN") {
+                let parts = trimmed.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                let arch = parts.count >= 2 ? String(parts[1]) : "arm64"
+                return .macos(arch: arch)
+            }
+            if !outUpper.isEmpty {
+                return .linux
+            }
+        }
+
+        let classified = Self.classifySSHFailure(stderr: unameRes.stderr, exitCode: unameRes.exitCode)
+        if classified.code == .authFailed || classified.code == .hostKeyRejected || classified.code == .sshTimeout {
+            throw TransportError(code: classified.code, message: classified.message)
+        }
+
+        let winProbeCmd = Self.powershellEncodedCommand("Write-Output '__SHERMANST_WIN__'")
+        let winArgs = Self.hardenedSSHArguments(
+            profile: profile,
+            knownHostsPath: knownHostsPath,
+            privateKeyPath: privateKeyPath,
+            remoteCommand: winProbeCmd
+        )
+        let winRes = try await Self.runOneShotSSH(
+            executablePath: sshExecutablePath,
+            arguments: winArgs,
+            stdinData: nil
+        )
+        if winRes.stdout.contains("__SHERMANST_WIN__") {
+            return .windows
+        }
+        return .linux
+    }
 
     func connectAndHandshake(
         skipBootstrap: Bool = false,
         customLaunchArguments: [String]? = nil
     ) async throws -> [String: AgentVMJSONValue] {
-        if !skipBootstrap && !profile.ephemeralBootstrap {
-            try await ensureBootstrappedAgent()
+        var remoteOS: RemoteHostOS = .linux
+        var macOSAgentSHA: String? = nil
+        if !skipBootstrap && customLaunchArguments == nil {
+            remoteOS = try await detectRemoteOS()
+            switch remoteOS {
+            case .windows:
+                try await ensureWindowsBootstrappedAgent()
+            case let .macos(arch):
+                macOSAgentSHA = try await ensureMacOSBootstrappedAgent(remoteArch: arch)
+            case .linux:
+                if !profile.ephemeralBootstrap {
+                    try await ensureBootstrappedAgent()
+                }
+            }
         }
 
         let agentBytes = Data(LinuxGuestAgentScript.scriptSource.utf8)
         let launchArgs: [String]
         if let customLaunchArguments {
             launchArgs = customLaunchArguments
+        } else if remoteOS.isWindows {
+            let cmd = Self.windowsAgentLaunchCommand(
+                expectedSHA256: WindowsGuestAgentScript.agentSHA256,
+                pinnedRoot: profile.pinnedRemoteRoot
+            )
+            launchArgs = Self.hardenedSSHArguments(
+                profile: profile,
+                knownHostsPath: knownHostsPath,
+                privateKeyPath: privateKeyPath,
+                remoteCommand: cmd
+            )
+        } else if let macSHA = macOSAgentSHA {
+            let cmd = Self.macOSAgentLaunchCommand(
+                expectedSHA256: macSHA,
+                pinnedRoot: profile.pinnedRemoteRoot
+            )
+            launchArgs = Self.hardenedSSHArguments(
+                profile: profile,
+                knownHostsPath: knownHostsPath,
+                privateKeyPath: privateKeyPath,
+                remoteCommand: cmd
+            )
         } else {
             let cmd = Self.remoteAgentLaunchCommand(
                 expectedSHA256: LinuxGuestAgentScript.agentSHA256,
@@ -318,13 +627,14 @@ final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
 
         withStateLock {
             self.process = proc
+            self.stdinPipe = stdinPipe
             self.stdinWriteFD = inFD
             self.stdoutReadFD = outFD
             self.disconnected = false
             self.stderrAccumulator = Data()
         }
 
-        if !skipBootstrap && profile.ephemeralBootstrap {
+        if !skipBootstrap && remoteOS == .linux && profile.ephemeralBootstrap {
             let wrote = withWriteLock { Self.writeAll(agentBytes, to: inFD) }
             if !wrote {
                 await disconnect()
@@ -337,7 +647,8 @@ final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
             self.handleProcessExited(exitCode: terminated.terminationStatus)
         }
 
-        // Wait for initial unsolicited `hello` frame (or timeout at 15s)
+        // Wait for initial unsolicited `hello` frame (25s on Windows for first-run C# Add-Type + Session 1 bridge, 15s on POSIX)
+        let helloTimeoutSeconds: Double = remoteOS.isWindows ? 25.0 : 15.0
         let helloMeta: [String: AgentVMJSONValue] = try await withCheckedThrowingContinuation { continuation in
             lock.lock()
             if !self._helloMetadata.isEmpty {
@@ -353,7 +664,7 @@ final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
                 self?.readLoop(stdoutFD: outFD, stdinHandle: stdinPipe, stdoutHandle: stdoutPipe, stderrHandle: stderrPipe)
             }
 
-            DispatchQueue.global().asyncAfter(deadline: .now() + 15.0) { [weak self] in
+            DispatchQueue.global().asyncAfter(deadline: .now() + helloTimeoutSeconds) { [weak self] in
                 guard let self else { return }
                 self.lock.lock()
                 let pending = self.helloContinuation
@@ -367,6 +678,92 @@ final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
             }
         }
         return helloMeta
+    }
+
+    private func ensureMacOSBootstrappedAgent(remoteArch: String) async throws -> String {
+        guard let binaryURL = Self.locateBundledMacOSGuestAgentURL(),
+              let binaryData = try? Data(contentsOf: binaryURL),
+              !binaryData.isEmpty else {
+            throw TransportError(
+                code: .agentUnreachable,
+                message: "Bundled ShermanStGuestAgent helper is missing from Sherman St.app. Rebuild with scripts/build-app.sh."
+            )
+        }
+        #if arch(arm64)
+        let localArch = "arm64"
+        #else
+        let localArch = "x86_64"
+        #endif
+        if !remoteArch.isEmpty && remoteArch != localArch {
+            throw TransportError(
+                code: .agentUnreachable,
+                message: "Remote Mac architecture (\(remoteArch)) does not match bundled ShermanStGuestAgent (\(localArch))."
+            )
+        }
+
+        let sha = SHA256.hash(data: binaryData).map { String(format: "%02x", $0) }.joined()
+        let probeCmd = Self.macOSBootstrapProbeCommand(expectedSHA256: sha, pinnedRoot: profile.pinnedRemoteRoot)
+        let probeArgs = Self.hardenedSSHArguments(
+            profile: profile,
+            knownHostsPath: knownHostsPath,
+            privateKeyPath: privateKeyPath,
+            remoteCommand: probeCmd
+        )
+        let probeResult = try await Self.runOneShotSSH(executablePath: sshExecutablePath, arguments: probeArgs, stdinData: nil)
+        if probeResult.exitCode == 0 && probeResult.stdout.contains("__SHERMANST_AGENT_OK__") {
+            return sha
+        }
+        guard probeResult.exitCode == 42 else {
+            let classified = Self.classifySSHFailure(stderr: probeResult.stderr, exitCode: probeResult.exitCode)
+            throw TransportError(code: classified.code, message: classified.message)
+        }
+
+        let uploadCmd = Self.macOSBootstrapUploadCommand(expectedSHA256: sha)
+        let uploadArgs = Self.hardenedSSHArguments(
+            profile: profile,
+            knownHostsPath: knownHostsPath,
+            privateKeyPath: privateKeyPath,
+            remoteCommand: uploadCmd
+        )
+        let uploadResult = try await Self.runOneShotSSH(executablePath: sshExecutablePath, arguments: uploadArgs, stdinData: binaryData)
+        guard uploadResult.exitCode == 0, uploadResult.stdout.contains("__SHERMANST_AGENT_UPLOADED__") else {
+            let classified = Self.classifySSHFailure(stderr: uploadResult.stderr, exitCode: uploadResult.exitCode)
+            throw TransportError(code: classified.code, message: classified.message)
+        }
+        return sha
+    }
+
+    private func ensureWindowsBootstrappedAgent() async throws {
+        let sha = WindowsGuestAgentScript.agentSHA256
+        let probeCmd = Self.windowsBootstrapProbeCommand(expectedSHA256: sha, pinnedRoot: profile.pinnedRemoteRoot)
+        let probeArgs = Self.hardenedSSHArguments(
+            profile: profile,
+            knownHostsPath: knownHostsPath,
+            privateKeyPath: privateKeyPath,
+            remoteCommand: probeCmd
+        )
+        let probeResult = try await Self.runOneShotSSH(executablePath: sshExecutablePath, arguments: probeArgs, stdinData: nil)
+        if probeResult.exitCode == 0 && probeResult.stdout.contains("__SHERMANST_AGENT_OK__") {
+            return
+        }
+        guard probeResult.exitCode == 42 else {
+            let classified = Self.classifySSHFailure(stderr: probeResult.stderr, exitCode: probeResult.exitCode)
+            throw TransportError(code: classified.code, message: classified.message)
+        }
+
+        let uploadCmd = Self.windowsBootstrapUploadCommand(expectedSHA256: sha)
+        let uploadArgs = Self.hardenedSSHArguments(
+            profile: profile,
+            knownHostsPath: knownHostsPath,
+            privateKeyPath: privateKeyPath,
+            remoteCommand: uploadCmd
+        )
+        let uploadData = Data(WindowsGuestAgentScript.scriptSource.utf8)
+        let uploadResult = try await Self.runOneShotSSH(executablePath: sshExecutablePath, arguments: uploadArgs, stdinData: uploadData)
+        guard uploadResult.exitCode == 0, uploadResult.stdout.contains("__SHERMANST_AGENT_UPLOADED__") else {
+            let classified = Self.classifySSHFailure(stderr: uploadResult.stderr, exitCode: uploadResult.exitCode)
+            throw TransportError(code: classified.code, message: classified.message)
+        }
     }
 
     private func ensureBootstrappedAgent() async throws {
@@ -440,11 +837,13 @@ final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
     }
 
     func disconnect() async {
-        let snapshot = withStateLock { () -> (Bool, Process?, [String: PendingRPC], [UInt32: PendingUploadAck], [UInt32: DownloadBuffer], [UUID: AsyncThrowingStream<AgentVMFrame, Error>.Continuation], CheckedContinuation<[String: AgentVMJSONValue], Error>?) in
+        let snapshot = withStateLock { () -> (Bool, Process?, Pipe?, [String: PendingRPC], [UInt32: PendingUploadAck], [UInt32: DownloadBuffer], [UUID: AsyncThrowingStream<AgentVMFrame, Error>.Continuation], CheckedContinuation<[String: AgentVMJSONValue], Error>?) in
             let wasDisconnected = disconnected
             disconnected = true
             let proc = process
             process = nil
+            let inPipe = stdinPipe
+            stdinPipe = nil
             stdinWriteFD = -1
             stdoutReadFD = -1
             let rpcs = pendingRPCs
@@ -457,10 +856,12 @@ final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
             frameContinuations.removeAll()
             let pendingHello = helloContinuation
             helloContinuation = nil
-            return (wasDisconnected, proc, rpcs, uploads, downloads, streams, pendingHello)
+            videoFrameHandler = nil
+            return (wasDisconnected, proc, inPipe, rpcs, uploads, downloads, streams, pendingHello)
         }
-        let (wasDisconnected, proc, rpcs, uploads, downloads, streams, pendingHello) = snapshot
+        let (wasDisconnected, proc, inPipe, rpcs, uploads, downloads, streams, pendingHello) = snapshot
 
+        try? inPipe?.fileHandleForWriting.close()
         if !wasDisconnected, let proc, proc.isRunning {
             proc.terminate()
         }
@@ -546,6 +947,12 @@ final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
         expectedSHA256: String,
         onProgress: (@Sendable (UInt64) -> Void)? = nil
     ) async throws -> AgentVMFileAckPayload {
+        guard data.count <= ProjectWorkspaceSecurity.maximumBridgeTransferBytes else {
+            throw TransportError(
+                code: .payloadTooLarge,
+                message: "Transfer size (\(data.count) bytes) exceeds \(ProjectWorkspaceSecurity.maximumBridgeTransferBytes) byte bridge limit."
+            )
+        }
         let streamID = nextStreamID()
         let beginResp = try await dispatchRPC(
             method: "bridge.begin_upload",
@@ -560,7 +967,8 @@ final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
             timeoutSeconds: 30
         )
         guard beginResp.ok else {
-            throw TransportError(code: .agentUnreachable, message: beginResp.errorMessage ?? "Remote host rejected bridge.begin_upload.")
+            let msg = beginResp.errorMessage ?? "Remote host rejected bridge.begin_upload."
+            throw TransportError(code: RemoteTargetErrorCode.classify(errorMessage: msg), message: msg)
         }
 
         let ackFuture: AgentVMFileAckPayload = try await withCheckedThrowingContinuation { continuation in
@@ -587,7 +995,8 @@ final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
             }
         }
         guard ackFuture.committed else {
-            throw TransportError(code: .agentUnreachable, message: ackFuture.errorMessage ?? "Remote upload SHA-256 commit verification failed.")
+            let msg = ackFuture.errorMessage ?? "Remote upload SHA-256 commit verification failed."
+            throw TransportError(code: RemoteTargetErrorCode.classify(errorMessage: msg), message: msg)
         }
         return ackFuture
     }
@@ -623,7 +1032,15 @@ final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
                     )
                     if !resp.ok {
                         let dl = self.withStateLock { self.activeDownloads.removeValue(forKey: streamID) }
-                        dl?.continuation.resume(throwing: TransportError(code: .agentUnreachable, message: resp.errorMessage ?? "bridge.begin_download failed."))
+                        let msg = resp.errorMessage ?? "bridge.begin_download failed."
+                        dl?.continuation.resume(throwing: TransportError(code: RemoteTargetErrorCode.classify(errorMessage: msg), message: msg))
+                    } else if let reportedSize = resp.metadata?["total_bytes"]?.intValue ?? resp.metadata?["size"]?.intValue,
+                              reportedSize > ProjectWorkspaceSecurity.maximumBridgeTransferBytes {
+                        let dl = self.withStateLock { self.activeDownloads.removeValue(forKey: streamID) }
+                        dl?.continuation.resume(throwing: TransportError(
+                            code: .payloadTooLarge,
+                            message: "Remote file size (\(reportedSize) bytes) exceeds \(ProjectWorkspaceSecurity.maximumBridgeTransferBytes) byte bridge limit."
+                        ))
                     }
                 } catch {
                     let dl = self.withStateLock { self.activeDownloads.removeValue(forKey: streamID) }
@@ -654,22 +1071,18 @@ final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
 
             switch frame.kind {
             case .rpcEvent:
-                if let obj = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any],
-                   (obj["kind"] as? String) == "hello" {
-                    if case let .success(decodedResp) = AgentVMVsockFrameCodec.decodePayload(AgentVMVsockResponse.self, from: frame.payload) {
-                        let meta = decodedResp.metadata ?? [:]
-                        lock.lock()
-                        self._helloMetadata = meta
-                        if let capsObj = meta["capabilities"],
-                           case let .object(capMap) = capsObj {
-                            self._capabilities = GuestCapabilities(metadata: capMap)
-                        }
-                        let waitingHello = self.helloContinuation
-                        self.helloContinuation = nil
-                        lock.unlock()
-                        waitingHello?.resume(returning: meta)
-                        continue
+                if let meta = Self.decodeHelloEventPayload(from: frame.payload) {
+                    lock.lock()
+                    self._helloMetadata = meta
+                    if let capsObj = meta["capabilities"],
+                       case let .object(capMap) = capsObj {
+                        self._capabilities = GuestCapabilities(metadata: capMap)
                     }
+                    let waitingHello = self.helloContinuation
+                    self.helloContinuation = nil
+                    lock.unlock()
+                    waitingHello?.resume(returning: meta)
+                    continue
                 }
                 if case let .success(chunkResp) = AgentVMVsockFrameCodec.decodePayload(AgentVMVsockResponse.self, from: frame.payload) {
                     lock.lock()
@@ -697,11 +1110,29 @@ final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
             case .fileChunk:
                 lock.lock()
                 let dl = activeDownloads[frame.streamID]
+                let exceededLimit: Bool
+                if let dl {
+                    if dl.data.count + frame.payload.count > ProjectWorkspaceSecurity.maximumBridgeTransferBytes {
+                        activeDownloads.removeValue(forKey: frame.streamID)
+                        exceededLimit = true
+                    } else {
+                        dl.data.append(frame.payload)
+                        dl.hasher.update(data: frame.payload)
+                        exceededLimit = false
+                    }
+                } else {
+                    exceededLimit = false
+                }
                 lock.unlock()
                 if let dl {
-                    dl.data.append(frame.payload)
-                    dl.hasher.update(data: frame.payload)
-                    dl.onProgress?(UInt64(dl.data.count), nil)
+                    if exceededLimit {
+                        dl.continuation.resume(throwing: TransportError(
+                            code: .payloadTooLarge,
+                            message: "Remote download stream exceeded \(ProjectWorkspaceSecurity.maximumBridgeTransferBytes) byte bridge limit."
+                        ))
+                    } else {
+                        dl.onProgress?(UInt64(dl.data.count), nil)
+                    }
                 }
 
             case .fileAck:
@@ -727,13 +1158,31 @@ final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
                 if let downloadBuffer {
                     let computedSHA = Data(downloadBuffer.hasher.finalize()).map { String(format: "%02x", $0) }.joined()
                     if !ack.committed {
-                        downloadBuffer.continuation.resume(throwing: TransportError(code: .agentUnreachable, message: ack.errorMessage ?? "Remote bridge pull aborted."))
+                        let msg = ack.errorMessage ?? "Remote bridge pull aborted."
+                        downloadBuffer.continuation.resume(throwing: TransportError(code: RemoteTargetErrorCode.classify(errorMessage: msg), message: msg))
                     } else if let expected = ack.sha256?.lowercased(), expected != computedSHA {
-                        downloadBuffer.continuation.resume(throwing: TransportError(code: .agentUnreachable, message: "SHA256_MISMATCH on pulled file."))
+                        downloadBuffer.continuation.resume(throwing: TransportError(code: .invalidArgument, message: "SHA256_MISMATCH on pulled file."))
                     } else {
                         downloadBuffer.continuation.resume(returning: (downloadBuffer.data, computedSHA))
                     }
                 }
+
+            case .videoFrame:
+                guard frame.payload.count > 8 else { continue }
+                let p = frame.payload
+                let s = p.startIndex
+                let logicalWidth = (Int(p[s]) << 8) | Int(p[p.index(s, offsetBy: 1)])
+                let logicalHeight = (Int(p[p.index(s, offsetBy: 2)]) << 8) | Int(p[p.index(s, offsetBy: 3)])
+                let seq: UInt32 =
+                    (UInt32(p[p.index(s, offsetBy: 4)]) << 24) |
+                    (UInt32(p[p.index(s, offsetBy: 5)]) << 16) |
+                    (UInt32(p[p.index(s, offsetBy: 6)]) << 8) |
+                    UInt32(p[p.index(s, offsetBy: 7)])
+                let jpegData = Data(p.dropFirst(8))
+                lock.lock()
+                let handler = videoFrameHandler
+                lock.unlock()
+                handler?(logicalWidth, logicalHeight, seq, jpegData)
 
             case .rpcRequest, .rpcCancel:
                 continue

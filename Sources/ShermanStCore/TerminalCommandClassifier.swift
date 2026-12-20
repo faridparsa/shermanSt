@@ -142,7 +142,7 @@ public extension ValidatedRemoteRequest {
     /// Locally derived command effect for terminal requests; nil for every other operation.
     /// Remote envelope fields cannot override this classification.
     var terminalEffectClass: TerminalEffectClass? {
-        guard case let .terminalRun(command, _) = payload else { return nil }
+        guard case let .terminalRun(command, _, _) = payload else { return nil }
         return TerminalCommandEffectClassifier.classify(command)
     }
 }

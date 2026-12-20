@@ -327,10 +327,12 @@ struct AtmosphereAppView: View {
                     .font(.system(size: 10, weight: .bold))
                 Text(title)
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .lineLimit(1)
             }
             .foregroundStyle(tint)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
+            .contentShape(Rectangle())
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(tint.opacity(0.14))
@@ -341,6 +343,7 @@ struct AtmosphereAppView: View {
             )
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
     }
 }
 

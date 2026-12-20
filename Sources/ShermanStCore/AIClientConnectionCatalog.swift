@@ -165,13 +165,18 @@ public enum SupportedAIClient: String, CaseIterable, Codable, Equatable, Identif
         }
     }
 
+    public var defaultConnectionIDRawValue: String {
+        "\(ConnectionSourceKind(aiClient: self).rawValue):default"
+    }
+
     public func cliCommand(serverBinaryPath: String) -> String? {
         let escaped = AIClientConfigMerger.shellDoubleQuoted(serverBinaryPath)
+        let connID = defaultConnectionIDRawValue
         switch self {
         case .claudeCode:
-            return "claude mcp add --scope user sherman-st -- \"\(escaped)\" --local-mode"
+            return "claude mcp add --scope user sherman-st -- \"\(escaped)\" --local-mode --connection-id \(connID)"
         case .codex:
-            return "codex mcp add sherman-st -- \"\(escaped)\" --local-mode"
+            return "codex mcp add sherman-st -- \"\(escaped)\" --local-mode --connection-id \(connID)"
         default:
             return nil
         }
@@ -181,7 +186,9 @@ public enum SupportedAIClient: String, CaseIterable, Codable, Equatable, Identif
 /// Deterministic, non-destructive JSON and TOML merge/remove helpers for AI client configs.
 public enum AIClientConfigMerger {
     public static let serverEntryName = "sherman-st"
-    public static let localModeArgs = ["--local-mode"]
+    public static func localModeArgs(for client: SupportedAIClient) -> [String] {
+        ["--local-mode", "--connection-id", client.defaultConnectionIDRawValue]
+    }
 
     public static func shellDoubleQuoted(_ value: String) -> String {
         value
@@ -221,7 +228,7 @@ public enum AIClientConfigMerger {
 
         var entry: [String: Any] = [
             "command": serverBinaryPath,
-            "args": localModeArgs
+            "args": localModeArgs(for: client)
         ]
         if client == .vsCode {
             entry["type"] = "stdio"
@@ -260,10 +267,11 @@ public enum AIClientConfigMerger {
     ) -> String {
         let cleaned = removeFromCodexTOML(existingText: existingText)
         let escapedBinary = tomlDoubleQuoted(serverBinaryPath)
+        let args = localModeArgs(for: .codex).map { "\"\(tomlDoubleQuoted($0))\"" }.joined(separator: ", ")
         let block = """
         [mcp_servers.\(serverEntryName)]
         command = "\(escapedBinary)"
-        args = ["--local-mode"]
+        args = [\(args)]
         """
 
         let trimmedTail = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)

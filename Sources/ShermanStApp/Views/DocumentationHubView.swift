@@ -382,7 +382,7 @@ struct DocumentationHubView: View {
             }
 
             if lower.contains("linux") || lower.contains("execution-modes") || lower.contains("vms") {
-                ObsidianActionButton(title: "VM & Display Studio", symbol: "server.rack", tint: ObsidianPalette.teal, compact: true) {
+                ObsidianActionButton(title: "VM, SSH & Display Studio", symbol: "server.rack", tint: ObsidianPalette.teal, compact: true) {
                     onOpenStudio()
                 }
             }

@@ -11,14 +11,18 @@ public enum RemoteOperation: String, Equatable, Sendable {
     case appOpen = "app.open"
     case screenCapture = "screen.capture"
     case guiClick = "gui.click"
+    case guiDrag = "gui.drag"
     case guiType = "gui.type"
     case guiHotkey = "gui.hotkey"
     case guiScroll = "gui.scroll"
+    case terminalCancel = "terminal.cancel"
     case runStart = "run.start"
     case runComplete = "run.complete"
     case bridgePushToTarget = "bridge.push_to_target"
     case bridgePullFromTarget = "bridge.pull_from_target"
     case sessionWait = "session.wait"
+    case targetList = "target.list"
+    case targetSelect = "target.select"
 }
 
 /// A post-parse admission class. Classification-required values are deliberately not
@@ -40,22 +44,26 @@ public enum RemoteOperationPayload: Equatable, Sendable {
     case fileWrite(rootID: String, path: String, content: String)
     case fileMoveToTrash(rootID: String, path: String)
     case filePermanentDelete(rootID: String, path: String)
-    case terminalRun(command: String, workingDirectory: String?)
+    case terminalRun(command: String, workingDirectory: String?, idempotencyKey: String? = nil)
     case appOpen(bundleIdentifier: String)
     case screenCapture(displayID: Int?, maxWidth: Int, format: String, label: String?, savePath: String?)
-    case guiClick(x: Double, y: Double, button: String, modifiers: [String])
+    case guiClick(x: Double, y: Double, button: String, modifiers: [String], coordinateSpace: String = "logical", displayGeneration: UInt64? = nil)
+    case guiDrag(startX: Double, startY: Double, endX: Double, endY: Double, button: String, durationMs: Int, coordinateSpace: String = "logical", displayGeneration: UInt64? = nil)
     case guiType(text: String, pressEnter: Bool)
     case guiHotkey(keys: [String])
-    case guiScroll(x: Double, y: Double, deltaX: Int, deltaY: Int)
+    case guiScroll(x: Double, y: Double, deltaX: Int, deltaY: Int, coordinateSpace: String = "logical", displayGeneration: UInt64? = nil)
+    case terminalCancel(operationID: String)
     case runStart(title: String, prompt: String, goal: String?)
     case runComplete(summary: String, outcome: String, highlights: [String], markCompleted: Bool)
-    case bridgePushToTarget(sourceRoot: String, relativePath: String, targetPath: String, purpose: String)
-    case bridgePullFromTarget(targetPath: String, destinationRoot: String, relativePath: String, purpose: String)
+    case bridgePushToTarget(sourceRoot: String, relativePath: String, targetPath: String, purpose: String, idempotencyKey: String? = nil)
+    case bridgePullFromTarget(targetPath: String, destinationRoot: String, relativePath: String, purpose: String, idempotencyKey: String? = nil)
     case sessionWait(seconds: Int)
+    case targetList
+    case targetSelect(targetID: String)
 
     public var admissionClass: RemoteAdmissionClass {
         switch self {
-        case .fileList, .fileWrite, .appOpen, .runStart, .runComplete, .sessionWait:
+        case .fileList, .fileWrite, .appOpen, .runStart, .runComplete, .sessionWait, .terminalCancel, .targetList, .targetSelect:
             return .routine
         case .fileRead:
             return .sensitiveDataClassificationRequired
@@ -65,7 +73,7 @@ public enum RemoteOperationPayload: Equatable, Sendable {
             return .permanentDeletion
         case .terminalRun:
             return .commandEffectClassificationRequired
-        case .screenCapture, .guiClick, .guiType, .guiHotkey, .guiScroll:
+        case .screenCapture, .guiClick, .guiDrag, .guiType, .guiHotkey, .guiScroll:
             return .supervisedGUIControl
         case .bridgePushToTarget, .bridgePullFromTarget:
             return .supervisedBridgeTransfer
@@ -206,7 +214,7 @@ public enum RemoteRequestDecoder {
                 return .failure(.missingOrInvalidPayloadValue)
             }
             decodedPayload = .appOpen(bundleIdentifier: bundleID)
-        case .fileWrite, .screenCapture, .guiClick, .guiType, .guiHotkey, .guiScroll, .runStart, .runComplete, .bridgePushToTarget, .bridgePullFromTarget, .sessionWait:
+        case .fileWrite, .screenCapture, .guiClick, .guiDrag, .guiType, .guiHotkey, .guiScroll, .terminalCancel, .runStart, .runComplete, .bridgePushToTarget, .bridgePullFromTarget, .sessionWait, .targetList, .targetSelect:
             return .failure(.unknownOperation)
         }
         return .success(ValidatedRemoteRequest(

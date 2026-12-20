@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 enum VMStudioMainTab: String, CaseIterable, Identifiable {
     case vms = "VMs & Lifecycle"
+    case remoteSSH = "Remote SSH"
     case virtualDisplay = "Virtual Display"
     case storageAndHardware = "VM Storage & Defaults"
 
@@ -32,6 +33,7 @@ final class VMAndDisplayStudioViewModel: ObservableObject {
     @Published var hardwareRosetta: Bool = false
     @Published var loadedHardwareVMID: String?
     @Published var confirmDeleteVMID: String?
+    @Published var confirmDeleteSSHTargetID: String?
     @Published var defaultHardwareProfile: AgentVMHardwareProfile = SupervisedGUIPolicyStore.shared.vmHardwareProfile
 
     var hostMaxCPUCores: Int {
@@ -70,14 +72,16 @@ final class VMAndDisplayStudioViewModel: ObservableObject {
     #endif
 }
 
-/// Dedicated in-desktop Studio app (`// VM & DISPLAY STUDIO`) for managing
-/// Host Virtual Extended Display (`CGVirtualDisplay` + `SCStream`) and Multi-VM Multi-OS Sandboxes.
+/// Dedicated in-desktop Studio app (`// VM, SSH & DISPLAY STUDIO`) for managing
+/// Multi-VM Multi-OS Sandboxes, Remote SSH Targets, and Host Virtual Extended Display (`CGVirtualDisplay` + `SCStream`).
 struct VMAndDisplayStudioView: View {
     @ObservedObject var virtualDisplayManager: VirtualDisplayManager
     #if arch(arm64)
     @ObservedObject var agentVMManager: AgentVMManager
     #endif
     @ObservedObject var hudController: SupervisionHUDController
+    var sshConnectionManager: SSHGuestConnectionManager? = nil
+    var desktopStore: ObsidianDesktopStore? = nil
     let selectedMode: ExecutionTargetMode
     let onSwitchMode: (ExecutionTargetMode) -> Void
     let onOpenSettings: (SettingsSection) -> Void
@@ -108,6 +112,20 @@ struct VMAndDisplayStudioView: View {
                         .foregroundStyle(.secondary)
                     #endif
 
+                case .remoteSSH:
+                    if let sshConnectionManager {
+                        RemoteSSHStudioPanel(
+                            sshConnectionManager: sshConnectionManager,
+                            confirmDeleteTargetID: $model.confirmDeleteSSHTargetID,
+                            onSwitchToRemoteSSH: { onSwitchMode(.remoteSSH) },
+                            onOpenLiveScreenFeed: onOpenLiveScreenFeed
+                        )
+                    } else {
+                        Text("Remote SSH connection manager is unavailable.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
                 case .virtualDisplay:
                     virtualDisplayCard
 
@@ -122,16 +140,29 @@ struct VMAndDisplayStudioView: View {
                 }
             }
             .padding(14)
+            .padding(.bottom, 76)
         }
         .background(ObsidianPalette.terminalBg)
-        #if arch(arm64)
         .onAppear {
+            if let requestedTab = desktopStore?.requestedStudioTab {
+                model.mainTab = requestedTab
+                desktopStore?.requestedStudioTab = nil
+            }
+            #if arch(arm64)
             if agentVMManager.requestOpenCreateVMSheet {
                 agentVMManager.requestOpenCreateVMSheet = false
                 model.isShowingCreateSheet = true
             }
             model.syncDraftsIfNeeded(selectedVM: agentVMManager.selectedVM)
+            #endif
         }
+        .onChange(of: desktopStore?.requestedStudioTab) { _, requestedTab in
+            if let requestedTab {
+                model.mainTab = requestedTab
+                desktopStore?.requestedStudioTab = nil
+            }
+        }
+        #if arch(arm64)
         .onChange(of: agentVMManager.requestOpenCreateVMSheet) { _, requested in
             if requested {
                 agentVMManager.requestOpenCreateVMSheet = false
@@ -1021,6 +1052,398 @@ struct VMAndDisplayStudioView: View {
         }
     }
     #endif
+}
+
+private struct RemoteSSHStudioPanel: View {
+    @ObservedObject var sshConnectionManager: SSHGuestConnectionManager
+    @Binding var confirmDeleteTargetID: String?
+    let onSwitchToRemoteSSH: () -> Void
+    let onOpenLiveScreenFeed: (() -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: "network.badge.shield.half.filled")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(ObsidianPalette.emerald)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("// REMOTE SSH TARGETS (HARDENED OPENSSH STDIO)")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    Text("Manage saved SSH hosts, choose the active default target, inspect capabilities, or connect/disconnect.")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+
+                if sshConnectionManager.isConnected {
+                    Button {
+                        Task { await sshConnectionManager.refreshTelemetryNow() }
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.obsidian(tint: ObsidianPalette.cyan, compact: true))
+                }
+
+                Button {
+                    sshConnectionManager.openOnboarding(editing: nil)
+                } label: {
+                    Label("+ Add Target", systemImage: "plus")
+                        .font(.caption2.weight(.semibold))
+                }
+                .buttonStyle(.obsidian(tint: ObsidianPalette.emerald, prominent: true, compact: true))
+            }
+
+            if sshConnectionManager.profiles.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("No Remote SSH targets configured yet.")
+                        .font(.caption.weight(.semibold))
+                    Text("Add a Linux server, Raspberry Pi, or Cloud VPS over hardened non-interactive OpenSSH with app-private known_hosts and an isolated pinned workspace root.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Button {
+                        sshConnectionManager.openOnboarding(editing: nil)
+                    } label: {
+                        Label("Add Remote SSH Target…", systemImage: "network.badge.shield.half.filled")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.obsidian(tint: ObsidianPalette.emerald, prominent: true, compact: true))
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(ObsidianPalette.terminalBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(ObsidianPalette.emerald.opacity(0.20), lineWidth: 1))
+            } else {
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("SAVED TARGETS (\(sshConnectionManager.profiles.count))")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.secondary)
+
+                        ForEach(sshConnectionManager.profiles) { profile in
+                            let isSelected = sshConnectionManager.selectedTargetID == profile.id
+                            let isConnectedThis = isSelected && sshConnectionManager.isConnected
+                            let isConnectingThis = isSelected && (sshConnectionManager.connectionState == .connecting || sshConnectionManager.connectionState == .bootstrapping)
+
+                            Button {
+                                confirmDeleteTargetID = nil
+                                Task { await sshConnectionManager.selectProfile(id: profile.id) }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(isConnectedThis ? ObsidianPalette.emerald : (isConnectingThis ? ObsidianPalette.amber : (isSelected ? ObsidianPalette.cyan : Color.secondary.opacity(0.4))))
+                                            .frame(width: 7, height: 7)
+                                        Image(systemName: "network")
+                                            .font(.caption)
+                                            .foregroundStyle(isConnectedThis ? ObsidianPalette.emerald : ObsidianPalette.cyan)
+                                        Text(profile.alias)
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                            .lineLimit(1)
+                                        Spacer()
+                                        if isSelected {
+                                            Text("DEFAULT")
+                                                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                                                .foregroundStyle(ObsidianPalette.cyan)
+                                        }
+                                    }
+                                    Text("\(profile.userAtHost)\(profile.port == 22 ? "" : ":\(profile.port)")")
+                                        .font(.system(size: 9, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    Text(profile.authMethod.displayName)
+                                        .font(.system(size: 9, design: .monospaced))
+                                        .foregroundStyle(ObsidianPalette.teal.opacity(0.9))
+                                        .lineLimit(1)
+                                }
+                                .padding(9)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    (isSelected ? ObsidianPalette.emerald : Color.white).opacity(isSelected ? 0.14 : 0.04),
+                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(isSelected ? ObsidianPalette.emerald.opacity(0.55) : Color.white.opacity(0.09), lineWidth: 1)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .frame(width: 245)
+
+                    if let selected = sshConnectionManager.selectedProfile {
+                        selectedSSHInspector(profile: selected)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(ObsidianPalette.canvas.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(ObsidianPalette.emerald.opacity(0.28), lineWidth: 1)
+        )
+    }
+
+    private func selectedSSHInspector(profile: SSHTargetProfile) -> some View {
+        let isConnectedThis = sshConnectionManager.isConnected && sshConnectionManager.selectedTargetID == profile.id
+        let isBusy = sshConnectionManager.connectionState == .connecting || sshConnectionManager.connectionState == .bootstrapping
+        let stats = sshConnectionManager.telemetry
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "network")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(isConnectedThis ? ObsidianPalette.emerald : ObsidianPalette.cyan)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(profile.alias)
+                        .font(.system(size: 13, weight: .bold))
+                    Text("\(profile.userAtHost):\(profile.port) · \(profile.authMethod.displayName)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+
+                if isConnectedThis {
+                    Button {
+                        Task { await sshConnectionManager.disconnect() }
+                    } label: {
+                        Label("Disconnect", systemImage: "xmark.circle.fill")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.obsidian(tint: ObsidianPalette.crimson, compact: true))
+                } else {
+                    Button {
+                        Task {
+                            await sshConnectionManager.connect(profile: profile)
+                            if sshConnectionManager.isConnected {
+                                onSwitchToRemoteSSH()
+                            }
+                        }
+                    } label: {
+                        Label(isBusy ? "Connecting…" : "Connect", systemImage: "bolt.fill")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.obsidian(tint: ObsidianPalette.emerald, prominent: true, compact: true))
+                    .disabled(isBusy)
+                }
+
+                if let onOpenLiveScreenFeed {
+                    Button {
+                        onSwitchToRemoteSSH()
+                        onOpenLiveScreenFeed()
+                    } label: {
+                        Label("Live Feed", systemImage: "display")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.obsidian(tint: ObsidianPalette.cyan, compact: true))
+                }
+            }
+
+            Text(sshConnectionManager.connectionState.statusLabel)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(statusColor)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                ObsidianStudioMetricPill(
+                    label: "STATUS",
+                    value: isConnectedThis ? "CONNECTED" : (isBusy ? "CONNECTING" : "DISCONNECTED"),
+                    color: isConnectedThis ? ObsidianPalette.emerald : (isBusy ? ObsidianPalette.amber : .secondary)
+                )
+                ObsidianStudioMetricPill(
+                    label: "PINNED ROOT",
+                    value: profile.pinnedRemoteRoot,
+                    color: ObsidianPalette.teal
+                )
+                if isConnectedThis {
+                    ObsidianStudioMetricPill(
+                        label: "BACKEND",
+                        value: sshConnectionManager.displayBackend.badgeLabel,
+                        color: sshConnectionManager.displayBackend.isVirtual ? ObsidianPalette.emerald : ObsidianPalette.cyan
+                    )
+                    ObsidianStudioMetricPill(
+                        label: "CAPABILITIES",
+                        value: sshConnectionManager.capabilities.summaryBadge,
+                        color: ObsidianPalette.cyan
+                    )
+                }
+                Spacer()
+            }
+
+            if isConnectedThis, let stats {
+                HStack(spacing: 8) {
+                    ObsidianStudioMetricPill(label: "LOAD (1M)", value: String(format: "%.2f", stats.load1m), color: ObsidianPalette.emerald)
+                    ObsidianStudioMetricPill(label: "MEMORY", value: stats.memorySummary, color: ObsidianPalette.cyan)
+                    ObsidianStudioMetricPill(label: "DISK FREE", value: stats.diskFreeSummary, color: ObsidianPalette.teal)
+                    if let rtt = stats.rttMs {
+                        ObsidianStudioMetricPill(label: "SSH RTT", value: String(format: "%.0f ms", rtt), color: ObsidianPalette.emerald)
+                    }
+                    Spacer()
+                }
+            }
+
+            let liveProfile = sshConnectionManager.profiles.first(where: { $0.id == profile.id }) ?? profile
+            VStack(alignment: .leading, spacing: 8) {
+                Text("DESKTOP SESSION & VIRTUAL DISPLAY")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Default Desktop Mode")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ObsidianRadioGroup(
+                        options: RemoteDesktopSessionMode.allCases,
+                        selection: Binding(
+                            get: { liveProfile.preferredDesktopMode },
+                            set: { newMode in
+                                sshConnectionManager.updateProfileDesktopSettings(id: liveProfile.id, preferredMode: newMode)
+                                if isConnectedThis && sshConnectionManager.activeDesktopMode != newMode {
+                                    Task {
+                                        await sshConnectionManager.switchDesktopMode(to: newMode, persistAsDefault: true)
+                                    }
+                                }
+                            }
+                        ),
+                        label: { $0.displayName },
+                        tint: ObsidianPalette.emerald
+                    )
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Virtual Desktop Resolution")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ObsidianRadioGroup(
+                        options: RemoteDesktopResolutionPreset.allCases,
+                        selection: Binding(
+                            get: { liveProfile.virtualDesktopResolution },
+                            set: { newRes in
+                                sshConnectionManager.updateProfileDesktopSettings(id: liveProfile.id, virtualResolution: newRes)
+                            }
+                        ),
+                        label: { $0.rawValue },
+                        tint: ObsidianPalette.cyan
+                    )
+                }
+
+                if isConnectedThis {
+                    HStack(spacing: 8) {
+                        if sshConnectionManager.activeDesktopMode == .virtualDesktop {
+                            Button {
+                                Task { await sshConnectionManager.switchDesktopMode(to: .existingDesktop) }
+                            } label: {
+                                Label(
+                                    sshConnectionManager.isSwitchingDisplayMode ? "Switching…" : "Switch to Existing Desktop",
+                                    systemImage: "display"
+                                )
+                                .font(.caption2.weight(.semibold))
+                            }
+                            .buttonStyle(.obsidian(tint: ObsidianPalette.teal, compact: true))
+                            .disabled(sshConnectionManager.isSwitchingDisplayMode)
+
+                            Button {
+                                Task { await sshConnectionManager.stopVirtualDesktop() }
+                            } label: {
+                                Label("Stop Virtual Desktop", systemImage: "stop.circle.fill")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .buttonStyle(.obsidian(tint: ObsidianPalette.amber, compact: true))
+                            .disabled(sshConnectionManager.isSwitchingDisplayMode)
+                        } else {
+                            Button {
+                                Task { await sshConnectionManager.switchDesktopMode(to: .virtualDesktop) }
+                            } label: {
+                                Label(
+                                    sshConnectionManager.isSwitchingDisplayMode ? "Starting…" : "Start Virtual Desktop",
+                                    systemImage: "rectangle.stack.badge.play"
+                                )
+                                .font(.caption2.weight(.semibold))
+                            }
+                            .buttonStyle(.obsidian(tint: ObsidianPalette.emerald, prominent: true, compact: true))
+                            .disabled(sshConnectionManager.isSwitchingDisplayMode)
+                        }
+                        Spacer()
+                    }
+                }
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+
+            if let fingerprint = profile.hostKeySHA256, !fingerprint.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("PINNED HOST KEY (TOFU)")
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Text(fingerprint)
+                        .font(.system(size: 10, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 7))
+            }
+
+            Divider().overlay(Color.white.opacity(0.08))
+
+            HStack(spacing: 8) {
+                Button {
+                    sshConnectionManager.openOnboarding(editing: profile)
+                } label: {
+                    Label("Edit / Re-Verify…", systemImage: "pencil")
+                        .font(.caption2.weight(.semibold))
+                }
+                .buttonStyle(.obsidian(tint: ObsidianPalette.cyan, compact: true))
+
+                if let lastConn = profile.lastConnectedAt {
+                    Text("Last connected \(lastConn.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                if confirmDeleteTargetID == profile.id {
+                    Button("Confirm Delete", role: .destructive) {
+                        confirmDeleteTargetID = nil
+                        Task { await sshConnectionManager.removeProfile(id: profile.id) }
+                    }
+                    .buttonStyle(.obsidian(tint: ObsidianPalette.crimson, prominent: true, compact: true))
+                    Button("Cancel") {
+                        confirmDeleteTargetID = nil
+                    }
+                    .buttonStyle(.obsidian(compact: true))
+                } else {
+                    Button(role: .destructive) {
+                        confirmDeleteTargetID = profile.id
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.obsidian(tint: ObsidianPalette.crimson, compact: true))
+                }
+            }
+        }
+        .padding(12)
+        .background(ObsidianPalette.terminalBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(ObsidianPalette.emerald.opacity(0.22), lineWidth: 1))
+    }
+
+    private var statusColor: Color {
+        switch sshConnectionManager.connectionState {
+        case .connected: return ObsidianPalette.emerald
+        case .connecting, .bootstrapping: return ObsidianPalette.amber
+        case .error: return ObsidianPalette.crimson
+        case .disconnected: return .secondary
+        }
+    }
 }
 
 private struct ObsidianStudioMetricPill: View {

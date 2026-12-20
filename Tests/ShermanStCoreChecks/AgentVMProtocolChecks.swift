@@ -283,7 +283,7 @@ func runAgentVMProtocolChecks() -> Int {
     count += 5
 
     // 8. Remote SSH & target-scoped file routing (zero local fallback invariant I_8)
-    for remoteOp in [RemoteOperation.fileList, .fileRead, .fileWrite, .fileMoveToTrash, .terminalRun, .screenCapture, .guiClick, .appOpen] {
+    for remoteOp in [RemoteOperation.fileList, .fileRead, .fileWrite, .fileMoveToTrash, .terminalRun, .terminalCancel, .screenCapture, .guiClick, .guiDrag, .appOpen] {
         require(
             AgentVMRoutingPolicy.evaluate(
                 operation: remoteOp,
@@ -347,7 +347,34 @@ func runAgentVMProtocolChecks() -> Int {
         ) == .executeOnHost,
         "session.wait stays local orchestrator wait regardless of target mode"
     )
-    count += (8 * 2) + 4
+    count += (10 * 2) + 4
+
+    // 9. A5 Structured RemoteTargetErrorCode classification (must not misclassify FS/security errors as AGENT_UNREACHABLE)
+    require(
+        RemoteTargetErrorCode.classify(errorMessage: "SYMLINK_BLOCKED: symlink path not permitted") == .symlinkBlocked,
+        "classify detects SYMLINK_BLOCKED"
+    )
+    require(
+        RemoteTargetErrorCode.classify(errorMessage: "PATH_TRAVERSAL_BLOCKED: '..' forbidden") == .pathTraversalBlocked,
+        "classify detects PATH_TRAVERSAL_BLOCKED"
+    )
+    require(
+        RemoteTargetErrorCode.classify(errorMessage: "PATH_NOT_FOUND: no such file or directory") == .pathNotFound,
+        "classify detects PATH_NOT_FOUND"
+    )
+    require(
+        RemoteTargetErrorCode.classify(errorMessage: "PERMISSION_DENIED: access denied") == .permissionDenied,
+        "classify detects PERMISSION_DENIED"
+    )
+    require(
+        RemoteTargetErrorCode.classify(errorMessage: "PAYLOAD_TOO_LARGE: exceeds 64 MiB") == .payloadTooLarge,
+        "classify detects PAYLOAD_TOO_LARGE"
+    )
+    require(
+        RemoteTargetErrorCode.classify(errorMessage: "unknown argument") == .invalidArgument,
+        "classify falls back to INVALID_ARGUMENT rather than AGENT_UNREACHABLE"
+    )
+    count += 6
 
     return count
 }

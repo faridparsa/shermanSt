@@ -99,7 +99,7 @@ struct DarwinTunnelClientSpawnPlan {
         let environment = [
             "HOME=\(home)",
             "LANG=C",
-            "PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+            "PATH=/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
         ].sorted()
 
         return .success(DarwinTunnelClientSpawnPlan(

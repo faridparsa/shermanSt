@@ -634,6 +634,13 @@ final class AgentVMVsockHostBroker: @unchecked Sendable {
         expectedSHA256: String,
         onProgress: (@Sendable (UInt64) -> Void)? = nil
     ) async throws -> AgentVMFileAckPayload {
+        guard data.count <= ProjectWorkspaceSecurity.maximumBridgeTransferBytes else {
+            throw NSError(
+                domain: "ShermanSt.AgentVM",
+                code: 34,
+                userInfo: [NSLocalizedDescriptionKey: "\(RemoteTargetErrorCode.payloadTooLarge.rawValue): Transfer size (\(data.count) bytes) exceeds \(ProjectWorkspaceSecurity.maximumBridgeTransferBytes) byte bridge limit."]
+            )
+        }
         let streamID = withStateLock { () -> UInt32 in
             nextStreamCounter &+= 1
             if nextStreamCounter < 100 { nextStreamCounter = 100 }
@@ -728,7 +735,18 @@ final class AgentVMVsockHostBroker: @unchecked Sendable {
                     let resp = try await self.send(request: req, timeoutSeconds: 60) { _ in }
                     if !resp.ok {
                         let dl = self.withStateLock { self.activeDownloads.removeValue(forKey: streamID) }
-                        dl?.continuation.resume(throwing: NSError(domain: "ShermanSt.AgentVM", code: 33, userInfo: [NSLocalizedDescriptionKey: resp.errorMessage ?? "VM bridge.begin_download failed."]))
+                        let rawMsg = resp.errorMessage ?? "VM bridge.begin_download failed."
+                        let classified = RemoteTargetErrorCode.classify(errorMessage: rawMsg)
+                        let formatted = rawMsg.hasPrefix("\(classified.rawValue):") ? rawMsg : "\(classified.rawValue): \(rawMsg)"
+                        dl?.continuation.resume(throwing: NSError(domain: "ShermanSt.AgentVM", code: 33, userInfo: [NSLocalizedDescriptionKey: formatted]))
+                    } else if let totalBytes = resp.metadata?["total_bytes"]?.intValue ?? resp.metadata?["size"]?.intValue,
+                              totalBytes > ProjectWorkspaceSecurity.maximumBridgeTransferBytes {
+                        let dl = self.withStateLock { self.activeDownloads.removeValue(forKey: streamID) }
+                        dl?.continuation.resume(throwing: NSError(
+                            domain: "ShermanSt.AgentVM",
+                            code: 34,
+                            userInfo: [NSLocalizedDescriptionKey: "\(RemoteTargetErrorCode.payloadTooLarge.rawValue): Remote VM file (\(totalBytes) bytes) exceeds \(ProjectWorkspaceSecurity.maximumBridgeTransferBytes) byte bridge limit."]
+                        ))
                     }
                 } catch {
                     let dl = self.withStateLock { self.activeDownloads.removeValue(forKey: streamID) }
@@ -816,7 +834,7 @@ final class AgentVMVsockHostBroker: @unchecked Sendable {
                     }
                 }
 
-            case .rpcRequest, .rpcCancel:
+            case .rpcRequest, .rpcCancel, .videoFrame:
                 continue
             }
         }

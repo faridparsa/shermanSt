@@ -227,5 +227,7 @@ struct ShermanStCoreChecks {
         print("PASS: \(aiClientCatalogChecks) ai-client-catalog invariants")
         let docSearchChecks = runDocumentationSearchIndexChecks()
         print("PASS: \(docSearchChecks) documentation-search-index invariants")
+        let profileScopeChecks = await runProfileScopeChecks()
+        print("PASS: \(profileScopeChecks) profile-scope isolation & routing invariants")
     }
 }

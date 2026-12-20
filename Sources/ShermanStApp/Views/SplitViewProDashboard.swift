@@ -531,9 +531,18 @@ struct SplitViewProDashboard: View {
                     .background(ObsidianPalette.emerald.opacity(0.10))
                 }
 
+                let isInteractiveRemoteDesktopActive = selectedMode == .remoteSSH
+                    && sshConnectionManager?.isConnected == true
+                    && sshConnectionManager?.capabilities.gui == true
+                    && sshConnectionManager?.displayState == .active
+                    && screenPreviewModel.displayedFlightFrame == nil
                 liveScreenSurface()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .obsidianContextMenu(controller: .shared, title: "Live Screen Feed") {
+                    .obsidianContextMenu(
+                        controller: .shared,
+                        title: "Live Screen Feed",
+                        isEnabled: !isInteractiveRemoteDesktopActive
+                    ) {
                         [
                             .action(id: "split.snap", title: "Save Snapshot to Active Run", symbol: "camera.fill", tint: ObsidianPalette.cyan) {
                                 Task {

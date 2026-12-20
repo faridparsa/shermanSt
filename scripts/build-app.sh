@@ -16,12 +16,12 @@ BUNDLE_ID="local.shermanst.app"
 APP_DIR="$ROOT_DIR/.build/$APP_NAME.app"
 ENTITLEMENTS_PATH="$ROOT_DIR/ShermanSt.local.entitlements"
 SWIFT_FLAGS=()
-if [[ -n "${GEMINI_WORKSPACE_DIR:-}" ]]; then
+if [[ -n "${SHERMANST_SWIFTPM_CACHE_DIR:-}" ]]; then
   SWIFT_FLAGS=(
     --disable-sandbox
-    --cache-path "$GEMINI_WORKSPACE_DIR/swiftpm-cache"
-    --config-path "$GEMINI_WORKSPACE_DIR/swiftpm-config"
-    --security-path "$GEMINI_WORKSPACE_DIR/swiftpm-security"
+    --cache-path "$SHERMANST_SWIFTPM_CACHE_DIR/swiftpm-cache"
+    --config-path "$SHERMANST_SWIFTPM_CACHE_DIR/swiftpm-config"
+    --security-path "$SHERMANST_SWIFTPM_CACHE_DIR/swiftpm-security"
   )
 fi
 if [[ -n "${SHERMANST_SCRATCH_PATH:-}" ]]; then
@@ -74,10 +74,15 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>$APP_NAME</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>1.2.1</string>
+  <key>CFBundleVersion</key><string>121</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>Sherman St discovers SSH-enabled Macs, Linux, and Windows devices on your local network via Bonjour.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_ssh._tcp</string>
+  </array>
 </dict>
 </plist>
 PLIST

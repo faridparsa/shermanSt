@@ -51,6 +51,7 @@ struct ApprovalCenterView: View {
                             ApprovalPromptView(
                                 challenge: challenge,
                                 metadata: challengeMeta,
+                                embedded: true,
                                 onApprove: {
                                     Task { await model.approve(challengeID: challenge.id) }
                                 },
@@ -85,6 +86,7 @@ struct ApprovalCenterView: View {
                 }
             }
             .padding(12)
+            .padding(.bottom, 76)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(ObsidianPalette.terminalBg.opacity(0.45))

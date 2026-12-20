@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="1.0.0"
+VERSION="1.2.1"
 ARCH="arm64"
 DMG_NAME="ShermanSt-v${VERSION}-${ARCH}.dmg"
 DIST_DIR="$ROOT_DIR/dist"
@@ -24,7 +24,7 @@ if [[ ! -d "$APP_BUNDLE" ]]; then
 fi
 
 mkdir -p "$DIST_DIR"
-STAGE_DIR="$(mktemp -d "/private/tmp/shermanst-dmg-stage.XXXXXX")"
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/shermanst-dmg-stage.XXXXXX")"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
 cp -R "$APP_BUNDLE" "$STAGE_DIR/Sherman St.app"

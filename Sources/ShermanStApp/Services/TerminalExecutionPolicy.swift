@@ -13,14 +13,23 @@ enum TerminalExecutionPolicy {
     }
 
     static func zshArguments(for command: String, defaults: UserDefaults = .standard) -> [String] {
-        switch startupMode(defaults: defaults) {
-        case .clean:
+        zshArguments(
+            for: command,
+            loadUserZshStartupFiles: defaults.bool(forKey: loadUserZshStartupFilesKey),
+            forwardSSHAgentSocket: defaults.bool(forKey: forwardSSHAgentSocketKey)
+        )
+    }
+
+    static func zshArguments(
+        for command: String,
+        loadUserZshStartupFiles: Bool,
+        forwardSSHAgentSocket: Bool
+    ) -> [String] {
+        if !loadUserZshStartupFiles {
             return ["-f", "-c", command]
-        case .userZshEnvironment:
-            let forwardSSH = defaults.bool(forKey: forwardSSHAgentSocketKey)
-            let script = forwardSSH ? command : "unset SSH_AUTH_SOCK\n\(command)"
-            return ["-c", script]
         }
+        let script = forwardSSHAgentSocket ? command : "unset SSH_AUTH_SOCK\n\(command)"
+        return ["-c", script]
     }
 
     static func buildSubprocessEnvironment(
@@ -29,15 +38,29 @@ enum TerminalExecutionPolicy {
         defaults: UserDefaults = .standard,
         hostEnvironment: [String: String] = ProcessInfo.processInfo.environment
     ) -> [String: String] {
+        buildSubprocessEnvironment(
+            homeDirectory: homeDirectory,
+            isolatedTempDirectory: isolatedTempDirectory,
+            forwardSSHAgentSocket: defaults.bool(forKey: forwardSSHAgentSocketKey),
+            hostEnvironment: hostEnvironment
+        )
+    }
+
+    static func buildSubprocessEnvironment(
+        homeDirectory: String,
+        isolatedTempDirectory: String,
+        forwardSSHAgentSocket: Bool,
+        hostEnvironment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
         var env: [String: String] = [
             "HOME": homeDirectory,
-            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin",
+            "PATH": "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin",
             "LANG": "en_US.UTF-8",
             "TERM": "dumb",
-            "TMPDIR": isolatedTempDirectory
+            "TMPDIR": isolatedTempDirOrFallback(isolatedTempDirectory)
         ]
 
-        if defaults.bool(forKey: forwardSSHAgentSocketKey),
+        if forwardSSHAgentSocket,
            let sock = hostEnvironment["SSH_AUTH_SOCK"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !sock.isEmpty,
            !sock.contains("\0"),
@@ -51,6 +74,10 @@ enum TerminalExecutionPolicy {
         env.removeValue(forKey: "OPENAI_API_KEY")
         env.removeValue(forKey: "CONTROL_PLANE_API_KEY")
         return env
+    }
+
+    private static func isolatedTempDirOrFallback(_ path: String) -> String {
+        path
     }
 
     /// Normalizes a `terminal.run` `working_directory` argument so `~`, `~/...`, and

@@ -123,6 +123,7 @@ struct ObsidianMenuBarView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .background(
             GeometryReader { geo in
                 Color.clear.preference(
@@ -373,6 +374,14 @@ struct ObsidianMenuBarView: View {
             }
             #endif
 
+            if let sshConnectionManager {
+                MenuBarActiveSSHPill(
+                    sshConnectionManager: sshConnectionManager,
+                    desktopStore: desktopStore,
+                    onSwitchMode: onSwitchMode
+                )
+            }
+
             // Compact 4-mode Execution Target switcher
             HStack(spacing: 2) {
                 ForEach(ExecutionTargetMode.allCases) { mode in
@@ -406,6 +415,7 @@ struct ObsidianMenuBarView: View {
                             )
                     }
                     .buttonStyle(.plain)
+                    .focusEffectDisabled()
                     .help("Switch MCP execution mode to \(mode.displayName)")
                 }
             }
@@ -430,6 +440,7 @@ struct ObsidianMenuBarView: View {
                     .foregroundStyle(desktopStore.isMissionControlOpen ? ObsidianPalette.cyan : .secondary)
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
             .help("Toggle Mission Control (⌘⇧E)")
 
             Button {
@@ -441,6 +452,7 @@ struct ObsidianMenuBarView: View {
                     .foregroundStyle(desktopStore.isSpotlightOpen ? ObsidianPalette.cyan : .secondary)
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
             .help("Open Sherman Spotlight (⌘K)")
 
             MenuBarKillSwitchPill(hudController: hudController)
@@ -552,6 +564,7 @@ private struct MenuBarConnectionPill: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .popover(isPresented: $state.isPresented, arrowEdge: .bottom) {
             connectionPopoverBuilder()
                 .background(ObsidianPalette.canvas)
@@ -587,8 +600,10 @@ private struct MenuBarProjectPill: View {
             .padding(.vertical, 3)
             .background(ObsidianPalette.teal.opacity(0.14), in: Capsule())
             .overlay(Capsule().stroke(ObsidianPalette.teal.opacity(0.32), lineWidth: 1))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .popover(isPresented: $state.isPresented, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 8) {
                 Text("// PROJECTS & RUNS")
@@ -619,6 +634,7 @@ private struct MenuBarProjectPill: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .focusEffectDisabled()
                 }
 
                 Divider().overlay(Color.white.opacity(0.08))
@@ -660,6 +676,7 @@ private struct MenuBarSupervisionBadge: View {
                         .font(.system(size: 8.5))
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
                 Button {
                     hudController.stopSession()
                 } label: {
@@ -668,6 +685,7 @@ private struct MenuBarSupervisionBadge: View {
                         .foregroundStyle(ObsidianPalette.crimson)
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
             }
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
@@ -687,6 +705,7 @@ private struct MenuBarSupervisionBadge: View {
                         .font(.system(size: 8.5))
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
                 Button {
                     hudController.stopTerminalSession()
                 } label: {
@@ -695,6 +714,7 @@ private struct MenuBarSupervisionBadge: View {
                         .foregroundStyle(ObsidianPalette.crimson)
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
             }
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
@@ -723,8 +743,10 @@ private struct MenuBarPendingApprovalsBadge: View {
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
                 .background(ObsidianPalette.amber, in: Capsule())
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
             .help("Pending approvals waiting — click to open Approvals app")
         }
     }
@@ -740,8 +762,10 @@ private struct MenuBarMiniHUDToggleButton: View {
             Image(systemName: miniHUDController.isVisible ? "menubar.dock.rectangle.badge.record" : "pip")
                 .font(.system(size: 11.5))
                 .foregroundStyle(miniHUDController.isVisible ? ObsidianPalette.cyan : .secondary)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .help("Toggle Adaptive Mini HUD (\(miniHUDController.hotkeySymbol))")
     }
 }
@@ -758,13 +782,16 @@ private struct MenuBarKillSwitchPill: View {
                     .font(.system(size: 9.5))
                 Text(hudController.killSwitchSymbol)
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .lineLimit(1)
             }
             .foregroundStyle(.white)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
             .background(ObsidianPalette.crimson.opacity(0.88), in: Capsule())
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .help("Emergency Kill Switch — stop active GUI & Terminal supervision immediately")
     }
 }

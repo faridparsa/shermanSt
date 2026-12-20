@@ -11,19 +11,31 @@ struct ApprovalChallengeUIMetadata: Sendable {
     let nonAllowlistedIdentifier: String?
     let nonAllowlistedAppName: String?
     let addToAllowlistAction: (@Sendable () -> Void)?
+    let connectionIDRaw: String?
+    let connectionDisplayName: String?
+    let targetIDRaw: String?
+    let profileScopeIDRaw: String?
 
     init(
         executionTargetBadge: String,
         executionTargetTintKey: String = "amber",
         nonAllowlistedIdentifier: String? = nil,
         nonAllowlistedAppName: String? = nil,
-        addToAllowlistAction: (@Sendable () -> Void)? = nil
+        addToAllowlistAction: (@Sendable () -> Void)? = nil,
+        connectionIDRaw: String? = nil,
+        connectionDisplayName: String? = nil,
+        targetIDRaw: String? = nil,
+        profileScopeIDRaw: String? = nil
     ) {
         self.executionTargetBadge = executionTargetBadge
         self.executionTargetTintKey = executionTargetTintKey
         self.nonAllowlistedIdentifier = nonAllowlistedIdentifier
         self.nonAllowlistedAppName = nonAllowlistedAppName
         self.addToAllowlistAction = addToAllowlistAction
+        self.connectionIDRaw = connectionIDRaw
+        self.connectionDisplayName = connectionDisplayName
+        self.targetIDRaw = targetIDRaw
+        self.profileScopeIDRaw = profileScopeIDRaw
     }
 }
 

@@ -2,12 +2,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SWIFT_FLAGS=()
-if [[ -n "${GEMINI_WORKSPACE_DIR:-}" ]]; then
+if [[ -n "${SHERMANST_SWIFTPM_CACHE_DIR:-}" ]]; then
   SWIFT_FLAGS=(
     --disable-sandbox
-    --cache-path "$GEMINI_WORKSPACE_DIR/swiftpm-cache"
-    --config-path "$GEMINI_WORKSPACE_DIR/swiftpm-config"
-    --security-path "$GEMINI_WORKSPACE_DIR/swiftpm-security"
+    --cache-path "$SHERMANST_SWIFTPM_CACHE_DIR/swiftpm-cache"
+    --config-path "$SHERMANST_SWIFTPM_CACHE_DIR/swiftpm-config"
+    --security-path "$SHERMANST_SWIFTPM_CACHE_DIR/swiftpm-security"
   )
 fi
 if [[ -n "${SHERMANST_SCRATCH_PATH:-}" ]]; then
@@ -166,8 +166,10 @@ assert tool_names == [
     "file.move_to_trash",
     "app.open",
     "terminal.run",
+    "terminal.cancel",
     "screen.capture",
     "gui.click",
+    "gui.drag",
     "gui.type",
     "gui.hotkey",
     "gui.scroll",
@@ -176,6 +178,8 @@ assert tool_names == [
     "bridge.push_to_target",
     "bridge.pull_from_target",
     "session.wait",
+    "target.list",
+    "target.select",
 ], tool_names
 assert "file.permanent_delete" not in tool_names
 assert by_id[4]["error"]["code"] == -32022
@@ -259,5 +263,5 @@ for peer_mode, expected_code in (
     assert replay_response["error"]["code"] == expected_code, (peer_mode, replay_response)
     assert "result" not in replay_response, (peer_mode, replay_response)
 
-print("PASS: MCP stdio framing/discovery, 16-tool vocabulary (permanent_delete omitted), app peer handshake, framed tools/call forwarding, disabled/reserved/duplicate/reconciliation rejection, fail-closed peer loss/rejection, and inherited-key rejection")
+print("PASS: MCP stdio framing/discovery, 20-tool vocabulary (permanent_delete omitted), app peer handshake, framed tools/call forwarding, disabled/reserved/duplicate/reconciliation rejection, fail-closed peer loss/rejection, and inherited-key rejection")
 PYTEST

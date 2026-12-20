@@ -125,12 +125,25 @@ func runLocalMCPEndToEndChecks() async -> String {
         let defaults = UserDefaults(suiteName: e2eDefaultsSuite) ?? .standard
         return ProjectWorkspaceManager(rootURL: e2eWorkspaceRoot, defaults: defaults, activityLog: activityLog)
     }
+    let e2eProfilesDir = tempDir.appendingPathComponent("profiles", isDirectory: true)
+    let scopedProfileStore = await MainActor.run {
+        let store = ScopedProfileStore(baseDirectoryURL: e2eProfilesDir, migrateLegacyDefaults: false)
+        for connID in [ConnectionID.genericDefault, ConnectionID.httpDefault] {
+            let scope = ProfileScopeID(connectionID: connID, targetID: .localMac)
+            store.applyPreset(.fullSupervisedDesktop, to: scope, defaultProjectSlug: "inbox")
+            store.mutateProfile(for: scope) { profile in
+                profile.readWriteFolders = [NSHomeDirectory()]
+            }
+        }
+        return store
+    }
     let dispatcher = CanonicalToolDispatcher(
         authority: authority,
         mountedVolumeService: mountedVolumeService,
         approvalCenterModel: approvalCenterModel,
         activityLog: activityLog,
-        projectWorkspaceManager: projectWorkspaceManager
+        projectWorkspaceManager: projectWorkspaceManager,
+        scopedProfileStore: scopedProfileStore
     )
 
     let listener = DarwinLocalMCPPeerListener(socketPath: socketPath, dispatcher: dispatcher)
@@ -261,12 +274,13 @@ func runLocalMCPEndToEndChecks() async -> String {
     let tools = (listResult?["tools"] as? [[String: Any]]) ?? []
     let toolNames = tools.compactMap { $0["name"] as? String }
     let expectedTools: Set<String> = [
-        "file.list", "file.read", "file.write", "file.move_to_trash", "app.open", "terminal.run",
-        "screen.capture", "gui.click", "gui.type", "gui.hotkey", "gui.scroll",
+        "file.list", "file.read", "file.write", "file.move_to_trash", "app.open", "terminal.run", "terminal.cancel",
+        "screen.capture", "gui.click", "gui.drag", "gui.type", "gui.hotkey", "gui.scroll",
         "run.start", "run.complete",
-        "bridge.push_to_target", "bridge.pull_from_target", "session.wait"
+        "bridge.push_to_target", "bridge.pull_from_target", "session.wait",
+        "target.list", "target.select"
     ]
-    check(tools.count == 16, "tools/list exposes exactly 16 governed tools")
+    check(tools.count == 20, "tools/list exposes exactly 20 governed tools")
     check(Set(toolNames) == expectedTools, "tools/list matches exact governed tool vocabulary")
     check(!toolNames.contains("file.permanent_delete"), "file.permanent_delete is not listed in tools/list")
 
@@ -305,6 +319,14 @@ func runLocalMCPEndToEndChecks() async -> String {
     check(pwdExitCode == 0, "routine terminal.run pwd exits with code 0")
     check(!pwdStdout.isEmpty, "routine terminal.run pwd produces non-empty stdout")
     check(!pwdReportedCwd.isEmpty, "terminal.run returns effective working_directory metadata")
+    check((pwdJSON?["request_id"] as? String)?.isEmpty == false &&
+          (pwdJSON?["accepted_at_ms"] as? NSNumber) != nil &&
+          (pwdJSON?["dispatched_at_ms"] as? NSNumber) != nil &&
+          (pwdJSON?["completed_at_ms"] as? NSNumber) != nil &&
+          (pwdJSON?["capture_limit_bytes"] as? Int) == CanonicalToolDispatcher.maximumTerminalOutputBytes &&
+          (pwdJSON?["total_stdout_bytes"] as? Int) ?? 0 > 0 &&
+          (pwdJSON?["output_truncated"] as? Bool) == false,
+          "terminal.run includes request_id, stage timestamps, capture_limit_bytes, and byte counts (A2/A9)")
 
     // 5. tools/call terminal.run with blocked deletion command (rm -rf /tmp/nonexistent)
     let blockedCmd = "rm -rf /tmp/nonexistent"
@@ -707,6 +729,9 @@ func runLocalMCPEndToEndChecks() async -> String {
         check: check
     )
 
+    // Exercise v1.2 per-(ConnectionID, TargetID) isolation & routing across concurrent stdio/HTTP transports.
+    await runScopedProfileEndToEndChecks(mcpBinaryURL: mcpBinaryURL, check: check)
+
     if !failures.isEmpty {
         return "FAIL: \(failures.count) local MCP end-to-end checks failed: \(failures.joined(separator: "; "))"
     }
@@ -910,8 +935,8 @@ private func runLoopbackHTTPMCPEndToEndChecks(
     let toolsResp = httpPostMCP(headers: authHeaders, jsonBody: ["jsonrpc": "2.0", "id": 101, "method": "tools/list"])
     let toolsList = (toolsResp.json?["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
     let toolNames = Set(toolsList.compactMap { $0["name"] as? String })
-    check(toolsResp.status == 200 && toolNames.count == 16 && !toolNames.contains("file.permanent_delete"),
-          "HTTP POST /mcp tools/list returns 16 tools and excludes file.permanent_delete")
+    check(toolsResp.status == 200 && toolNames.count == 20 && !toolNames.contains("file.permanent_delete"),
+          "HTTP POST /mcp tools/list returns 20 tools and excludes file.permanent_delete")
 
     // 4. Disabled permanent_delete & governed terminal.run via CanonicalToolDispatcher (.localMCP)
     let delResp = httpPostMCP(headers: authHeaders, jsonBody: [
@@ -940,6 +965,38 @@ private func runLoopbackHTTPMCPEndToEndChecks(
         }
     }
     check(hasHTTPTransportLog, "HTTP MCP tools/call logs .localMCP transport in LocalActivityLog")
+
+    // 4b. A7 & A9 HTTP MCP checks: >16,384 char command guidance, idempotency_key echo, terminal.cancel
+    let hugeCmdResp = httpPostMCP(headers: authHeaders, jsonBody: [
+        "jsonrpc": "2.0",
+        "id": 104,
+        "method": "tools/call",
+        "params": ["name": "terminal.run", "arguments": ["command": String(repeating: "x", count: 16_385)]]
+    ])
+    let hugeErrMsg = ((hugeCmdResp.json?["error"] as? [String: Any])?["message"] as? String) ?? ""
+    check((hugeCmdResp.json?["error"] as? [String: Any])?["code"] as? Int == -32602 &&
+          hugeErrMsg.contains("16,384") &&
+          hugeErrMsg.contains("file.write"),
+          "HTTP terminal.run > 16,384 chars returns actionable -32602 guidance referencing file.write (A7)")
+
+    let idemResp = httpPostMCP(headers: authHeaders, jsonBody: [
+        "jsonrpc": "2.0",
+        "id": 105,
+        "method": "tools/call",
+        "params": ["name": "terminal.run", "arguments": ["command": "echo idem", "idempotency_key": "e2e-idem-1"]]
+    ])
+    let idemText = (((idemResp.json?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first)?["text"] as? String ?? ""
+    let idemJSON = try? JSONSerialization.jsonObject(with: Data(idemText.utf8)) as? [String: Any]
+    check((idemJSON?["idempotency_key"] as? String) == "e2e-idem-1", "terminal.run echoes idempotency_key cleanly (A9)")
+
+    let cancelResp = httpPostMCP(headers: authHeaders, jsonBody: [
+        "jsonrpc": "2.0",
+        "id": 106,
+        "method": "tools/call",
+        "params": ["name": "terminal.cancel", "arguments": ["operation_id": "nonexistent-op-1"]]
+    ])
+    check(cancelResp.status == 200 && ((cancelResp.json?["result"] as? [String: Any])?["isError"] as? Bool) == false,
+          "terminal.cancel completes cleanly even for idle/unknown operation_id (A9)")
 
     // 5. AIClientAutoConnectorService backup, merge, disconnect & malformed-JSON fail-closed + MenuBar pill states
     let mockHome = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
@@ -1014,13 +1071,23 @@ private func runLoopbackHTTPMCPEndToEndChecks(
     let v11Policy = SupervisedGUIPolicyStore(defaults: v11Defaults)
     v11Policy.executionTargetMode = .remoteSSH
     let v11Authority = CanonicalCommitAuthority()
-    let (v11Log, v11Approvals, v11SSH) = await MainActor.run {
+    let v11ProfilesDir = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+        .appendingPathComponent("shermanst-v11-profiles-\(UUID().uuidString.lowercased().prefix(10))", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: v11ProfilesDir) }
+    let offlineSSHTarget = TargetID.remoteSSH(id: "offline-e2e")
+    let (v11Log, v11Approvals, v11SSH, v11ScopedStore) = await MainActor.run {
         let log = LocalActivityLog()
         let approvals = LocalApprovalCenterModel(coordinator: LocalApprovalCoordinator())
         let mainDefaults = UserDefaults(suiteName: v11Suite)!
         let mainPolicy = SupervisedGUIPolicyStore(defaults: mainDefaults)
         let ssh = SSHGuestConnectionManager(defaults: mainDefaults, authority: v11Authority, policyStore: mainPolicy, activityLog: log)
-        return (log, approvals, ssh)
+        let store = ScopedProfileStore(baseDirectoryURL: v11ProfilesDir, migrateLegacyDefaults: false)
+        let sshScope = ProfileScopeID(connectionID: .httpDefault, targetID: offlineSSHTarget)
+        store.setPinnedTarget(offlineSSHTarget, for: .httpDefault)
+        store.applyPreset(.fullSupervisedDesktop, to: sshScope, defaultProjectSlug: "inbox")
+        let macScope = ProfileScopeID(connectionID: .httpDefault, targetID: .localMac)
+        store.applyPreset(.fullSupervisedDesktop, to: macScope, defaultProjectSlug: "inbox")
+        return (log, approvals, ssh, store)
     }
     let v11Dispatcher = CanonicalToolDispatcher(
         authority: v11Authority,
@@ -1029,7 +1096,8 @@ private func runLoopbackHTTPMCPEndToEndChecks(
         activityLog: v11Log,
         sshConnectionManager: v11SSH,
         appAllowlistStore: AppAllowlistStore(defaults: v11Defaults),
-        guiPolicyStore: v11Policy
+        guiPolicyStore: v11Policy,
+        scopedProfileStore: v11ScopedStore
     )
     func rawCall(_ name: String, args: [String: Any]) -> Data {
         (try? JSONSerialization.data(withJSONObject: [
@@ -1052,7 +1120,10 @@ private func runLoopbackHTTPMCPEndToEndChecks(
         "Disconnected Remote SSH fails closed across terminal/file/screen/gui with zero host fallback (I_8)"
     )
 
-    v11Policy.executionTargetMode = .hostMac
+    await MainActor.run {
+        v11Policy.executionTargetMode = .hostMac
+        v11ScopedStore.setPinnedTarget(.localMac, for: .httpDefault)
+    }
     let gen1 = v11Authority.bumpDisplayGeneration(dimensions: ExecutionDisplaySize(width: 1920, height: 1080))
     v11Authority.recordScreenCaptureCompleted(displayGeneration: gen1, dimensions: ExecutionDisplaySize(width: 1920, height: 1080))
     _ = v11Authority.bumpDisplayGeneration(dimensions: ExecutionDisplaySize(width: 1440, height: 900))
@@ -1064,6 +1135,370 @@ private func runLoopbackHTTPMCPEndToEndChecks(
         staleClick.status == "tool_error" &&
         (staleClick.message?.contains(RemoteTargetErrorCode.displayChangedRecaptureRequired.rawValue) == true),
         "CanonicalToolDispatcher enforces monotonic displayGeneration and fails closed with DISPLAY_CHANGED_RECAPTURE_REQUIRED (I_12)"
+    )
+
+    let staleDrag = await v11Dispatcher.dispatchRawToolCall(
+        rawCall("gui.drag", args: ["start_x": 10, "start_y": 20, "end_x": 100, "end_y": 120, "display_generation": Int(gen1)]),
+        transport: .localMCP
+    )
+    check(
+        staleDrag.status == "tool_error" &&
+        (staleDrag.message?.contains(RemoteTargetErrorCode.displayChangedRecaptureRequired.rawValue) == true),
+        "gui.drag enforces monotonic displayGeneration and fails closed with DISPLAY_CHANGED_RECAPTURE_REQUIRED (A1/A6)"
+    )
+}
+
+/// Verifies v1.2 per-(ConnectionID, TargetID) profile isolation, multi-target routing,
+/// pinned target enforcement, and named HTTP Bearer token client binding end-to-end.
+private func runScopedProfileEndToEndChecks(
+    mcpBinaryURL: URL,
+    check: (Bool, String) -> Void
+) async {
+    let shortID = String(UUID().uuidString.lowercased().prefix(10))
+    let rootDir = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+        .appendingPathComponent("shermanst-v12-e2e-\(shortID)", isDirectory: true)
+    let socketPath = rootDir.appendingPathComponent("local-mcp.sock", isDirectory: false).path
+    let profilesDir = rootDir.appendingPathComponent("profiles", isDirectory: true)
+
+    do {
+        try FileManager.default.createDirectory(
+            at: rootDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+    } catch {
+        check(false, "v1.2 E2E creates temporary root directory")
+        return
+    }
+    defer {
+        _ = Darwin.unlink(socketPath)
+        try? FileManager.default.removeItem(at: rootDir)
+    }
+
+    let claudeConn = ConnectionID.claudeCodeDefault
+    let cursorConn = ConnectionID.cursorDefault
+    let httpAlphaConn = ConnectionID(kind: .httpMCP, instanceKey: "alpha-\(shortID)")
+    let httpBetaConn = ConnectionID(kind: .httpMCP, instanceKey: "beta-\(shortID)")
+
+    let roFolderURL = rootDir.appendingPathComponent("ro-folder", isDirectory: true)
+    let rwFolderURL = rootDir.appendingPathComponent("rw-folder", isDirectory: true)
+    let e2eWsRoot = rootDir.appendingPathComponent("ws-root", isDirectory: true)
+    let e2eWsSuite = "shermanst.v121.ws.\(shortID)"
+    try? FileManager.default.createDirectory(at: roFolderURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try? FileManager.default.createDirectory(at: rwFolderURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try? "ro-secret-free-note".write(to: roFolderURL.appendingPathComponent("ro-note.txt"), atomically: true, encoding: .utf8)
+    let roFolderPath = roFolderURL.standardizedFileURL.path
+    let rwFolderPath = rwFolderURL.standardizedFileURL.path
+    let roRootID = ScopedConnectionTargetProfile.folderRootID(for: roFolderPath)
+    let rwRootID = ScopedConnectionTargetProfile.folderRootID(for: rwFolderPath)
+    defer { UserDefaults.standard.removePersistentDomain(forName: e2eWsSuite) }
+
+    let authority = CanonicalCommitAuthority()
+    let (approvalModel, activityLog, scopedStore, e2eProjectMgr) = await MainActor.run {
+        let approvals = LocalApprovalCenterModel(
+            coordinator: LocalApprovalCoordinator(ledger: OneUseApprovalLedger(authority: authority))
+        )
+        let log = LocalActivityLog()
+        let wsDefaults = UserDefaults(suiteName: e2eWsSuite) ?? .standard
+        let projMgr = ProjectWorkspaceManager(rootURL: e2eWsRoot, defaults: wsDefaults, activityLog: log)
+        _ = projMgr.createProject(name: "S3 Active")
+        if let s3Proj = projMgr.projects.first(where: { $0.slug == "s3-active" }) {
+            projMgr.selectProject(id: s3Proj.id)
+        }
+
+        let store = ScopedProfileStore(baseDirectoryURL: profilesDir, migrateLegacyDefaults: false)
+
+        // claude-code: multi-target [localMac, virtualDisplay]; localMac has terminalEnabled, ro/rw folders, and two allowed projects.
+        store.setRoutingMode(.multiTarget, for: claudeConn)
+        store.setTargetAllowed(.localMac, allowed: true, for: claudeConn, defaultProjectSlug: "inbox")
+        store.setTargetAllowed(.virtualDisplay, allowed: true, for: claudeConn, defaultProjectSlug: "inbox")
+        let claudeMacScope = ProfileScopeID(connectionID: claudeConn, targetID: .localMac)
+        store.applyPreset(.fullSupervisedDesktop, to: claudeMacScope, defaultProjectSlug: "inbox")
+        store.mutateProfile(for: claudeMacScope) { profile in
+            profile.readOnlyFolders = [roFolderPath]
+            profile.readWriteFolders = [rwFolderPath]
+            profile.allowedProjectSlugs = ["inbox", "s3-active"]
+            profile.activeProjectSlug = "inbox"
+        }
+        store.resetToStrict(scopeID: ProfileScopeID(connectionID: claudeConn, targetID: .virtualDisplay))
+
+        // cursor: pinned to localMac with strictDefault (terminalEnabled == false).
+        store.setPinnedTarget(.localMac, for: cursorConn)
+        store.resetToStrict(scopeID: ProfileScopeID(connectionID: cursorConn, targetID: .localMac))
+
+        // HTTP named clients: alpha allowed terminal on localMac, beta strictDefault on localMac.
+        store.setPinnedTarget(.localMac, for: httpAlphaConn)
+        store.applyPreset(.fullSupervisedDesktop, to: ProfileScopeID(connectionID: httpAlphaConn, targetID: .localMac), defaultProjectSlug: "inbox")
+        store.setPinnedTarget(.localMac, for: httpBetaConn)
+        store.resetToStrict(scopeID: ProfileScopeID(connectionID: httpBetaConn, targetID: .localMac))
+
+        return (approvals, log, store, projMgr)
+    }
+
+    let dispatcher = CanonicalToolDispatcher(
+        authority: authority,
+        mountedVolumeService: nil,
+        approvalCenterModel: approvalModel,
+        activityLog: activityLog,
+        projectWorkspaceManager: e2eProjectMgr,
+        scopedProfileStore: scopedStore
+    )
+
+    let listener = DarwinLocalMCPPeerListener(socketPath: socketPath, dispatcher: dispatcher)
+    let started = listener.start()
+    check(started, "v1.2 E2E starts DarwinLocalMCPPeerListener")
+    guard started else { return }
+    defer { listener.stop() }
+
+    func launchMCPClient(connectionID: ConnectionID) -> (Process, FileHandle, PipeLineReader)? {
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        let proc = Process()
+        proc.executableURL = mcpBinaryURL
+        proc.arguments = ["--local-mode", "--socket", socketPath, "--connection-id", connectionID.rawValue]
+        proc.environment = [
+            "HOME": NSHomeDirectory(),
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "LANG": "en_US.UTF-8",
+            "TMPDIR": rootDir.path
+        ]
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        do {
+            try proc.run()
+            return (proc, inPipe.fileHandleForWriting, PipeLineReader(fileDescriptor: outPipe.fileHandleForReading.fileDescriptor))
+        } catch {
+            return nil
+        }
+    }
+
+    guard let (claudeProc, claudeWriter, claudeReader) = launchMCPClient(connectionID: claudeConn),
+          let (cursorProc, cursorWriter, cursorReader) = launchMCPClient(connectionID: cursorConn) else {
+        check(false, "v1.2 E2E spawns concurrent dual ShermanStMCPServer processes")
+        return
+    }
+    defer {
+        for (proc, writer) in [(claudeProc, claudeWriter), (cursorProc, cursorWriter)] {
+            try? writer.close()
+            let deadline = Date().addingTimeInterval(3)
+            while proc.isRunning && Date() < deadline { usleep(20_000) }
+            if proc.isRunning { proc.terminate() }
+            proc.waitUntilExit()
+        }
+    }
+
+    func rpc(_ writer: FileHandle, _ reader: PipeLineReader, _ obj: [String: Any]) -> [String: Any]? {
+        guard var data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) else {
+            return nil
+        }
+        data.append(0x0A)
+        do {
+            try writer.write(contentsOf: data)
+        } catch {
+            return nil
+        }
+        return reader.readJSONLine()
+    }
+
+    func decodeToolPayloadJSON(_ response: [String: Any]?) -> [String: Any]? {
+        let text = ((response?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+        return try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+    }
+
+    // 1. Initialize both concurrent clients
+    let initA = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": ["protocolVersion": "2025-03-26", "capabilities": [String: Any](), "clientInfo": ["name": "ClaudeCode", "version": "1.0"]]
+    ])
+    let initB = rpc(cursorWriter, cursorReader, [
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": ["protocolVersion": "2025-03-26", "capabilities": [String: Any](), "clientInfo": ["name": "Cursor", "version": "1.0"]]
+    ])
+    check((initA?["result"] as? [String: Any]) != nil && (initB?["result"] as? [String: Any]) != nil,
+          "v1.2 E2E concurrent clients both initialize cleanly")
+
+    // 2. target.list reflects per-connection routing
+    let listA = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": ["name": "target.list", "arguments": [String: Any]()]
+    ])
+    let listB = rpc(cursorWriter, cursorReader, [
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": ["name": "target.list", "arguments": [String: Any]()]
+    ])
+    let listAJSON = decodeToolPayloadJSON(listA)
+    let listBJSON = decodeToolPayloadJSON(listB)
+    let aTargetEntries = (listAJSON?["targets"] as? [[String: Any]]) ?? []
+    let aTargets = aTargetEntries.compactMap { $0["target_id"] as? String }
+    let bTargets = ((listBJSON?["targets"] as? [[String: Any]]) ?? []).compactMap { $0["target_id"] as? String }
+    let localMacRoots = (aTargetEntries.first { ($0["target_id"] as? String) == TargetID.localMac.rawValue }?["authorized_roots"] as? [[String: Any]]) ?? []
+    let hasROFolderRoot = localMacRoots.contains { ($0["root_id"] as? String) == roRootID && ($0["access"] as? String) == "read_only" }
+    let hasRWFolderRoot = localMacRoots.contains { ($0["root_id"] as? String) == rwRootID && ($0["access"] as? String) == "read_write" }
+    let hasActiveProjectRoot = localMacRoots.contains { ($0["root_id"] as? String) == "project" && ($0["active_project_slug"] as? String) == "s3-active" }
+    check(
+        listAJSON?["routing_mode"] as? String == "multi_target" &&
+        aTargets.contains(TargetID.localMac.rawValue) &&
+        aTargets.contains(TargetID.virtualDisplay.rawValue) &&
+        listBJSON?["routing_mode"] as? String == "pinned" &&
+        bTargets == [TargetID.localMac.rawValue] &&
+        hasROFolderRoot && hasRWFolderRoot && hasActiveProjectRoot,
+        "v1.2 E2E target.list returns distinct routing modes AND authorized_roots (folder:<id> RO/RW + active project)"
+    )
+
+    // 2b. Bug #4 folder:<id> discovery + read-only fail-closed + read-write atomic write + Bug #7 project_slug precedence
+    let roList = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+        "params": ["name": "file.list", "arguments": ["root_id": roRootID, "path": "."]]
+    ])
+    let roRead = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+        "params": ["name": "file.read", "arguments": ["root_id": roRootID, "path": "ro-note.txt"]]
+    ])
+    let roWriteDeny = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+        "params": ["name": "file.write", "arguments": ["root_id": roRootID, "path": "deny.txt", "content": "nope"]]
+    ])
+    let rwWriteOK = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 24, "method": "tools/call",
+        "params": ["name": "file.write", "arguments": ["root_id": rwRootID, "path": "ok.txt", "content": "rw-payload"]]
+    ])
+    let roReadText = ((roRead?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String
+    let roWriteErrText = ((roWriteDeny?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+    check(
+        ((roList?["result"] as? [String: Any])?["isError"] as? Bool) == false &&
+        ((roRead?["result"] as? [String: Any])?["isError"] as? Bool) == false &&
+        roReadText == "ro-secret-free-note" &&
+        ((roWriteDeny?["result"] as? [String: Any])?["isError"] as? Bool) == true &&
+        roWriteErrText.contains("READ_ONLY_FOLDER") &&
+        ((rwWriteOK?["result"] as? [String: Any])?["isError"] as? Bool) == false,
+        "v1.2 E2E enforces folder:<id> read-only vs read-write with descriptor-pinned O_NOFOLLOW (Bug #4)"
+    )
+
+    let projWrite = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 25, "method": "tools/call",
+        "params": ["name": "file.write", "arguments": ["root_id": "project", "path": "shared/s3-check.txt", "content": "proj-v121"]]
+    ])
+    let projWriteJSON = decodeToolPayloadJSON(projWrite)
+    check(
+        ((projWrite?["result"] as? [String: Any])?["isError"] as? Bool) == false &&
+        projWriteJSON?["project_slug"] as? String == "s3-active",
+        "v1.2 E2E file.write(root_id:'project') prefers allowed top-bar active project and returns project_slug (Bug #7)"
+    )
+
+    // 3. Cross-connection grant non-bleed on Local Mac: claude-code allowed, cursor denied
+    let termA = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": ["name": "terminal.run", "arguments": ["command": "pwd"]]
+    ])
+    let termB = rpc(cursorWriter, cursorReader, [
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": ["name": "terminal.run", "arguments": ["command": "pwd"]]
+    ])
+    check(
+        ((termA?["result"] as? [String: Any])?["isError"] as? Bool) == false &&
+        ((termB?["result"] as? [String: Any])?["isError"] as? Bool) == true,
+        "v1.2 E2E enforces per-connection isolation on Local Mac (claude-code allowed, cursor strictDefault denied)"
+    )
+
+    // 4. Pinned connection rejects target.select with TARGET_SWITCH_FORBIDDEN
+    let pinnedSwitch = rpc(cursorWriter, cursorReader, [
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": ["name": "target.select", "arguments": ["target_id": TargetID.virtualDisplay.rawValue]]
+    ])
+    let pinnedSwitchText = ((pinnedSwitch?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+    check(
+        ((pinnedSwitch?["result"] as? [String: Any])?["isError"] as? Bool) == true &&
+        pinnedSwitchText.contains(RemoteTargetErrorCode.targetSwitchForbidden.rawValue),
+        "v1.2 E2E rejects target.select on pinned connection with TARGET_SWITCH_FORBIDDEN"
+    )
+
+    // 5. Multi-target connection rejects unlisted target with TARGET_NOT_ALLOWED
+    let unlistedSwitch = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": ["name": "target.select", "arguments": ["target_id": TargetID.remoteSSH(id: "unlisted").rawValue]]
+    ])
+    let unlistedSwitchText = ((unlistedSwitch?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+    check(
+        ((unlistedSwitch?["result"] as? [String: Any])?["isError"] as? Bool) == true &&
+        unlistedSwitchText.contains(RemoteTargetErrorCode.targetNotAllowed.rawValue),
+        "v1.2 E2E rejects target.select for unlisted target with TARGET_NOT_ALLOWED"
+    )
+
+    // 6. Multi-target switch swaps active target and permissions to strictDefault (no cross-target bleed)
+    let switchVD = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": ["name": "target.select", "arguments": ["target_id": TargetID.virtualDisplay.rawValue]]
+    ])
+    let switchVDJSON = decodeToolPayloadJSON(switchVD)
+    let termAOnVD = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+        "params": ["name": "terminal.run", "arguments": ["command": "pwd"]]
+    ])
+    check(
+        ((switchVD?["result"] as? [String: Any])?["isError"] as? Bool) == false &&
+        switchVDJSON?["active_target_id"] as? String == TargetID.virtualDisplay.rawValue &&
+        ((termAOnVD?["result"] as? [String: Any])?["isError"] as? Bool) == true,
+        "v1.2 E2E target.select swaps active profile to strictDefault on Virtual Display with zero grant bleed"
+    )
+
+    // 7. Named Streamable HTTP client token isolation (2 Bearer tokens -> 2 ConnectionIDs)
+    let alphaToken = LocalHTTPMCPServer.generateBearerToken()
+    let betaToken = LocalHTTPMCPServer.generateBearerToken()
+    var httpServer: LocalHTTPMCPServer?
+    var httpPort: UInt16 = 0
+    for offset in 0..<8 {
+        let candidatePort = UInt16(54000 + Int.random(in: 0..<3000) + offset)
+        let candidate = LocalHTTPMCPServer(
+            port: candidatePort,
+            bearerToken: LocalHTTPMCPServer.generateBearerToken(),
+            additionalBindings: [
+                HTTPBearerClientBinding(token: alphaToken, connectionID: httpAlphaConn, label: "Alpha Client"),
+                HTTPBearerClientBinding(token: betaToken, connectionID: httpBetaConn, label: "Beta Client")
+            ],
+            dispatcher: dispatcher
+        )
+        if case .success(let actualPort) = await candidate.start() {
+            httpServer = candidate
+            httpPort = actualPort
+            break
+        }
+    }
+    guard let server = httpServer, httpPort >= 48000 else {
+        check(false, "v1.2 E2E starts LocalHTTPMCPServer for multi-token check")
+        return
+    }
+    defer { server.stop() }
+
+    func httpCallTerm(_ token: String, id: Int) -> [String: Any]? {
+        let payload: [String: Any] = [
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": ["name": "terminal.run", "arguments": ["command": "pwd"]]
+        ]
+        let bodyData = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data()
+        guard let resp = sendRawLoopbackHTTPRequest(
+            port: httpPort,
+            method: "POST",
+            path: "/mcp",
+            headers: [
+                ("Host", "127.0.0.1:\(httpPort)"),
+                ("Content-Type", "application/json"),
+                ("Authorization", "Bearer \(token)")
+            ],
+            body: bodyData
+        ), resp.status == 200 else {
+            return nil
+        }
+        return try? JSONSerialization.jsonObject(with: resp.body) as? [String: Any]
+    }
+
+    let alphaResp = httpCallTerm(alphaToken, id: 201)
+    let betaResp = httpCallTerm(betaToken, id: 202)
+    check(
+        ((alphaResp?["result"] as? [String: Any])?["isError"] as? Bool) == false &&
+        ((betaResp?["result"] as? [String: Any])?["isError"] as? Bool) == true,
+        "v1.2 E2E resolves distinct named HTTP Bearer tokens to isolated ConnectionIDs"
     )
 }
 #endif

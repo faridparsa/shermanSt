@@ -24,26 +24,36 @@ if arguments.count == 3, arguments[1] == "--peer-socket" {
 }
 
 if arguments.count >= 2, arguments[1] == "--local-mode" {
-    let socketPath: String
-    if arguments.count == 4, arguments[2] == "--socket" {
-        socketPath = arguments[3]
-    } else if arguments.count == 2 {
-        let appSupport = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/ShermanSt", isDirectory: true)
-            .appendingPathComponent("local-mcp.sock", isDirectory: false)
-        socketPath = appSupport.path
-    } else {
-        FileHandle.standardError.write(Data("Usage: ShermanStMCPServer --local-mode [--socket <private-unix-socket>]\n".utf8))
-        exit(78)
+    let defaultSocket = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/ShermanSt", isDirectory: true)
+        .appendingPathComponent("local-mcp.sock", isDirectory: false)
+        .path
+    var socketPath = defaultSocket
+    var connectionID: String? = ProcessInfo.processInfo.environment["SHERMANST_CONNECTION_ID"]
+    var idx = 2
+    while idx < arguments.count {
+        let arg = arguments[idx]
+        if arg == "--socket", idx + 1 < arguments.count {
+            socketPath = arguments[idx + 1]
+            idx += 2
+        } else if arg == "--connection-id", idx + 1 < arguments.count {
+            connectionID = arguments[idx + 1]
+            idx += 2
+        } else {
+            FileHandle.standardError.write(Data(
+                "Usage: ShermanStMCPServer --local-mode [--socket <private-unix-socket>] [--connection-id <connection-id>]\n".utf8
+            ))
+            exit(78)
+        }
     }
-    exit(MCPStdioServer(peerSocketPath: socketPath, mode: .localStdio).run())
+    exit(MCPStdioServer(peerSocketPath: socketPath, mode: .localStdio, connectionID: connectionID).run())
 }
 
 FileHandle.standardError.write(Data(
     """
     Usage:
       ShermanStMCPServer --peer-socket <private-unix-socket>
-      ShermanStMCPServer --local-mode [--socket <private-unix-socket>]
+      ShermanStMCPServer --local-mode [--socket <private-unix-socket>] [--connection-id <connection-id>]
     \n
     """.utf8
 ))

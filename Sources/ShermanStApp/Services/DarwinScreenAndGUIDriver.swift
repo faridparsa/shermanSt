@@ -65,9 +65,10 @@ struct WindowInspectionResult: Sendable {
         return "Target app '\(label)' is not on Allowed Apps allowlist and requires per-action approval."
     }
 
-    private static let nonEscalatedSystemBundles: Set<String> = [
+    static let nonEscalatedSystemBundles: Set<String> = [
         "com.apple.dock",
         "com.apple.windowmanager",
+        "com.apple.wallpaper.agent",
         "com.apple.controlcenter",
         "com.apple.notificationcenterui",
         "com.apple.systemuiserver",
@@ -76,6 +77,13 @@ struct WindowInspectionResult: Sendable {
 }
 
 enum DarwinScreenAndGUIDriver {
+    static func isNonEscalatedSystemBundle(_ bundleIdentifier: String?) -> Bool {
+        guard let raw = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return false
+        }
+        return WindowInspectionResult.nonEscalatedSystemBundles.contains(raw.lowercased())
+    }
     static var hasScreenRecordingPermission: Bool {
         CGPreflightScreenCaptureAccess()
     }
@@ -128,13 +136,14 @@ enum DarwinScreenAndGUIDriver {
     static func inspectTarget(
         at point: CGPoint?,
         sensitivePolicy: SupervisedGUISensitiveAppPolicy,
-        ignoredWindowNumbers: Set<Int> = []
+        ignoredWindowNumbers: Set<Int> = [],
+        overrideTarget: AntiSelfApprovalTarget? = nil
     ) -> WindowInspectionResult {
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let ownBundle = Bundle.main.bundleIdentifier
 
         let frontApp = NSWorkspace.shared.frontmostApplication
-        let frontTarget: AntiSelfApprovalTarget? = frontApp.map { app in
+        let frontTarget: AntiSelfApprovalTarget? = overrideTarget ?? frontApp.map { app in
             AntiSelfApprovalTarget(
                 bundleIdentifier: app.bundleIdentifier,
                 processIdentifier: app.processIdentifier,
@@ -166,6 +175,22 @@ enum DarwinScreenAndGUIDriver {
                 let ownerName = info[kCGWindowOwnerName as String] as? String
                 let windowTitle = info[kCGWindowName as String] as? String
                 let bundleID = pid.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
+
+                // Skip full-screen/backdrop system overlays (Dock wallpaper layer, WindowManager backdrop)
+                // so coordinate hit-testing resolves to the real application window underneath (e.g. TextEdit).
+                let isDesktopBackdropOverlay: Bool = {
+                    if let bundleLower = bundleID?.lowercased(),
+                       WindowInspectionResult.nonEscalatedSystemBundles.contains(bundleLower) {
+                        let emptyTitle = (windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                        let isWallpaperTitle = (windowTitle == "Wallpaper" || windowTitle == "Desktop Picture" || windowTitle == "Desktop")
+                        let isLargeBackdrop = bounds.width >= 300 && bounds.height >= 200
+                        return emptyTitle || isWallpaperTitle || isLargeBackdrop
+                    }
+                    return false
+                }()
+                if isDesktopBackdropOverlay {
+                    continue
+                }
 
                 let candidate = AntiSelfApprovalTarget(
                     bundleIdentifier: bundleID,
@@ -586,6 +611,54 @@ enum DarwinScreenAndGUIDriver {
             return "Unable to construct scroll wheel event."
         }
         scroll.post(tap: .cghidEventTap)
+        return nil
+    }
+
+    static func performDrag(
+        startX: Double,
+        startY: Double,
+        endX: Double,
+        endY: Double,
+        button: String,
+        durationMs: Int
+    ) -> String? {
+        guard hasAccessibilityPermission else {
+            return "Accessibility permission is not granted for Sherman St. Open System Settings → Privacy & Security → Accessibility and enable Sherman St."
+        }
+        guard isPointWithinDisplayBounds(x: startX, y: startY),
+              isPointWithinDisplayBounds(x: endX, y: endY) else {
+            return "Target drag coordinates (\(Int(startX)), \(Int(startY))) -> (\(Int(endX)), \(Int(endY))) are outside active display bounds."
+        }
+        let startPt = CGPoint(x: startX, y: startY)
+        let endPt = CGPoint(x: endX, y: endY)
+        let isRight = button == "right"
+        let downType: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
+        let dragType: CGEventType = isRight ? .rightMouseDragged : .leftMouseDragged
+        let upType: CGEventType = isRight ? .rightMouseUp : .leftMouseUp
+        let cgButton: CGMouseButton = isRight ? .right : .left
+
+        if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: startPt, mouseButton: cgButton) {
+            move.post(tap: .cghidEventTap)
+            usleep(8_000)
+        }
+        guard let down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: startPt, mouseButton: cgButton) else {
+            return "Unable to construct mouse drag start event."
+        }
+        down.post(tap: .cghidEventTap)
+        let steps = min(20, max(8, durationMs / 20))
+        let stepMicros = useconds_t(max(4_000, (durationMs * 1_000) / steps))
+        for step in 1...steps {
+            let t = Double(step) / Double(steps)
+            let pt = CGPoint(x: startX + (endX - startX) * t, y: startY + (endY - startY) * t)
+            if let drag = CGEvent(mouseEventSource: nil, mouseType: dragType, mouseCursorPosition: pt, mouseButton: cgButton) {
+                drag.post(tap: .cghidEventTap)
+            }
+            usleep(stepMicros)
+        }
+        guard let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: endPt, mouseButton: cgButton) else {
+            return "Unable to construct mouse drag end event."
+        }
+        up.post(tap: .cghidEventTap)
         return nil
     }
 

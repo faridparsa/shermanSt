@@ -37,6 +37,27 @@ func runGUISupervisionPolicyChecks() async -> String {
     }
     check(!liveInspect.targetDescription.isEmpty, "live target inspection returns a non-empty summary")
 
+    // Bug #6: Dock / WindowManager / SystemUI bundles must never raise non-allowlisted escalations
+    check(
+        DarwinScreenAndGUIDriver.isNonEscalatedSystemBundle("com.apple.dock") &&
+        DarwinScreenAndGUIDriver.isNonEscalatedSystemBundle("com.apple.windowmanager") &&
+        DarwinScreenAndGUIDriver.isNonEscalatedSystemBundle("com.apple.wallpaper.agent") &&
+        !DarwinScreenAndGUIDriver.isNonEscalatedSystemBundle("com.apple.TextEdit") &&
+        !DarwinScreenAndGUIDriver.isNonEscalatedSystemBundle(nil),
+        "nonEscalatedSystemBundles includes Dock/WindowManager/Wallpaper and excludes user apps"
+    )
+    let dockHitInspect = WindowInspectionResult(
+        hitTarget: AntiSelfApprovalTarget(bundleIdentifier: "com.apple.dock", processIdentifier: 222, processName: "Dock", windowTitle: nil),
+        frontmostTarget: nil,
+        antiSelfApprovalBlockReason: nil,
+        sensitiveAppReason: nil,
+        targetDescription: "Dock"
+    )
+    check(
+        dockHitInspect.nonAllowlistedReason(using: AppAllowlistStore(), ownBundleIdentifier: ownBundle) == nil,
+        "Dock hit never triggers spurious non-allowlisted-app escalation"
+    )
+
     // 3. SupervisedGUIPolicyStore persistence & sanitization
     let suiteName = "local.shermanst.gui-policy.\(UUID().uuidString)"
     if let defaults = UserDefaults(suiteName: suiteName) {

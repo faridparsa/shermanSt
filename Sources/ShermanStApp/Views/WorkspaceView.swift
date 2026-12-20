@@ -79,6 +79,7 @@ struct WorkspaceView: View {
     @ObservedObject var readinessModel: StartupReadinessModel
     @ObservedObject var desktopStore: ObsidianDesktopStore
     @ObservedObject var benchStore: PromptTestBenchStore
+    @ObservedObject private var backgroundAppSession = BackgroundAppSessionManager.shared
     var sshConnectionManager: SSHGuestConnectionManager? = nil
     let openApprovalsTab: () -> Void
     let reviewPendingApprovalSheet: () -> Void
@@ -1486,14 +1487,17 @@ struct WorkspaceView: View {
                 Circle()
                     .fill(virtualDisplayManager.isReady ? ObsidianPalette.teal : .secondary)
                     .frame(width: 8, height: 8)
-                Text("Host Virtual Extended Display (1920×1080)")
+                Text("Virtual Display (1920×1080)")
                     .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 if virtualDisplayManager.isReady {
                     Text(String(format: "%.0f FPS", virtualDisplayManager.liveFPS))
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundStyle(ObsidianPalette.teal)
                 }
-                Spacer()
+                Spacer(minLength: 8)
+                backgroundAppControlsInline(isVirtualMode: true)
                 if virtualDisplayManager.isReady || virtualDisplayManager.state == .starting {
                     if virtualDisplayManager.isReady {
                         Button {
@@ -1519,30 +1523,35 @@ struct WorkspaceView: View {
             .padding(.vertical, 7)
             .background(themeStore.elevatedSurfaceColor)
 
+            incompatibleAppNoticeBanner
+
             ZStack {
                 ObsidianPalette.terminalBg
                 if virtualDisplayManager.isReady {
                     if let liveImage = virtualDisplayManager.liveFrameImage {
                         GeometryReader { proxy in
-                            Image(nsImage: liveImage)
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .frame(width: proxy.size.width, height: proxy.size.height)
-                                .contentShape(Rectangle())
-                                .gesture(
-                                    DragGesture(minimumDistance: 0)
-                                        .onEnded { value in
-                                            let normX = min(max(0, value.location.x / max(1, proxy.size.width)), 1)
-                                            let normY = min(max(0, value.location.y / max(1, proxy.size.height)), 1)
-                                            let bounds = virtualDisplayManager.virtualBounds
-                                            _ = virtualDisplayManager.performClickWithCursorSnapBack(
-                                                localX: normX * bounds.width,
-                                                localY: normY * bounds.height,
-                                                button: "left",
-                                                modifiers: []
-                                            )
-                                        }
-                                )
+                            ZStack {
+                                Image(nsImage: liveImage)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(width: proxy.size.width, height: proxy.size.height)
+                                    .contentShape(Rectangle())
+                                    .gesture(
+                                        DragGesture(minimumDistance: 0)
+                                            .onEnded { value in
+                                                let normX = min(max(0, value.location.x / max(1, proxy.size.width)), 1)
+                                                let normY = min(max(0, value.location.y / max(1, proxy.size.height)), 1)
+                                                let bounds = virtualDisplayManager.virtualBounds
+                                                _ = virtualDisplayManager.performClickWithCursorSnapBack(
+                                                    localX: normX * bounds.width,
+                                                    localY: normY * bounds.height,
+                                                    button: "left",
+                                                    modifiers: []
+                                                )
+                                            }
+                                    )
+                                agentCursorOverlay(in: proxy.size)
+                            }
                         }
                     } else {
                         VStack(spacing: 10) {
@@ -1836,18 +1845,28 @@ struct WorkspaceView: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 TintedIconBadge(systemName: "macwindow", color: themeStore.accentColor, size: 20)
-                Text("My Mac Shared Desktop")
+                Text(backgroundAppSession.boundApp.map { "Local App · \($0.displayName)" } ?? "My Mac Shared Desktop")
                     .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
-                if !screenPreviewModel.latestResolutionText.isEmpty {
+                if let bound = backgroundAppSession.boundApp {
+                    Text("\(Int(bound.windowFrame.width))×\(Int(bound.windowFrame.height))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else if !screenPreviewModel.latestResolutionText.isEmpty {
                     Text(screenPreviewModel.latestResolutionText)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
 
-                Spacer()
+                Spacer(minLength: 8)
 
-                if screenPreviewModel.latestImage != nil {
+                backgroundAppControlsInline(isVirtualMode: false)
+
+                if backgroundAppSession.boundApp == nil && screenPreviewModel.latestImage != nil {
                     Button("Clear Frame") {
                         screenPreviewModel.clear()
                     }
@@ -1857,6 +1876,8 @@ struct WorkspaceView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
             .background(themeStore.elevatedSurfaceColor.opacity(0.65))
+
+            incompatibleAppNoticeBanner
 
             ZStack {
                 LinearGradient(
@@ -1869,7 +1890,38 @@ struct WorkspaceView: View {
                     endPoint: .bottomTrailing
                 )
 
-                if let image = screenPreviewModel.latestImage {
+                if let boundImage = backgroundAppSession.liveBoundWindowImage,
+                   let bound = backgroundAppSession.boundApp {
+                    GeometryReader { proxy in
+                        ZStack {
+                            Image(nsImage: boundImage)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(width: proxy.size.width, height: proxy.size.height)
+                                .clipShape(RoundedRectangle(cornerRadius: themeStore.cornerRadius * 0.75, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: themeStore.cornerRadius * 0.75, style: .continuous)
+                                        .strokeBorder(themeStore.borderStrokeColor, lineWidth: 1)
+                                )
+                                .contentShape(Rectangle())
+                                .gesture(
+                                    DragGesture(minimumDistance: 0)
+                                        .onEnded { value in
+                                            let normX = min(max(0, value.location.x / max(1, proxy.size.width)), 1)
+                                            let normY = min(max(0, value.location.y / max(1, proxy.size.height)), 1)
+                                            _ = backgroundAppSession.performBoundClick(
+                                                windowLocalX: normX * bound.windowFrame.width,
+                                                windowLocalY: normY * bound.windowFrame.height,
+                                                button: "left",
+                                                modifiers: []
+                                            )
+                                        }
+                                )
+                            agentCursorOverlay(in: proxy.size)
+                        }
+                    }
+                    .padding(12)
+                } else if let image = screenPreviewModel.latestImage {
                     Image(nsImage: image)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
@@ -1885,7 +1937,7 @@ struct WorkspaceView: View {
                             TintedIconBadge(systemName: "camera.viewfinder", color: themeStore.accentColor, size: 48)
                             Text("My Mac Supervision Canvas")
                                 .font(.headline)
-                            Text("Ready to govern local MCP & Tunnel GUI actions. Latest `screen.capture` frames appear here live while every click renders a brief highlight ring.")
+                            Text("Select a local app above to drive it silently in the background with an independent agent mouse & keyboard, or leave unbound for shared desktop capture.")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
@@ -1897,6 +1949,153 @@ struct WorkspaceView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private func backgroundAppControlsInline(isVirtualMode: Bool) -> some View {
+        HStack(spacing: 6) {
+            Menu {
+                let apps = backgroundAppSession.runningSelectableApps()
+                if apps.isEmpty {
+                    Text("No running desktop apps found")
+                } else {
+                    ForEach(apps) { app in
+                        Button {
+                            Task {
+                                await backgroundAppSession.bindApp(
+                                    pid: app.pid,
+                                    virtualDisplayManager: virtualDisplayManager,
+                                    isVirtualMode: isVirtualMode
+                                )
+                            }
+                        } label: {
+                            if backgroundAppSession.boundApp?.pid == app.pid {
+                                Label(app.displayName, systemImage: "checkmark")
+                            } else {
+                                Text(app.displayName)
+                            }
+                        }
+                    }
+                }
+
+                if backgroundAppSession.boundApp != nil {
+                    Divider()
+                    Button(role: .destructive) {
+                        Task {
+                            await backgroundAppSession.unbindApp(restoreWindow: true)
+                        }
+                    } label: {
+                        Label("Unbind App", systemImage: "xmark.circle")
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: backgroundAppSession.boundApp == nil ? "app.dashed" : "app.badge.checkmark")
+                        .font(.caption2)
+                    Text(backgroundAppSession.boundApp?.displayName ?? "Select App")
+                        .font(.caption2.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 110, alignment: .leading)
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Choose an app for background agent control without interrupting your mouse or keyboard")
+
+            if backgroundAppSession.boundApp != nil {
+                Toggle(isOn: Binding(
+                    get: { backgroundAppSession.hideCompletely },
+                    set: { newValue in
+                        Task {
+                            await backgroundAppSession.setHideCompletely(
+                                newValue,
+                                virtualDisplayManager: virtualDisplayManager,
+                                isVirtualMode: isVirtualMode
+                            )
+                        }
+                    }
+                )) {
+                    Label("Hide", systemImage: backgroundAppSession.hideCompletely ? "eye.slash.fill" : "eye")
+                        .font(.caption2.weight(.medium))
+                }
+                .toggleStyle(.button)
+                .controlSize(.mini)
+                .help("Park the bound app offscreen on the Virtual Display so it stays completely out of sight while still rendering")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var incompatibleAppNoticeBanner: some View {
+        if let notice = backgroundAppSession.incompatibleAppPrompt {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .font(.subheadline)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(notice.displayName) does not accept background input")
+                        .font(.caption.weight(.semibold))
+                    Text(notice.reason)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 8)
+                Button("Use Shared Mouse & Keyboard") {
+                    backgroundAppSession.approveSharedForegroundForPromptedApp()
+                }
+                .buttonStyle(.obsidian(tint: ObsidianPalette.amber, prominent: true, compact: true))
+                Button("Cancel") {
+                    backgroundAppSession.dismissIncompatiblePrompt()
+                }
+                .buttonStyle(.obsidian(tint: .secondary, compact: true))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Color.orange.opacity(0.14))
+            .overlay(
+                Rectangle()
+                    .frame(height: 1)
+                    .foregroundStyle(Color.orange.opacity(0.35)),
+                alignment: .bottom
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func agentCursorOverlay(in size: CGSize) -> some View {
+        if let normPoint = backgroundAppSession.agentCursorNormalizedPoint,
+           size.width > 0, size.height > 0 {
+            let xPos = min(max(0, normPoint.x), 1) * size.width
+            let yPos = min(max(0, normPoint.y), 1) * size.height
+            ZStack(alignment: .topLeading) {
+                Circle()
+                    .stroke(ObsidianPalette.teal, lineWidth: 2.5)
+                    .background(Circle().fill(ObsidianPalette.teal.opacity(0.22)))
+                    .frame(width: 24, height: 24)
+                    .position(x: xPos, y: yPos)
+
+                if let label = backgroundAppSession.agentCursorActionLabel, !label.isEmpty {
+                    Text(label)
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(ObsidianPalette.teal.opacity(0.92))
+                        )
+                        .position(
+                            x: min(max(44, xPos + 34), max(44, size.width - 44)),
+                            y: max(14, yPos - 18)
+                        )
+                }
+            }
+            .id(backgroundAppSession.agentCursorPulseToken)
+            .allowsHitTesting(false)
+            .animation(.easeOut(duration: 0.16), value: normPoint)
         }
     }
 

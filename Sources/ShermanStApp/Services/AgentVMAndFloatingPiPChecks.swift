@@ -1633,10 +1633,10 @@ func runAgentVMAndFloatingPiPChecks() -> String {
             joinedSSHArgs.contains("ForwardX11=no") &&
             joinedSSHArgs.contains("ClearAllForwardings=yes") &&
             joinedSSHArgs.contains("StrictHostKeyChecking=yes") &&
-            joinedSSHArgs.contains("UserKnownHostsFile=/tmp/shermanst-known-hosts") &&
+            joinedSSHArgs.contains("UserKnownHostsFile=\"/tmp/shermanst-known-hosts\"") &&
             joinedSSHArgs.contains("IdentitiesOnly=yes") &&
             sshArgs.contains("-i") &&
-            joinedSSHArgs.contains("SendEnv="),
+            joinedSSHArgs.contains("SendEnv=-*"),
             "Hardened OpenSSH args enforce non-interactive BatchMode, disabled agent/X11/port forwarding & pinned known_hosts (I_9)"
         ) { return err }
 
@@ -1644,12 +1644,16 @@ func runAgentVMAndFloatingPiPChecks() -> String {
         let hostKeyErr = SSHGuestTransport.classifySSHFailure(stderr: "REMOTE HOST IDENTIFICATION HAS CHANGED! Host key verification failed.", exitCode: 255)
         let timeoutErr = SSHGuestTransport.classifySSHFailure(stderr: "ssh: connect to host 10.0.0.5 port 22: Operation timed out", exitCode: 255)
         let bootstrapProbe = SSHGuestTransport.bootstrapProbeCommand(expectedSHA256: LinuxGuestAgentScript.agentSHA256, pinnedRoot: "~/shermanst-workspace")
+        let sampleHelloPayload = Data(#"{"kind":"hello","ok":true,"metadata":{"protocol_version":2,"os":"Ubuntu 24.04","capabilities":{"terminal":true,"files":true,"screen":false,"gui":false,"app_open":false,"clipboard":false}}}"#.utf8)
+        let decodedHello = SSHGuestTransport.decodeHelloEventPayload(from: sampleHelloPayload)
         if let err = check(
             authErr.code == .authFailed &&
             hostKeyErr.code == .hostKeyRejected &&
             timeoutErr.code == .sshTimeout &&
-            bootstrapProbe.contains(LinuxGuestAgentScript.agentSHA256),
-            "SSH error classifier distinguishes auth, host-key & timeout cleanly and bootstrap probe verifies exact agent SHA-256"
+            bootstrapProbe.contains(LinuxGuestAgentScript.agentSHA256) &&
+            decodedHello?["protocol_version"]?.intValue == 2 &&
+            decodedHello?["os"]?.stringValue == "Ubuntu 24.04",
+            "SSH error classifier distinguishes auth, host-key & timeout cleanly, bootstrap probe verifies exact agent SHA-256, and unsolicited hello frames decode without id"
         ) { return err }
 
         let sampleSSHConfig = """
@@ -1787,6 +1791,129 @@ func runAgentVMAndFloatingPiPChecks() -> String {
         if let err = check(
             hudSSHStandby == .standby(mode: .remoteSSH, localMCPListening: true, tunnelConnected: false, killSwitchSymbol: "⌃⌥K"),
             "MiniHUDContextState resolves .remoteSSH standby state cleanly"
+        ) { return err }
+
+        // 18. Phase 5: Universal Linux Desktop Backend profile defaults, legacy decode & telemetry metadata
+        let newPhase5Profile = SSHTargetProfile(
+            alias: "Oracle VPS",
+            user: "ubuntu",
+            host: "100.64.0.42"
+        )
+        let legacyProfileJSON = Data("""
+        {
+          "id": "legacy-ssh-1",
+          "alias": "Legacy Pi",
+          "user": "pi",
+          "host": "192.168.1.10",
+          "port": 22,
+          "authMethod": "dedicated_key",
+          "pinnedRemoteRoot": "~/shermanst-workspace"
+        }
+        """.utf8)
+        let decodedLegacySSH = try? JSONDecoder().decode(SSHTargetProfile.self, from: legacyProfileJSON)
+        let phase5Meta: [String: AgentVMJSONValue] = [
+            "os": .string("Ubuntu 24.04"),
+            "arch": .string("x86_64"),
+            "hostname": .string("linux-box"),
+            "has_display": .bool(true),
+            "logical_width": .int(1440),
+            "logical_height": .int(900),
+            "display_backend": .string("virtual_x11"),
+            "display_state": .string("active"),
+            "active_desktop_mode": .string("virtual"),
+            "virtual_desktop_available": .bool(true)
+        ]
+        let phase5Telemetry = SSHTargetTelemetrySnapshot(metadata: phase5Meta)
+        let lockedMeta: [String: AgentVMJSONValue] = [
+            "has_display": .bool(true),
+            "display_backend": .string("x11"),
+            "display_state": .string("locked_or_blanked"),
+            "display_state_detail": .string("DISPLAY_LOCKED: DPMS Off"),
+            "active_desktop_mode": .string("existing"),
+            "virtual_desktop_available": .bool(false)
+        ]
+        let lockedTelemetry = SSHTargetTelemetrySnapshot(metadata: lockedMeta)
+        if let err = check(
+            newPhase5Profile.preferredDesktopMode == .virtualDesktop &&
+            newPhase5Profile.virtualDesktopResolution == .wxga900 &&
+            decodedLegacySSH?.preferredDesktopMode == .existingDesktop &&
+            decodedLegacySSH?.virtualDesktopResolution == .wxga900 &&
+            phase5Telemetry.displayBackend == .virtualX11 &&
+            phase5Telemetry.displayBackend.isVirtual &&
+            phase5Telemetry.displayBackend.badgeLabel == "VIRTUAL X11" &&
+            phase5Telemetry.displayState == .active &&
+            phase5Telemetry.activeDesktopMode == .virtualDesktop &&
+            phase5Telemetry.virtualDesktopAvailable &&
+            lockedTelemetry.displayBackend == .x11 &&
+            !lockedTelemetry.displayBackend.isVirtual &&
+            lockedTelemetry.displayState == .lockedOrBlanked &&
+            lockedTelemetry.displayStateDetail == "DISPLAY_LOCKED: DPMS Off" &&
+            RemoteDisplayBackend.waylandWlroots.badgeLabel == "WAYLAND" &&
+            RemoteDisplayBackend.waylandPortal.badgeLabel == "WAYLAND PORTAL",
+            "Phase 5 SSHTargetProfile defaults, legacy decode compatibility, and Universal Linux Desktop telemetry parse cleanly"
+        ) { return err }
+
+        // B1/B2/B3/B8 Portability Checks (v1.1.1)
+        let pinCandidates = TunnelClientReleasePin.candidateExecutablePaths()
+        let parsedDefaultUser = SSHTargetProfile.parseEndpoint("workstation.local:2222")
+        let termEnv = TerminalExecutionPolicy.buildSubprocessEnvironment(
+            homeDirectory: NSHomeDirectory(),
+            isolatedTempDirectory: "/private/tmp"
+        )
+        let cloudInitUserData = CloudInitSeedBuilder.renderUserData(
+            config: CloudInitSeedConfig(
+                vmID: "vm-portable-check",
+                hostname: "portable-linux",
+                osFamily: .debian,
+                variant: .minimalCLI
+            )
+        )
+        if let err = check(
+            pinCandidates.contains("/opt/homebrew/bin/tunnel-client") &&
+            pinCandidates.contains("/usr/local/bin/tunnel-client") &&
+            parsedDefaultUser?.user == NSUserName() &&
+            (termEnv["PATH"] ?? "").contains("/opt/homebrew/bin") &&
+            (termEnv["PATH"] ?? "").contains("/usr/local/bin") &&
+            cloudInitUserData.contains("/usr/bin/env python3") &&
+            !cloudInitUserData.contains("ExecStart=/usr/bin/python3"),
+            "v1.1.1 portability checks: dual-arch tunnel-client & PATH, NSUserName() SSH default, /usr/bin/env python3 cloud-init"
+        ) { return err }
+
+        // v1.2.1 Bug #2, #8, #9 Regression Checks (resetToStrict posture, window sizes, friendly short/full names)
+        let v12SuiteDir = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("shermanst-v121-pip-\(UUID().uuidString.lowercased().prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: v12SuiteDir) }
+        let v12Scope = ProfileScopeID(connectionID: .chatGPT(tunnelID: "tunnel_abcdef123456"), targetID: .remoteSSH(id: "uuid-target-12345678"))
+        let sampleSSH = SSHTargetProfile(
+            id: "uuid-target-12345678",
+            alias: "dev-linux-host",
+            user: "tester",
+            host: "198.51.100.10",
+            pinnedRemoteRoot: "/home/tester/workspace"
+        )
+        let v12Result: Bool = MainActor.assumeIsolated {
+            let store = ScopedProfileStore(baseDirectoryURL: v12SuiteDir, migrateLegacyDefaults: false)
+            store.applyPreset(.fullSupervisedDesktop, to: v12Scope, defaultProjectSlug: "inbox")
+            let customPosture = store.postureSummary(for: v12Scope)
+            store.resetToStrict(scopeID: v12Scope)
+            let resetPosture = store.postureSummary(for: v12Scope)
+            let shortTarget = store.shortDisplayName(for: v12Scope.targetID, sshProfiles: [sampleSSH], agentVMs: [])
+            let fullTarget = store.fullDisplayName(for: v12Scope.targetID, sshProfiles: [sampleSSH], agentVMs: [])
+            let shortConn = store.shortDisplayName(for: v12Scope.connectionID, httpClients: [])
+            let fullConn = store.fullDisplayName(for: v12Scope.connectionID, httpClients: [])
+            return !customPosture.isStrict &&
+                resetPosture.isStrict &&
+                resetPosture.label == "Strict Default" &&
+                shortTarget == "dev-linux-host" &&
+                fullTarget == "dev-linux-host (tester@198.51.100.10)" &&
+                shortConn == "ChatGPT Web" &&
+                fullConn == "ChatGPT Web (tunnel_abcdef123456)"
+        }
+        if let err = check(
+            v12Result &&
+            ShermanAppKind.accessControl.defaultSize == CGSize(width: 840, height: 580) &&
+            ShermanAppKind.settings.defaultSize == CGSize(width: 1060, height: 700),
+            "v1.2.1 checks: resetToStrict restores 'Strict Default', short/full target+connection formatting, and right-sized default window sizes"
         ) { return err }
     } catch {
         return "FAIL: Multi-VM check threw unexpected error: \(error.localizedDescription)"

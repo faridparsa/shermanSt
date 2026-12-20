@@ -43,7 +43,21 @@ final class SSHNetworkDiscoveryService: ObservableObject {
     @Published private(set) var tailscaleAvailable: Bool = false
     @Published private(set) var lastScanError: String?
 
+    private struct BonjourServiceKey: Hashable, Sendable {
+        let name: String
+        let type: String
+        let domain: String
+    }
+
+    private struct ResolvedBonjourTarget: Sendable {
+        let host: String
+        let port: Int
+    }
+
     private var bonjourBrowser: NWBrowser?
+    private var discoveredBonjourServices: [BonjourServiceKey] = []
+    private var resolvedBonjourTargets: [BonjourServiceKey: ResolvedBonjourTarget] = [:]
+    private var activeBonjourResolvers: [BonjourServiceKey: BonjourServiceResolver] = [:]
 
     func refreshAllSources() async {
         isScanning = true
@@ -72,33 +86,27 @@ final class SSHNetworkDiscoveryService: ObservableObject {
     func stopBonjourBrowse() {
         bonjourBrowser?.cancel()
         bonjourBrowser = nil
+        for resolver in activeBonjourResolvers.values {
+            resolver.cancel()
+        }
+        activeBonjourResolvers.removeAll()
     }
 
     private func startBonjourBrowse() {
         stopBonjourBrowse()
+        discoveredBonjourServices.removeAll()
+        resolvedBonjourTargets.removeAll()
+
         let params = NWParameters()
         params.includePeerToPeer = true
         let browser = NWBrowser(for: .bonjour(type: "_ssh._tcp", domain: nil), using: params)
         browser.browseResultsChangedHandler = { [weak self] results, _ in
-            let parsed: [DiscoveredSSHHost] = results.compactMap { result in
-                guard case let .service(name, _, domain, _) = result.endpoint else { return nil }
-                let cleanDomain = domain.trimmingCharacters(in: CharacterSet(charactersIn: "."))
-                let hostFQDN = cleanDomain.isEmpty || cleanDomain == "local"
-                    ? "\(name).local"
-                    : "\(name).\(cleanDomain)"
-                return DiscoveredSSHHost(
-                    alias: name,
-                    user: nil,
-                    host: hostFQDN,
-                    port: 22,
-                    source: .bonjour,
-                    osSummary: "Bonjour LAN",
-                    isOnline: true,
-                    isTailscaleSSH: false
-                )
+            let keys: [BonjourServiceKey] = results.compactMap { result in
+                guard case let .service(name, type, domain, _) = result.endpoint else { return nil }
+                return BonjourServiceKey(name: name, type: type, domain: domain)
             }
             Task { @MainActor [weak self] in
-                self?.mergeDiscoveredHosts(replacingSource: .bonjour, with: parsed)
+                self?.handleBonjourBrowseResults(keys)
             }
         }
         browser.stateUpdateHandler = { [weak self] state in
@@ -110,6 +118,69 @@ final class SSHNetworkDiscoveryService: ObservableObject {
         }
         browser.start(queue: .global(qos: .utility))
         self.bonjourBrowser = browser
+    }
+
+    private func handleBonjourBrowseResults(_ keys: [BonjourServiceKey]) {
+        let keySet = Set(keys)
+        for (existingKey, resolver) in activeBonjourResolvers where !keySet.contains(existingKey) {
+            resolver.cancel()
+            activeBonjourResolvers.removeValue(forKey: existingKey)
+        }
+        resolvedBonjourTargets = resolvedBonjourTargets.filter { keySet.contains($0.key) }
+        discoveredBonjourServices = keys
+
+        for key in keys {
+            guard resolvedBonjourTargets[key] == nil, activeBonjourResolvers[key] == nil else {
+                continue
+            }
+            let resolver = BonjourServiceResolver(
+                name: key.name,
+                type: key.type,
+                domain: key.domain,
+                onResolve: { [weak self] resolvedHost, resolvedPort in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.resolvedBonjourTargets[key] = ResolvedBonjourTarget(
+                            host: resolvedHost,
+                            port: resolvedPort
+                        )
+                        self.publishBonjourHosts()
+                    }
+                },
+                onFinish: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.activeBonjourResolvers.removeValue(forKey: key)
+                    }
+                }
+            )
+            activeBonjourResolvers[key] = resolver
+        }
+
+        publishBonjourHosts()
+    }
+
+    private func publishBonjourHosts() {
+        var seen = Set<BonjourServiceKey>()
+        var hosts: [DiscoveredSSHHost] = []
+        for key in discoveredBonjourServices {
+            guard seen.insert(key).inserted else { continue }
+            let resolved = resolvedBonjourTargets[key]
+            let host = resolved?.host ?? Self.sanitizeBonjourHostFallback(name: key.name, domain: key.domain)
+            let port = resolved?.port ?? 22
+            hosts.append(
+                DiscoveredSSHHost(
+                    alias: key.name,
+                    user: nil,
+                    host: host,
+                    port: port,
+                    source: .bonjour,
+                    osSummary: "Bonjour LAN",
+                    isOnline: true,
+                    isTailscaleSSH: false
+                )
+            )
+        }
+        mergeDiscoveredHosts(replacingSource: .bonjour, with: hosts)
     }
 
     private func mergeDiscoveredHosts(replacingSource source: SSHDiscoverySource, with newItems: [DiscoveredSSHHost]) {
@@ -124,6 +195,35 @@ final class SSHNetworkDiscoveryService: ObservableObject {
     }
 
     // MARK: - Pure Parsers (Unit-Testable)
+
+    /// Converts a Bonjour display name (e.g. "Alex's MacBook Pro") into an RFC-1123-safe
+    /// `.local` fallback hostname (e.g. "Alexs-MacBook-Pro.local") while mDNS SRV resolution completes.
+    nonisolated static func sanitizeBonjourHostFallback(name: String, domain: String) -> String {
+        let strippedApostrophes = name
+            .replacingOccurrences(of: "'", with: "")
+            .replacingOccurrences(of: "\u{2019}", with: "")
+            .replacingOccurrences(of: "`", with: "")
+        var label = ""
+        var previousWasHyphen = false
+        for scalar in strippedApostrophes.unicodeScalars {
+            let isASCIIAlphaNum = (scalar.value >= 48 && scalar.value <= 57)
+                || (scalar.value >= 65 && scalar.value <= 90)
+                || (scalar.value >= 97 && scalar.value <= 122)
+            if isASCIIAlphaNum {
+                label.unicodeScalars.append(scalar)
+                previousWasHyphen = false
+            } else if !previousWasHyphen {
+                label.append("-")
+                previousWasHyphen = true
+            }
+        }
+        let cleanLabel = label.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let safeLabel = cleanLabel.isEmpty ? "host" : cleanLabel
+        let cleanDomain = domain.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return (cleanDomain.isEmpty || cleanDomain == "local")
+            ? "\(safeLabel).local"
+            : "\(safeLabel).\(cleanDomain)"
+    }
 
     /// Parses `~/.ssh/config` `Host` blocks while ignoring wildcard patterns (`*`, `?`, `!`).
     nonisolated static func parseSSHConfigHosts(_ contents: String) -> [DiscoveredSSHHost] {
@@ -267,5 +367,60 @@ final class SSHNetworkDiscoveryService: ObservableObject {
             }
             return (true, parseTailscaleStatusJSON(data))
         }.value
+    }
+}
+
+/// Resolves a Bonjour `_ssh._tcp` service instance to its real mDNS SRV target hostname
+/// (e.g. `Alexs-MacBook-Pro.local`) and TCP port via `NetService`.
+@MainActor
+private final class BonjourServiceResolver: NSObject, NetServiceDelegate {
+    private let service: NetService
+    private let onResolve: @Sendable (String, Int) -> Void
+    private let onFinish: @Sendable () -> Void
+
+    init(
+        name: String,
+        type: String,
+        domain: String,
+        onResolve: @escaping @Sendable (String, Int) -> Void,
+        onFinish: @escaping @Sendable () -> Void
+    ) {
+        self.service = NetService(domain: domain, type: type, name: name)
+        self.onResolve = onResolve
+        self.onFinish = onFinish
+        super.init()
+        self.service.delegate = self
+        self.service.resolve(withTimeout: 4.0)
+    }
+
+    func cancel() {
+        service.stop()
+        service.delegate = nil
+    }
+
+    nonisolated func netServiceDidResolveAddress(_ sender: NetService) {
+        let rawHost = sender.hostName?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let resolvedPort = sender.port > 0 ? sender.port : 22
+        sender.stop()
+        sender.delegate = nil
+        let onResolve = self.onResolve
+        let onFinish = self.onFinish
+        Task { @MainActor in
+            if let host = rawHost, !host.isEmpty {
+                onResolve(host, resolvedPort)
+            }
+            onFinish()
+        }
+    }
+
+    nonisolated func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        sender.stop()
+        sender.delegate = nil
+        let onFinish = self.onFinish
+        Task { @MainActor in
+            onFinish()
+        }
     }
 }

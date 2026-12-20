@@ -189,6 +189,20 @@ func runProjectWorkspaceStoreChecks() -> Int {
         let cleared = try store.updateProjectPinnedVM(slug: p1.slug, pinnedVMID: "   ", in: workspaceRoot)
         require(cleared.pinnedVMID == nil, "blank pinnedVMID clears pin cleanly")
         passed += 4
+
+        // 11. A4 & A9: Unified 64 MiB limit and stale .shermanst-tmp-* cleanup
+        require(ProjectWorkspaceSecurity.maximumFileBytes == 64 * 1_048_576, "maximumFileBytes is 64 MiB")
+        require(ProjectWorkspaceSecurity.maximumBridgeTransferBytes == ProjectWorkspaceSecurity.maximumFileBytes, "maximumBridgeTransferBytes shares 64 MiB limit")
+        let staleTmp = sharedDir.appendingPathComponent(".shermanst-tmp-stale-file")
+        let activeFile = sharedDir.appendingPathComponent("notes-cleanup-keep.txt")
+        try Data("stale".utf8).write(to: staleTmp)
+        try Data("keep".utf8).write(to: activeFile)
+        let staleDate = Date().addingTimeInterval(-7200)
+        try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: staleTmp.path)
+        store.cleanupStaleTemporaryFiles(in: workspaceRoot, olderThanSeconds: 3600)
+        require(!FileManager.default.fileExists(atPath: staleTmp.path), "cleanupStaleTemporaryFiles removes aged .shermanst-tmp-* files")
+        require(FileManager.default.fileExists(atPath: activeFile.path), "cleanupStaleTemporaryFiles preserves real project files")
+        passed += 4
     } catch {
         fatalError("ProjectWorkspaceStoreChecks failed unexpectedly: \(error)")
     }

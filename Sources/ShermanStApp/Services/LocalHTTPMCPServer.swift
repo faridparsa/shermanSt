@@ -4,6 +4,12 @@ import Network
 import Security
 import ShermanStCore
 
+struct HTTPBearerClientBinding: Equatable, Sendable {
+    let token: String
+    let connectionID: ConnectionID
+    let label: String
+}
+
 /// Loopback-only HTTP/1.1 Streamable MCP server backed by macOS `Network.framework` (`NWListener`).
 ///
 /// Security invariants:
@@ -26,6 +32,7 @@ final class LocalHTTPMCPServer: @unchecked Sendable {
 
     private let lock = NSLock()
     private var bearerToken: String
+    private var additionalBindings: [HTTPBearerClientBinding]
     private var listener: NWListener?
     private var boundPort: UInt16 = 0
     private var running = false
@@ -34,11 +41,13 @@ final class LocalHTTPMCPServer: @unchecked Sendable {
     init(
         port: UInt16 = LocalHTTPMCPServer.defaultPort,
         bearerToken: String = LocalHTTPMCPServer.generateBearerToken(),
+        additionalBindings: [HTTPBearerClientBinding] = [],
         dispatcher: CanonicalToolDispatcher,
         onRequestHandled: @escaping @Sendable () -> Void = {}
     ) {
         self.port = Self.clampedPort(port)
         self.bearerToken = bearerToken
+        self.additionalBindings = additionalBindings
         self.dispatcher = dispatcher
         self.onRequestHandled = onRequestHandled
     }
@@ -87,10 +96,31 @@ final class LocalHTTPMCPServer: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func currentBearerToken() -> String {
+    func updateClientBindings(primaryToken: String, additional: [HTTPBearerClientBinding]) {
         lock.lock()
-        defer { lock.unlock() }
-        return bearerToken
+        bearerToken = primaryToken
+        additionalBindings = additional
+        lock.unlock()
+    }
+
+    private func resolveConnectionID(forPresentedBearerToken presented: String) -> ConnectionID? {
+        let snapshot: [HTTPBearerClientBinding] = lock.withLock {
+            [HTTPBearerClientBinding(token: bearerToken, connectionID: .httpDefault, label: "Primary HTTP Client")]
+                + additionalBindings
+        }
+        var matched: ConnectionID?
+        for binding in snapshot where !binding.token.isEmpty {
+            if Self.constantTimeEqual(presented, binding.token) {
+                matched = binding.connectionID
+            }
+        }
+        return matched
+    }
+
+    private func hasAnyConfiguredToken() -> Bool {
+        lock.withLock {
+            !bearerToken.isEmpty || additionalBindings.contains(where: { !$0.token.isEmpty })
+        }
     }
 
     private func activeBoundPortIfRunning() -> UInt16? {
@@ -229,7 +259,8 @@ final class LocalHTTPMCPServer: @unchecked Sendable {
         let session = ConnectionSession(
             connection: connection,
             dispatcher: dispatcher,
-            tokenProvider: { [weak self] in self?.currentBearerToken() ?? "" },
+            hasConfiguredTokens: { [weak self] in self?.hasAnyConfiguredToken() ?? false },
+            tokenResolver: { [weak self] presented in self?.resolveConnectionID(forPresentedBearerToken: presented) },
             onRequestHandled: onRequestHandled,
             onClosed: { [weak self] in
                 guard let self else { return }
@@ -309,7 +340,8 @@ final class LocalHTTPMCPServer: @unchecked Sendable {
     private final class ConnectionSession: @unchecked Sendable {
         private let connection: NWConnection
         private let dispatcher: CanonicalToolDispatcher
-        private let tokenProvider: @Sendable () -> String
+        private let hasConfiguredTokens: @Sendable () -> Bool
+        private let tokenResolver: @Sendable (String) -> ConnectionID?
         private let onRequestHandled: @Sendable () -> Void
         private let onClosed: @Sendable () -> Void
         private var buffer = Data()
@@ -318,13 +350,15 @@ final class LocalHTTPMCPServer: @unchecked Sendable {
         init(
             connection: NWConnection,
             dispatcher: CanonicalToolDispatcher,
-            tokenProvider: @escaping @Sendable () -> String,
+            hasConfiguredTokens: @escaping @Sendable () -> Bool,
+            tokenResolver: @escaping @Sendable (String) -> ConnectionID?,
             onRequestHandled: @escaping @Sendable () -> Void,
             onClosed: @escaping @Sendable () -> Void
         ) {
             self.connection = connection
             self.dispatcher = dispatcher
-            self.tokenProvider = tokenProvider
+            self.hasConfiguredTokens = hasConfiguredTokens
+            self.tokenResolver = tokenResolver
             self.onRequestHandled = onRequestHandled
             self.onClosed = onClosed
         }
@@ -478,9 +512,8 @@ final class LocalHTTPMCPServer: @unchecked Sendable {
                 return true
             }
 
-            // 2. Mandatory Constant-Time Bearer Authentication.
-            let expectedToken = tokenProvider()
-            guard !expectedToken.isEmpty,
+            // 2. Mandatory Constant-Time Bearer Authentication + Connection Identity Resolution.
+            guard hasConfiguredTokens(),
                   let authHeader = headers["authorization"],
                   authHeader.hasPrefix("Bearer ") else {
                 sendHTTPResponse(
@@ -492,7 +525,7 @@ final class LocalHTTPMCPServer: @unchecked Sendable {
                 return true
             }
             let presented = String(authHeader.dropFirst("Bearer ".count)).trimmingCharacters(in: .whitespaces)
-            guard LocalHTTPMCPServer.constantTimeEqual(presented, expectedToken) else {
+            guard let authenticatedConnectionID = tokenResolver(presented) else {
                 sendHTTPResponse(
                     status: 401,
                     reason: "Unauthorized",
@@ -510,7 +543,8 @@ final class LocalHTTPMCPServer: @unchecked Sendable {
                     "status": "ok",
                     "transport": "streamable-http",
                     "protocolVersion": ShermanStMCPCatalog.protocolVersion,
-                    "loopbackOnly": true
+                    "loopbackOnly": true,
+                    "connectionId": authenticatedConnectionID.rawValue
                 ]
                 let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data("{}".utf8)
                 sendHTTPResponse(status: 200, reason: "OK", body: data)
@@ -552,11 +586,11 @@ final class LocalHTTPMCPServer: @unchecked Sendable {
                 return true
             }
 
-            handleMCPRequestBody(body)
+            handleMCPRequestBody(body, connectionID: authenticatedConnectionID)
             return true
         }
 
-        private func handleMCPRequestBody(_ body: Data) {
+        private func handleMCPRequestBody(_ body: Data, connectionID: ConnectionID) {
             guard !body.isEmpty,
                   let decoded = try? JSONSerialization.jsonObject(with: body, options: [.fragmentsAllowed]) else {
                 sendHTTPResponse(
@@ -644,9 +678,22 @@ final class LocalHTTPMCPServer: @unchecked Sendable {
                     return
                 }
 
+                if case .failure(.commandTooLong) = CanonicalMCPRequestAdmission.validate(payloadData) {
+                    sendJSONRPCError(
+                        id: safeID,
+                        code: -32602,
+                        message: "Invalid terminal.run arguments: command exceeds 16,384 character limit. Write long scripts using file.write or bridge.push_to_target, then run that file instead."
+                    )
+                    return
+                }
+
                 let dispatcher = self.dispatcher
                 Task { [weak self] in
-                    let response = await dispatcher.dispatchRawToolCall(payloadData, transport: .localMCP)
+                    let response = await dispatcher.dispatchRawToolCall(
+                        payloadData,
+                        transport: .localMCP,
+                        connectionID: connectionID
+                    )
                     guard let self else { return }
                     switch response.status {
                     case "ok":
@@ -668,7 +715,9 @@ final class LocalHTTPMCPServer: @unchecked Sendable {
                         self.sendJSONRPCError(id: safeID, code: -32601, message: "Tools are disabled until local operation authorization and dispatch are enabled")
                     case "invalid_request":
                         let detail: String
-                        if toolName.hasPrefix("file.") {
+                        if case .failure(.commandTooLong) = CanonicalMCPRequestAdmission.validate(payloadData) {
+                            detail = "Invalid terminal.run arguments: command exceeds 16,384 character limit. Write long scripts using file.write or bridge.push_to_target, then run that file instead."
+                        } else if toolName.hasPrefix("file.") {
                             detail = "Invalid tool request: use root_id 'home', 'workspace', 'project', or 'mounted-volume:<uuid>' and a relative path without leading '/' or '..'."
                         } else if toolName == "app.open" {
                             detail = "Invalid app.open arguments: pass bundle_identifier as a macOS reverse-DNS bundle ID or a Linux application name when targeting a Linux Agent VM."

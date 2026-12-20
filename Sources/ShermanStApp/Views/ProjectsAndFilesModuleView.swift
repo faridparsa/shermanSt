@@ -61,6 +61,11 @@ final class ProjectsAndFilesViewModel: ObservableObject {
     @Published var renamingRunID: String?
     @Published var renameRunDraft: String = ""
 
+    @Published var isShowingPullFromSSHBar: Bool = false
+    @Published var pullRemotePathDraft: String = ""
+    @Published var isPullingFromSSH: Bool = false
+    @Published var pullFromSSHFeedback: String?
+
     @Published var selectedEntryPath: String?
     @Published var previewImage: NSImage?
     @Published var previewText: String?
@@ -256,6 +261,11 @@ struct ProjectsAndFilesModuleView: View {
             if model.isShowingNewFileComposer {
                 newFileComposerBar
                 Divider().overlay(ObsidianPalette.teal.opacity(0.24))
+            }
+
+            if model.isShowingPullFromSSHBar, let sshConnectionManager, sshConnectionManager.isConnected {
+                pullFromSSHBar(sshConnectionManager: sshConnectionManager)
+                Divider().overlay(ObsidianPalette.emerald.opacity(0.24))
             }
 
             if let renamingPath = model.renamingEntryPath {
@@ -540,6 +550,21 @@ struct ProjectsAndFilesModuleView: View {
                     }
                     .help("Export all runs and shared/ files in this project as PDF, DOCX, HTML ZIP, Markdown, or JSON")
 
+                    if let sshConnectionManager, sshConnectionManager.isConnected {
+                        ObsidianActionButton(
+                            title: "Pull from \(sshConnectionManager.selectedProfile?.alias ?? "SSH")",
+                            symbol: "arrow.down.doc.fill",
+                            tint: ObsidianPalette.emerald,
+                            compact: true
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                model.isShowingPullFromSSHBar.toggle()
+                                model.pullFromSSHFeedback = nil
+                            }
+                        }
+                        .help("Pull a file from the connected Remote SSH pinned root directly into this project's shared/ folder")
+                    }
+
                     ObsidianActionButton(title: "Finder", symbol: "arrow.up.forward.app", tint: ObsidianPalette.teal, compact: true) {
                         workspaceManager.revealInFinder(relativePath: "projects/\(workspaceManager.activeProject.slug)")
                     }
@@ -761,6 +786,72 @@ struct ProjectsAndFilesModuleView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
         .background(ObsidianPalette.cyan.opacity(0.06))
+    }
+
+    private func pullFromSSHBar(sshConnectionManager: SSHGuestConnectionManager) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.doc.fill")
+                    .font(.caption)
+                    .foregroundStyle(ObsidianPalette.emerald)
+                Text("Pull from \(sshConnectionManager.selectedProfile?.alias ?? "Remote SSH") pinned root:")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                TextField("e.g. output.log or data/results.csv", text: $model.pullRemotePathDraft)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(ObsidianPalette.terminalBg, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.14), lineWidth: 1))
+                Button(model.isPullingFromSSH ? "Pulling…" : "Pull to shared/") {
+                    let remotePath = model.pullRemotePathDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !remotePath.isEmpty else { return }
+                    let baseName = URL(fileURLWithPath: remotePath).lastPathComponent
+                    let destDir = workspaceManager.workspaceRootURL
+                        .appendingPathComponent("projects/\(workspaceManager.activeProject.slug)/shared", isDirectory: true)
+                    let destURL = destDir.appendingPathComponent(baseName, isDirectory: false)
+                    model.isPullingFromSSH = true
+                    model.pullFromSSHFeedback = nil
+                    Task {
+                        do {
+                            try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+                            let bytes = try await sshConnectionManager.pullFileFromUI(
+                                targetRelativePath: remotePath,
+                                destinationURL: destURL
+                            )
+                            await MainActor.run {
+                                model.isPullingFromSSH = false
+                                model.pullFromSSHFeedback = "Pulled \(baseName) (\(bytes) bytes, SHA-256 verified) into shared/."
+                                model.pullRemotePathDraft = ""
+                                workspaceManager.refreshActiveListings()
+                            }
+                        } catch {
+                            await MainActor.run {
+                                model.isPullingFromSSH = false
+                                model.pullFromSSHFeedback = error.localizedDescription
+                            }
+                        }
+                    }
+                }
+                .buttonStyle(.obsidian(tint: ObsidianPalette.emerald, prominent: true, compact: true))
+                .disabled(model.isPullingFromSSH || model.pullRemotePathDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                Button("Cancel") {
+                    model.isShowingPullFromSSHBar = false
+                    model.pullFromSSHFeedback = nil
+                }
+                .buttonStyle(.obsidian(compact: true))
+            }
+            if let feedback = model.pullFromSSHFeedback, !feedback.isEmpty {
+                Text(feedback)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(ObsidianPalette.emerald.opacity(0.06))
     }
 
     private var newFileComposerBar: some View {
@@ -997,6 +1088,7 @@ struct ProjectsAndFilesModuleView: View {
                             }
                         }
                         .padding(8)
+                        .padding(.bottom, 76)
                     }
                 }
             }
@@ -1096,6 +1188,7 @@ struct ProjectsAndFilesModuleView: View {
                             }
                         }
                         .padding(8)
+                        .padding(.bottom, 76)
                     }
                 } else {
                     emptyHint(icon: "doc.plaintext", title: "No Trace Recorded", detail: "Sanitized MCP steps (with typed text and secrets redacted) appear here as runs execute.")
@@ -1280,6 +1373,7 @@ struct ProjectsAndFilesModuleView: View {
                             }
                         }
                         .padding(8)
+                        .padding(.bottom, 76)
                     }
                 }
             }
@@ -1405,6 +1499,7 @@ struct ProjectsAndFilesModuleView: View {
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(10)
+                            .padding(.bottom, 76)
                     }
                     .background(Color(red: 6 / 255.0, green: 9 / 255.0, blue: 14 / 255.0))
                 }

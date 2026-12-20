@@ -13,7 +13,8 @@ Sherman St is a native macOS authorization control plane and MCP host for superv
 
 ## Features
 
-- Three execution targets: run tasks directly on your Local Mac, on an off-screen Virtual Display that leaves your main screen free, or inside isolated macOS and ARM64 Linux Agent VMs over zero-network `AF_VSOCK` with snapshots and manual clipboard controls.
+- Four execution targets: run tasks on your **Local Mac** (with zero-interruption background app control and optional **Hide Completely**), on an off-screen **Virtual Display** that leaves your main monitor free, inside isolated macOS and ARM64 Linux **Agent VMs** over zero-network `AF_VSOCK`, or on **Remote SSH** hosts (macOS, Linux, and Windows) with Bonjour discovery, Wake-on-LAN, and live screen streaming.
+- Per-`(Connection × Target)` permission firewall: each AI client and target pair gets its own isolated posture (folders, projects, mounted volumes, app allowlist, terminal & GUI budgets, and sensitive-data grants), with optional **Pinned** or **Agent-Switchable** target routing.
 - Broad AI client support: one-click setup for Claude Desktop, Claude Code, OpenAI Codex / ChatGPT Desktop, Gemini CLI, Cursor, VS Code, and Windsurf. Local Streamable HTTP MCP connects Ollama, LM Studio, Cline, and custom SDKs, and OpenAI Secure MCP Tunnel connects ChatGPT Web.
 - Projects and runs: each workspace organizes project folders and timestamped runs with saved screenshots, terminal logs, redacted traces, and run summaries.
 - Live supervision controls: monitor activity and live screen output, take over manually (`⌘⇧H`), set optional action budgets, or stop automation immediately with a configurable global kill-switch (default `⌃⌥K`).
@@ -26,12 +27,14 @@ Sherman St is a native macOS authorization control plane and MCP host for superv
 | `file.read` | Routine or two-stage | Reads up to 1 MiB. Classified secrets require a folder grant and one-use approval. |
 | `file.write` | Routine (pinned) | Atomic write inside a pinned directory (1 MiB cap). |
 | `file.move_to_trash` | Approval-free | Recoverable move to macOS Trash after parent validation. |
-| `app.open` | Allowlist | Opens allowlisted apps on the host or inside the active Agent VM. |
-| `terminal.run` | Classified and approved | Read-only commands run directly; mutating commands prompt; destructive deletes block. |
+| `app.open` | Allowlist | Opens allowlisted apps on the host, Virtual Display, Agent VM, or Remote SSH target. |
+| `terminal.run`, `terminal.cancel` | Classified and approved | Read-only commands run directly; mutating commands prompt; destructive deletes block; supports cancellation. |
 | `screen.capture` | Supervised session | Captures a bounded screenshot excluding Sherman St and sensitive apps, with optional project saving. |
-| `gui.click`, `gui.type`, `gui.hotkey`, `gui.scroll` | Supervised and guarded | Display-bounded input with per-action escalation on destructive shortcuts and sensitive apps. |
-| `run.start`, `run.complete` | Project-scoped | Starts and summarizes structured runs in the active project. |
-| `file.permanent_delete` | Disabled | Disabled in v1.0; use `file.move_to_trash`. |
+| `gui.click`, `gui.drag`, `gui.type`, `gui.hotkey`, `gui.scroll` | Supervised and guarded | Display-bounded background/virtual input with per-action escalation on destructive shortcuts and sensitive apps. |
+| `target.list`, `target.select` | Routing-scoped | Lists authorized targets for the active connection and switches targets when Agent-Switchable routing is enabled. |
+| `bridge.push_to_target`, `bridge.pull_from_target` | Workspace-scoped | Transfers files between the host project workspace and an Agent VM or Remote SSH target. |
+| `run.start`, `run.complete`, `session.wait` | Project-scoped | Starts and summarizes structured runs in the active project and waits cleanly for async UI/process state. |
+| `file.permanent_delete` | Disabled | Disabled in v1.x; use `file.move_to_trash`. |
 
 ## Screenshots
 

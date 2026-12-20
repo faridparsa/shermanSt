@@ -45,6 +45,17 @@ enum LiveTunnelState: Equatable {
     }
 }
 
+struct NamedHTTPMCPClient: Identifiable, Codable, Equatable, Sendable {
+    let id: UUID
+    var label: String
+    var connectionIDRaw: String
+    var createdAt: Date
+
+    var connectionID: ConnectionID {
+        ConnectionID.parse(connectionIDRaw) ?? ConnectionID(kind: .httpMCP, instanceKey: id.uuidString.lowercased())
+    }
+}
+
 /// Live dual-transport controller for Sherman St v1.0.
 /// Manages both:
 /// 1. Direct Local MCP Stdio listener (for Claude Desktop, Cursor, or any MCP client)
@@ -57,6 +68,7 @@ final class ControlPlaneConnectionManager: ObservableObject {
     nonisolated static let autoStartLocalMCPDefaultsKey = "connection.autoStartLocalMCPOnLaunch"
     nonisolated static let httpMCPPortDefaultsKey = "connection.httpMCPPort"
     nonisolated static let httpMCPPersistTokenDefaultsKey = "connection.httpMCPPersistToken"
+    nonisolated static let httpMCPNamedClientsDefaultsKey = "connection.httpMCPNamedClients.v1"
     private nonisolated static let httpMCPKeychainService = "local.shermanst.app.http-mcp-bearer"
     private nonisolated static let httpMCPKeychainAccount = "local-streamable-http.bearer-token"
 
@@ -94,6 +106,8 @@ final class ControlPlaneConnectionManager: ObservableObject {
         }
     }
     @Published private(set) var httpBearerToken: String
+    @Published private(set) var namedHTTPClients: [NamedHTTPMCPClient] = []
+    @Published private(set) var namedHTTPTokens: [UUID: String] = [:]
     @Published private(set) var httpMCPRequestCount = 0
     @Published private(set) var httpMCPStatusMessage: String?
 
@@ -140,6 +154,21 @@ final class ControlPlaneConnectionManager: ObservableObject {
                 Self.saveHTTPBearerTokenToKeychain(freshToken)
             }
         }
+        let savedClients = Self.loadNamedHTTPClients()
+        self.namedHTTPClients = savedClients
+        var loadedTokens: [UUID: String] = [:]
+        for client in savedClients {
+            if persistToken, let existing = Self.loadPersistedHTTPBearerTokenFromKeychain(account: Self.keychainAccount(for: client.id)), !existing.isEmpty {
+                loadedTokens[client.id] = existing
+            } else {
+                let fresh = LocalHTTPMCPServer.generateBearerToken()
+                loadedTokens[client.id] = fresh
+                if persistToken {
+                    Self.saveHTTPBearerTokenToKeychain(fresh, account: Self.keychainAccount(for: client.id))
+                }
+            }
+        }
+        self.namedHTTPTokens = loadedTokens
 
         let existing = UserDefaults.standard.string(forKey: Self.savedTunnelIDKey) ?? ""
         if existing.isEmpty,
@@ -265,6 +294,7 @@ final class ControlPlaneConnectionManager: ObservableObject {
         let server = LocalHTTPMCPServer(
             port: requestedPort,
             bearerToken: httpBearerToken,
+            additionalBindings: currentAdditionalHTTPBindings(),
             dispatcher: dispatcher,
             onRequestHandled: { [weak self] in
                 Task { @MainActor [weak self] in
@@ -316,7 +346,7 @@ final class ControlPlaneConnectionManager: ObservableObject {
     func rotateHTTPBearerToken() {
         let fresh = LocalHTTPMCPServer.generateBearerToken()
         httpBearerToken = fresh
-        httpServer?.updateBearerToken(fresh)
+        syncHTTPServerBindings()
         syncPersistedHTTPBearerToken()
         httpMCPStatusMessage = "Rotated Local HTTP MCP Bearer token."
         activityLog.record(
@@ -326,6 +356,80 @@ final class ControlPlaneConnectionManager: ObservableObject {
             outcome: .succeeded,
             detail: "Rotated 256-bit Bearer authentication token."
         )
+    }
+
+    @discardableResult
+    func addNamedHTTPClient(label: String) -> NamedHTTPMCPClient {
+        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let id = UUID()
+        let slugBase = cleanLabel.lowercased().map { ch -> Character in
+            ch.isLetter || ch.isNumber ? ch : "-"
+        }
+        let slugRaw = String(slugBase).split(separator: "-", omittingEmptySubsequences: true).joined(separator: "-")
+        let instanceKey = slugRaw.isEmpty ? id.uuidString.lowercased().prefix(8).description : "\(slugRaw)-\(id.uuidString.lowercased().prefix(4))"
+        let connID = ConnectionID(kind: .httpMCP, instanceKey: instanceKey)
+        let entry = NamedHTTPMCPClient(id: id, label: cleanLabel.isEmpty ? "HTTP Client" : cleanLabel, connectionIDRaw: connID.rawValue, createdAt: Date())
+        let token = LocalHTTPMCPServer.generateBearerToken()
+        namedHTTPClients.append(entry)
+        namedHTTPTokens[id] = token
+        saveNamedHTTPClients()
+        syncHTTPServerBindings()
+        syncPersistedHTTPBearerToken()
+        httpMCPStatusMessage = "Added HTTP client '\(entry.label)'."
+        return entry
+    }
+
+    func rotateNamedHTTPClientToken(id: UUID) {
+        guard namedHTTPClients.contains(where: { $0.id == id }) else { return }
+        namedHTTPTokens[id] = LocalHTTPMCPServer.generateBearerToken()
+        syncHTTPServerBindings()
+        syncPersistedHTTPBearerToken()
+        httpMCPStatusMessage = "Rotated Bearer token for named HTTP client."
+    }
+
+    func removeNamedHTTPClient(id: UUID) {
+        namedHTTPClients.removeAll { $0.id == id }
+        namedHTTPTokens.removeValue(forKey: id)
+        saveNamedHTTPClients()
+        syncHTTPServerBindings()
+        let account = Self.keychainAccount(for: id)
+        DispatchQueue.global(qos: .userInitiated).async {
+            Self.deleteHTTPBearerTokenFromKeychain(account: account)
+        }
+        httpMCPStatusMessage = "Removed named HTTP client."
+    }
+
+    func bearerToken(forNamedClient id: UUID) -> String? {
+        namedHTTPTokens[id]
+    }
+
+    private func currentAdditionalHTTPBindings() -> [HTTPBearerClientBinding] {
+        namedHTTPClients.compactMap { client in
+            guard let token = namedHTTPTokens[client.id], !token.isEmpty else { return nil }
+            return HTTPBearerClientBinding(token: token, connectionID: client.connectionID, label: client.label)
+        }
+    }
+
+    private func syncHTTPServerBindings() {
+        httpServer?.updateClientBindings(primaryToken: httpBearerToken, additional: currentAdditionalHTTPBindings())
+    }
+
+    private func saveNamedHTTPClients() {
+        if let data = try? JSONEncoder().encode(namedHTTPClients) {
+            UserDefaults.standard.set(data, forKey: Self.httpMCPNamedClientsDefaultsKey)
+        }
+    }
+
+    private nonisolated static func loadNamedHTTPClients() -> [NamedHTTPMCPClient] {
+        guard let data = UserDefaults.standard.data(forKey: httpMCPNamedClientsDefaultsKey),
+              let decoded = try? JSONDecoder().decode([NamedHTTPMCPClient].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private nonisolated static func keychainAccount(for clientID: UUID) -> String {
+        "http-mcp-client.\(clientID.uuidString.lowercased())"
     }
 
     func copyHTTPMCPConfigToClipboard() {
@@ -348,26 +452,36 @@ final class ControlPlaneConnectionManager: ObservableObject {
 
     private func syncPersistedHTTPBearerToken() {
         let token = httpBearerToken
+        let namedPairs: [(String, String)] = namedHTTPClients.compactMap { client in
+            guard let t = namedHTTPTokens[client.id] else { return nil }
+            return (Self.keychainAccount(for: client.id), t)
+        }
         let shouldPersist = persistHTTPBearerToken
         DispatchQueue.global(qos: .userInitiated).async {
             if shouldPersist {
                 Self.saveHTTPBearerTokenToKeychain(token)
+                for (account, namedToken) in namedPairs {
+                    Self.saveHTTPBearerTokenToKeychain(namedToken, account: account)
+                }
             } else {
                 Self.deleteHTTPBearerTokenFromKeychain()
+                for (account, _) in namedPairs {
+                    Self.deleteHTTPBearerTokenFromKeychain(account: account)
+                }
             }
         }
     }
 
-    private nonisolated static func baseHTTPTokenKeychainQuery() -> [String: Any] {
+    private nonisolated static func baseHTTPTokenKeychainQuery(account: String = httpMCPKeychainAccount) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: httpMCPKeychainService,
-            kSecAttrAccount as String: httpMCPKeychainAccount
+            kSecAttrAccount as String: account
         ]
     }
 
-    private nonisolated static func loadPersistedHTTPBearerTokenFromKeychain() -> String? {
-        var query = baseHTTPTokenKeychainQuery()
+    private nonisolated static func loadPersistedHTTPBearerTokenFromKeychain(account: String = httpMCPKeychainAccount) -> String? {
+        var query = baseHTTPTokenKeychainQuery(account: account)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
@@ -376,9 +490,9 @@ final class ControlPlaneConnectionManager: ObservableObject {
         return String(data: data, encoding: .utf8)
     }
 
-    private nonisolated static func saveHTTPBearerTokenToKeychain(_ token: String) {
+    private nonisolated static func saveHTTPBearerTokenToKeychain(_ token: String, account: String = httpMCPKeychainAccount) {
         let data = Data(token.utf8)
-        let query = baseHTTPTokenKeychainQuery()
+        let query = baseHTTPTokenKeychainQuery(account: account)
         let update = [kSecValueData as String: data]
         let updateStatus = SecItemUpdate(query as CFDictionary, update as CFDictionary)
         if updateStatus == errSecItemNotFound {
@@ -389,8 +503,8 @@ final class ControlPlaneConnectionManager: ObservableObject {
         }
     }
 
-    private nonisolated static func deleteHTTPBearerTokenFromKeychain() {
-        _ = SecItemDelete(baseHTTPTokenKeychainQuery() as CFDictionary)
+    private nonisolated static func deleteHTTPBearerTokenFromKeychain(account: String = httpMCPKeychainAccount) {
+        _ = SecItemDelete(baseHTTPTokenKeychainQuery(account: account) as CFDictionary)
     }
 
     // MARK: - OpenAI Secure MCP Tunnel

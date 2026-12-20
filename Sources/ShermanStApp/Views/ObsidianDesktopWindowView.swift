@@ -130,12 +130,14 @@ struct ObsidianDesktopWindowView<Content: View>: View {
         .frame(width: currentFrame.width, height: visibleHeight)
         .background(
             ZStack {
+                Color.black.opacity(0.001)
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(.ultraThinMaterial)
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(ObsidianPalette.canvas.opacity(0.92))
             }
         )
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -300,6 +302,11 @@ struct ObsidianDesktopWindowView<Content: View>: View {
                     }
                 }
         )
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                onFocus()
+            }
+        )
         .onTapGesture(count: 2) {
             guard !window.isLocked else { return }
             onToggleZoom()
@@ -418,6 +425,7 @@ struct ObsidianDesktopWindowView<Content: View>: View {
                 )
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .help(helpText)
     }
 
@@ -449,21 +457,24 @@ struct ObsidianDesktopWindowView<Content: View>: View {
                     Button {
                         onSetOpacity(Double(pct) / 100.0)
                     } label: {
-                        Text("\(pct)%")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(isSelected ? .black : accent)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(isSelected ? accent : accent.opacity(0.14))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .stroke(accent.opacity(0.45), lineWidth: 1)
-                            )
-                    }
-                    .buttonStyle(.plain)
+                            Text("\(pct)%")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .lineLimit(1)
+                                .foregroundStyle(isSelected ? .black : accent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .contentShape(Rectangle())
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(isSelected ? accent : accent.opacity(0.14))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .stroke(accent.opacity(0.45), lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
                 }
             }
         }

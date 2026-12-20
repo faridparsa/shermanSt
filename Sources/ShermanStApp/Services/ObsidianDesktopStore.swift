@@ -60,7 +60,7 @@ enum ShermanAppKind: String, CaseIterable, Identifiable, Codable, Sendable {
         case .approvals: return "Approvals"
         case .accessControl: return "Access Control"
         case .projectsAndFiles: return "Projects & Files"
-        case .vmAndDisplayStudio: return "VM & Display Studio"
+        case .vmAndDisplayStudio: return "VM, SSH & Display Studio"
         case .securityMonitor: return "Security Monitor"
         case .promptTestBench: return "Prompt & Test Bench"
         case .quickSettings: return "Quick Settings"
@@ -121,45 +121,63 @@ enum ShermanAppKind: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var defaultSize: CGSize {
         switch self {
-        case .executionMatrix: return CGSize(width: 340, height: 560)
-        case .liveScreenFeed: return CGSize(width: 640, height: 420)
-        case .structuredTerminal: return CGSize(width: 640, height: 250)
-        case .governanceTelemetry: return CGSize(width: 360, height: 520)
-        case .activityLog: return CGSize(width: 640, height: 440)
-        case .approvals: return CGSize(width: 540, height: 440)
-        case .accessControl: return CGSize(width: 660, height: 480)
-        case .projectsAndFiles: return CGSize(width: 780, height: 520)
-        case .vmAndDisplayStudio: return CGSize(width: 700, height: 480)
-        case .securityMonitor: return CGSize(width: 680, height: 470)
-        case .promptTestBench: return CGSize(width: 680, height: 470)
-        case .quickSettings: return CGSize(width: 500, height: 590)
-        case .atmosphere: return CGSize(width: 560, height: 540)
-        case .documentationHub: return CGSize(width: 860, height: 580)
-        case .settings: return CGSize(width: 980, height: 640)
-        case .runReplay: return CGSize(width: 620, height: 460)
-        case .runInspector: return CGSize(width: 640, height: 480)
-        case .artifactPreview: return CGSize(width: 580, height: 460)
+        case .executionMatrix: return CGSize(width: 380, height: 580)
+        case .liveScreenFeed: return CGSize(width: 680, height: 460)
+        case .structuredTerminal: return CGSize(width: 680, height: 300)
+        case .governanceTelemetry: return CGSize(width: 400, height: 560)
+        case .activityLog: return CGSize(width: 740, height: 480)
+        case .approvals: return CGSize(width: 640, height: 520)
+        case .accessControl: return CGSize(width: 840, height: 580)
+        case .projectsAndFiles: return CGSize(width: 880, height: 580)
+        case .vmAndDisplayStudio: return CGSize(width: 840, height: 580)
+        case .securityMonitor: return CGSize(width: 760, height: 520)
+        case .promptTestBench: return CGSize(width: 760, height: 540)
+        case .quickSettings: return CGSize(width: 560, height: 640)
+        case .atmosphere: return CGSize(width: 620, height: 580)
+        case .documentationHub: return CGSize(width: 920, height: 620)
+        case .settings: return CGSize(width: 1060, height: 700)
+        case .runReplay: return CGSize(width: 720, height: 520)
+        case .runInspector: return CGSize(width: 740, height: 540)
+        case .artifactPreview: return CGSize(width: 660, height: 520)
         }
     }
 
     var minimumSize: CGSize {
         switch self {
-        case .executionMatrix, .governanceTelemetry:
+        case .executionMatrix:
             return CGSize(width: 280, height: 240)
-        case .quickSettings:
-            return CGSize(width: 440, height: 340)
+        case .governanceTelemetry:
+            return CGSize(width: 360, height: 460)
         case .structuredTerminal:
-            return CGSize(width: 360, height: 190)
+            return CGSize(width: 380, height: 190)
+        case .liveScreenFeed:
+            return CGSize(width: 380, height: 260)
+        case .quickSettings:
+            return CGSize(width: 500, height: 520)
         case .atmosphere:
-            return CGSize(width: 440, height: 380)
-        case .liveScreenFeed, .runReplay, .runInspector, .artifactPreview:
-            return CGSize(width: 380, height: 260)
-        case .settings:
-            return CGSize(width: 680, height: 440)
-        case .projectsAndFiles, .documentationHub:
+            return CGSize(width: 520, height: 480)
+        case .artifactPreview:
+            return CGSize(width: 500, height: 380)
+        case .approvals:
+            return CGSize(width: 560, height: 420)
+        case .activityLog, .runReplay:
+            return CGSize(width: 580, height: 360)
+        case .runInspector:
+            return CGSize(width: 600, height: 440)
+        case .securityMonitor:
+            return CGSize(width: 640, height: 420)
+        case .promptTestBench:
+            return CGSize(width: 640, height: 440)
+        case .vmAndDisplayStudio:
+            return CGSize(width: 700, height: 460)
+        case .accessControl:
+            return CGSize(width: 720, height: 460)
+        case .projectsAndFiles:
             return CGSize(width: 540, height: 340)
-        default:
-            return CGSize(width: 380, height: 260)
+        case .documentationHub:
+            return CGSize(width: 740, height: 480)
+        case .settings:
+            return CGSize(width: 880, height: 560)
         }
     }
 }
@@ -343,14 +361,16 @@ enum DesktopSnapEngine {
         in bounds: CGSize
     ) -> SpatialNodeFrame {
         let minSz = kind.minimumSize
-        let safeW = max(minSz.width + 24.0, bounds.width.isFinite ? bounds.width : 1260.0)
-        let safeH = max(minSz.height + 24.0, bounds.height.isFinite ? bounds.height : 740.0)
-        let maxW = max(minSz.width, safeW - 16.0)
-        let maxH = max(minSz.height, safeH - 16.0)
-        let width = min(max(frame.width, minSz.width), maxW)
-        let height = min(max(frame.height, minSz.height), maxH)
-        let x = min(max(frame.x, 8.0), max(8.0, safeW - width - 8.0))
-        let y = min(max(frame.y, 8.0), max(8.0, safeH - height - 8.0))
+        let actualW = bounds.width.isFinite && bounds.width > 120 ? bounds.width : 1260.0
+        let actualH = bounds.height.isFinite && bounds.height > 120 ? bounds.height : 740.0
+        let maxW = max(240.0, actualW - 16.0)
+        let maxH = max(180.0, actualH - 16.0)
+        let effectiveMinW = min(minSz.width, maxW)
+        let effectiveMinH = min(minSz.height, maxH)
+        let width = min(max(frame.width, effectiveMinW), maxW)
+        let height = min(max(frame.height, effectiveMinH), maxH)
+        let x = min(max(frame.x, 8.0), max(8.0, actualW - width - 8.0))
+        let y = min(max(frame.y, 8.0), max(8.0, actualH - height - 8.0))
         return SpatialNodeFrame(x: x, y: y, width: width, height: height)
     }
 
@@ -420,6 +440,7 @@ final class ObsidianDesktopStore: ObservableObject {
     @Published var isMissionControlOpen: Bool = false
     @Published var isAboutPresented: Bool = false
     @Published var requestedSettingsSection: SettingsSection = .desktopAppearance
+    @Published var requestedStudioTab: VMStudioMainTab? = nil
     @Published private(set) var customLayouts: [SavedObsidianDesktopLayout]
     @Published private(set) var activePresetID: String
     @Published private(set) var rememberedFrames: [String: SpatialNodeFrame]
@@ -541,6 +562,11 @@ final class ObsidianDesktopStore: ObservableObject {
     func openSettings(section: SettingsSection) {
         requestedSettingsSection = section
         _ = openOrFocusApp(.settings)
+    }
+
+    func openStudio(tab: VMStudioMainTab) {
+        requestedStudioTab = tab
+        _ = openOrFocusApp(.vmAndDisplayStudio)
     }
 
     @discardableResult

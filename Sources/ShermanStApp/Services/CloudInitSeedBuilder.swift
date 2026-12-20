@@ -94,7 +94,7 @@ enum CloudInitSeedBuilder {
               [Service]
               Type=simple
               ExecStartPre=-/bin/sh -c 'if [ -f /mnt/shermanst-shared/shermanst-guest-agent.py ] && ! cmp -s /mnt/shermanst-shared/shermanst-guest-agent.py /usr/local/bin/shermanst-guest-agent.py; then cp /mnt/shermanst-shared/shermanst-guest-agent.py /usr/local/bin/shermanst-guest-agent.py && chmod 0755 /usr/local/bin/shermanst-guest-agent.py; fi'
-              ExecStart=/usr/bin/python3 /usr/local/bin/shermanst-guest-agent.py --cid 2 --port \(AgentVMVsockFrameCodec.defaultPort)
+              ExecStart=/usr/bin/env python3 /usr/local/bin/shermanst-guest-agent.py --cid 2 --port \(AgentVMVsockFrameCodec.defaultPort)
               Restart=always
               RestartSec=2
 
@@ -104,8 +104,8 @@ enum CloudInitSeedBuilder {
             permissions: '0755'
             content: |
               #!/sbin/openrc-run
-              command="/usr/bin/python3"
-              command_args="/usr/local/bin/shermanst-guest-agent.py --cid 2 --port \(AgentVMVsockFrameCodec.defaultPort)"
+              command="/usr/bin/env"
+              command_args="python3 /usr/local/bin/shermanst-guest-agent.py --cid 2 --port \(AgentVMVsockFrameCodec.defaultPort)"
               command_background="yes"
               pidfile="/run/shermanst-guest-agent.pid"
               depend() {

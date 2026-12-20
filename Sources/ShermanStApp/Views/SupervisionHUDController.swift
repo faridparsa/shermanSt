@@ -6,11 +6,13 @@ import ShermanStCore
 @MainActor
 final class SupervisionHUDController: ObservableObject {
     @Published private(set) var activeSession: SupervisedGUISessionSnapshot?
+    @Published private(set) var activeScopeID: ProfileScopeID? = nil
     @Published private(set) var remainingTimeText: String = "00:00"
     @Published private(set) var lastActionSummary: String = "Supervised GUI session ready"
     @Published private(set) var isPaused: Bool = false
     @Published private(set) var killSwitchSymbol: String = SupervisedGUIPolicyStore.shared.effectiveKillSwitchShortcut.displaySymbol
     @Published private(set) var activeTerminalSession: SupervisedTerminalSessionSnapshot?
+    @Published private(set) var activeTerminalScopeID: ProfileScopeID? = nil
     @Published private(set) var terminalRemainingTimeText: String = "00:00"
     @Published private(set) var isTerminalPaused: Bool = false
 
@@ -88,7 +90,7 @@ final class SupervisionHUDController: ObservableObject {
         SupervisedGUIPolicyStore.shared.effectiveKillSwitchShortcut.matches(event)
     }
 
-    func syncWithAuthority(actionSummary: String? = nil) {
+    func syncWithAuthority(scopeID: ProfileScopeID? = nil, actionSummary: String? = nil) {
         let currentSymbol = SupervisedGUIPolicyStore.shared.effectiveKillSwitchShortcut.displaySymbol
         if killSwitchSymbol != currentSymbol {
             killSwitchSymbol = currentSymbol
@@ -97,7 +99,19 @@ final class SupervisionHUDController: ObservableObject {
             lastActionSummary = actionSummary
         }
         let now = Date()
-        let snapshot = authority.guiSessionSnapshot(now: now)
+        let allGUISessions = authority.activeGUISessionsByScope(now: now)
+        let resolvedGUIScope = scopeID ?? activeScopeID ?? allGUISessions.keys.first
+        let snapshot: SupervisedGUISessionSnapshot?
+        if let resolvedGUIScope, let matched = allGUISessions[resolvedGUIScope] {
+            snapshot = matched
+            activeScopeID = resolvedGUIScope
+        } else if let firstPair = allGUISessions.sorted(by: { $0.key.rawValue < $1.key.rawValue }).first {
+            snapshot = firstPair.value
+            activeScopeID = firstPair.key
+        } else {
+            snapshot = nil
+            activeScopeID = nil
+        }
         if activeSession != snapshot {
             activeSession = snapshot
         }
@@ -106,7 +120,19 @@ final class SupervisionHUDController: ObservableObject {
             isPaused = paused
         }
 
-        let terminalSnapshot = authority.terminalSessionSnapshot(now: now)
+        let allTerminalSessions = authority.activeTerminalSessionsByScope(now: now)
+        let resolvedTermScope = scopeID ?? activeTerminalScopeID ?? allTerminalSessions.keys.first
+        let terminalSnapshot: SupervisedTerminalSessionSnapshot?
+        if let resolvedTermScope, let matched = allTerminalSessions[resolvedTermScope] {
+            terminalSnapshot = matched
+            activeTerminalScopeID = resolvedTermScope
+        } else if let firstPair = allTerminalSessions.sorted(by: { $0.key.rawValue < $1.key.rawValue }).first {
+            terminalSnapshot = firstPair.value
+            activeTerminalScopeID = firstPair.key
+        } else {
+            terminalSnapshot = nil
+            activeTerminalScopeID = nil
+        }
         if activeTerminalSession != terminalSnapshot {
             activeTerminalSession = terminalSnapshot
         }
@@ -143,50 +169,67 @@ final class SupervisionHUDController: ObservableObject {
         }
     }
 
-    func startLocalTerminalSession() {
+    func startLocalTerminalSession(scopeID: ProfileScopeID? = nil) {
+        let targetScope = scopeID ?? activeTerminalScopeID ?? .defaultScope
         let duration = SupervisedGUIPolicyStore.shared.terminalSessionDuration
         let effectiveDuration: SupervisedTerminalSessionDuration = duration.isSessionModeEnabled ? duration : .tenMinutes
         let budget = SupervisedGUIPolicyStore.shared.terminalCommandBudget.limitCount
-        if authority.startLocalTerminalSession(duration: effectiveDuration, commandBudget: budget, now: Date()) != nil {
+        if authority.startLocalTerminalSession(scopeID: targetScope, duration: effectiveDuration, commandBudget: budget, now: Date()) != nil {
+            activeTerminalScopeID = targetScope
             activityLog.record(
                 transport: .localUI,
                 operation: "terminal.session.start",
                 targetSummary: effectiveDuration.displayName,
                 outcome: .succeeded,
-                detail: "User started a \(effectiveDuration.longDisplayName) Supervised Terminal Session."
+                detail: "User started a \(effectiveDuration.longDisplayName) Supervised Terminal Session.",
+                connectionIDRaw: targetScope.connectionID.rawValue,
+                connectionDisplayName: targetScope.connectionID.displayName,
+                targetIDRaw: targetScope.targetID.rawValue,
+                targetDisplayName: targetScope.targetID.displayName
             )
         }
-        syncWithAuthority()
+        syncWithAuthority(scopeID: targetScope)
     }
 
-    func pauseTerminalSession() {
-        if authority.pauseTerminalSession(now: Date()) {
+    func pauseTerminalSession(scopeID: ProfileScopeID? = nil) {
+        let targetScope = scopeID ?? activeTerminalScopeID ?? .defaultScope
+        if authority.pauseTerminalSession(scopeID: targetScope, now: Date()) {
             activityLog.record(
                 transport: .localUI,
                 operation: "terminal.session.pause",
                 targetSummary: "Terminal Session",
                 outcome: .succeeded,
-                detail: "User paused Supervised Terminal Session."
+                detail: "User paused Supervised Terminal Session.",
+                connectionIDRaw: targetScope.connectionID.rawValue,
+                connectionDisplayName: targetScope.connectionID.displayName,
+                targetIDRaw: targetScope.targetID.rawValue,
+                targetDisplayName: targetScope.targetID.displayName
             )
         }
-        syncWithAuthority()
+        syncWithAuthority(scopeID: targetScope)
     }
 
-    func resumeTerminalSession() {
-        if authority.resumeTerminalSession(now: Date()) {
+    func resumeTerminalSession(scopeID: ProfileScopeID? = nil) {
+        let targetScope = scopeID ?? activeTerminalScopeID ?? .defaultScope
+        if authority.resumeTerminalSession(scopeID: targetScope, now: Date()) {
             activityLog.record(
                 transport: .localUI,
                 operation: "terminal.session.resume",
                 targetSummary: "Terminal Session",
                 outcome: .succeeded,
-                detail: "User resumed Supervised Terminal Session."
+                detail: "User resumed Supervised Terminal Session.",
+                connectionIDRaw: targetScope.connectionID.rawValue,
+                connectionDisplayName: targetScope.connectionID.displayName,
+                targetIDRaw: targetScope.targetID.rawValue,
+                targetDisplayName: targetScope.targetID.displayName
             )
         }
-        syncWithAuthority()
+        syncWithAuthority(scopeID: targetScope)
     }
 
-    func stopTerminalSession() {
-        if authority.revokeTerminalSession() {
+    func stopTerminalSession(scopeID: ProfileScopeID? = nil) {
+        let targetScope = scopeID ?? activeTerminalScopeID
+        if authority.revokeTerminalSession(scopeID: targetScope) {
             activityLog.record(
                 transport: .localUI,
                 operation: "terminal.session.stop",
@@ -198,34 +241,45 @@ final class SupervisionHUDController: ObservableObject {
         syncWithAuthority()
     }
 
-    func pauseSession() {
-        if authority.pauseGUISession(now: Date()) {
+    func pauseSession(scopeID: ProfileScopeID? = nil) {
+        let targetScope = scopeID ?? activeScopeID ?? .defaultScope
+        if authority.pauseGUISession(scopeID: targetScope, now: Date()) {
             activityLog.record(
                 transport: .localUI,
                 operation: "gui.session.pause",
                 targetSummary: "Supervision HUD",
                 outcome: .succeeded,
-                detail: "User paused Supervised GUI Session from HUD."
+                detail: "User paused Supervised GUI Session from HUD.",
+                connectionIDRaw: targetScope.connectionID.rawValue,
+                connectionDisplayName: targetScope.connectionID.displayName,
+                targetIDRaw: targetScope.targetID.rawValue,
+                targetDisplayName: targetScope.targetID.displayName
             )
         }
-        syncWithAuthority(actionSummary: "Session paused by user")
+        syncWithAuthority(scopeID: targetScope, actionSummary: "Session paused by user")
     }
 
-    func resumeSession() {
-        if authority.resumeGUISession(now: Date()) {
+    func resumeSession(scopeID: ProfileScopeID? = nil) {
+        let targetScope = scopeID ?? activeScopeID ?? .defaultScope
+        if authority.resumeGUISession(scopeID: targetScope, now: Date()) {
             activityLog.record(
                 transport: .localUI,
                 operation: "gui.session.resume",
                 targetSummary: "Supervision HUD",
                 outcome: .succeeded,
-                detail: "User resumed Supervised GUI Session from HUD."
+                detail: "User resumed Supervised GUI Session from HUD.",
+                connectionIDRaw: targetScope.connectionID.rawValue,
+                connectionDisplayName: targetScope.connectionID.displayName,
+                targetIDRaw: targetScope.targetID.rawValue,
+                targetDisplayName: targetScope.targetID.displayName
             )
         }
-        syncWithAuthority(actionSummary: "Session resumed")
+        syncWithAuthority(scopeID: targetScope, actionSummary: "Session resumed")
     }
 
-    func stopSession() {
-        let revoked = authority.revokeGUISession()
+    func stopSession(scopeID: ProfileScopeID? = nil) {
+        let targetScope = scopeID ?? activeScopeID
+        let revoked = authority.revokeGUISession(scopeID: targetScope)
         if revoked {
             activityLog.record(
                 transport: .localUI,

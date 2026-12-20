@@ -5,6 +5,19 @@ import Darwin
 import Foundation
 import ShermanStCore
 
+private struct ResolvedDispatchScope: Sendable {
+    let connectionID: ConnectionID
+    let targetID: TargetID
+    let scopeID: ProfileScopeID
+    let routing: ConnectionRoutingConfig
+    let profile: ScopedConnectionTargetProfile
+    let targetDisplayName: String
+}
+
+private enum ScopedDispatchContext {
+    @TaskLocal static var current: ResolvedDispatchScope?
+}
+
 enum ToolDispatchContentItem: Sendable {
     case text(String)
     case image(base64Data: String, mimeType: String)
@@ -74,12 +87,37 @@ actor CanonicalToolDispatcher {
     #endif
     private let appAllowlistStore: AppAllowlistStore
     private let guiPolicyStore: SupervisedGUIPolicyStore
+    private let scopedProfileStoreOverride: ScopedProfileStore?
     private var hintedUnlabeledRunIDs: Set<String> = []
     private var lastAgentVMLogicalSize: CGSize = CGSize(width: 1920, height: 1080)
     private var lastRemoteSSHLogicalSize: CGSize = CGSize(width: 1920, height: 1080)
+    private var lastRemoteSSHLogicalSizeByTarget: [TargetID: CGSize] = [:]
     private var lastRemoteCWD: String?
+    private var lastRemoteCWDByTarget: [TargetID: String] = [:]
     private var lastScreenCaptureDimensions: (imageWidth: Int, imageHeight: Int, logicalWidth: Int, logicalHeight: Int, displayGeneration: UInt64)?
+    private var lastScreenCaptureDimensionsByScope: [ProfileScopeID: (imageWidth: Int, imageHeight: Int, logicalWidth: Int, logicalHeight: Int, displayGeneration: UInt64)] = [:]
     private var activeRemoteTerminalOperationID: String?
+    private var activeLocalTerminalProcesses: [String: Process] = [:]
+    private var canceledLocalTerminalOperations: Set<String> = []
+
+    private struct TerminalExecutionResult: Sendable {
+        let exitCode: Int32
+        let stdout: String
+        let stderr: String
+        let truncated: Bool
+        let stdoutTruncated: Bool
+        let stderrTruncated: Bool
+        let totalStdoutBytes: Int
+        let totalStderrBytes: Int
+        let captureLimitBytes: Int
+        let timedOut: Bool
+        let remoteStartedAtMs: Int64?
+        let effectiveWorkingDirectory: String?
+    }
+
+    private static func nowEpochMs() -> Int64 {
+        Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+    }
 
     #if arch(arm64)
     init(
@@ -97,7 +135,8 @@ actor CanonicalToolDispatcher {
         agentVMManager: AgentVMManager? = nil,
         sshConnectionManager: SSHGuestConnectionManager? = nil,
         appAllowlistStore: AppAllowlistStore = .shared,
-        guiPolicyStore: SupervisedGUIPolicyStore = .shared
+        guiPolicyStore: SupervisedGUIPolicyStore = .shared,
+        scopedProfileStore: ScopedProfileStore? = nil
     ) {
         self.authority = authority
         self.mountedVolumeService = mountedVolumeService
@@ -114,6 +153,7 @@ actor CanonicalToolDispatcher {
         self.sshConnectionManager = sshConnectionManager
         self.appAllowlistStore = appAllowlistStore
         self.guiPolicyStore = guiPolicyStore
+        self.scopedProfileStoreOverride = scopedProfileStore
     }
     #else
     init(
@@ -130,7 +170,8 @@ actor CanonicalToolDispatcher {
         taskCompletionMonitor: TaskCompletionMonitor? = nil,
         sshConnectionManager: SSHGuestConnectionManager? = nil,
         appAllowlistStore: AppAllowlistStore = .shared,
-        guiPolicyStore: SupervisedGUIPolicyStore = .shared
+        guiPolicyStore: SupervisedGUIPolicyStore = .shared,
+        scopedProfileStore: ScopedProfileStore? = nil
     ) {
         self.authority = authority
         self.mountedVolumeService = mountedVolumeService
@@ -146,6 +187,7 @@ actor CanonicalToolDispatcher {
         self.sshConnectionManager = sshConnectionManager
         self.appAllowlistStore = appAllowlistStore
         self.guiPolicyStore = guiPolicyStore
+        self.scopedProfileStoreOverride = scopedProfileStore
     }
     #endif
 
@@ -162,7 +204,8 @@ actor CanonicalToolDispatcher {
     /// Parses and dispatches a framed JSON-RPC `tools/call` payload.
     func dispatchRawToolCall(
         _ data: Data,
-        transport: ActivityTransport
+        transport: ActivityTransport,
+        connectionID: ConnectionID? = nil
     ) async -> ToolDispatchResponse {
         guard data.count <= CanonicalMCPRequestAdmission.maximumEnvelopeBytes,
               let decoded = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -181,12 +224,76 @@ actor CanonicalToolDispatcher {
             return .error("Invalid JSON-RPC tools/call envelope.")
         }
 
+        let resolvedConnectionID: ConnectionID = {
+            if let connectionID {
+                return connectionID
+            }
+            switch transport {
+            case .secureTunnel: return .chatGPT(tunnelID: "")
+            case .localMCP: return .httpDefault
+            case .localStdio: return .genericDefault
+            case .localUI: return .genericDefault
+            }
+        }()
+
+        let store = await MainActor.run { scopedProfileStoreOverride ?? ScopedProfileStore.shared }
+        let routing = store.routingConfig(for: resolvedConnectionID)
+        let targetID = routing.activeTargetID
+        let scopeID = ProfileScopeID(connectionID: resolvedConnectionID, targetID: targetID)
+        let profile = store.profile(for: scopeID)
+        let sshProfiles = await MainActor.run { sshConnectionManager?.profiles ?? [] }
+        #if arch(arm64)
+        let agentVMs = await MainActor.run { agentVMManager?.vms ?? [] }
+        #else
+        let agentVMs: [AgentVMManifest] = []
+        #endif
+        let targetDisplayName = await MainActor.run {
+            store.displayName(for: targetID, sshProfiles: sshProfiles, agentVMs: agentVMs)
+        }
+        let resolvedScope = ResolvedDispatchScope(
+            connectionID: resolvedConnectionID,
+            targetID: targetID,
+            scopeID: scopeID,
+            routing: routing,
+            profile: profile,
+            targetDisplayName: targetDisplayName
+        )
+
+        return await ScopedDispatchContext.$current.withValue(resolvedScope) {
+            await dispatchRawToolCallInScope(
+                name: name,
+                arguments: arguments,
+                transport: transport,
+                store: store,
+                scope: resolvedScope
+            )
+        }
+    }
+
+    private func dispatchRawToolCallInScope(
+        name: String,
+        arguments: [String: Any],
+        transport: ActivityTransport,
+        store: ScopedProfileStore,
+        scope: ResolvedDispatchScope
+    ) async -> ToolDispatchResponse {
+        guard scope.routing.enabled else {
+            await record(
+                transport: transport,
+                operation: name,
+                target: scope.targetDisplayName,
+                outcome: .blocked,
+                detail: "Connection '\(scope.connectionID.displayName)' is disabled in Sherman St."
+            )
+            return .error("Connection '\(scope.connectionID.displayName)' is disabled in Sherman St.")
+        }
+
         let operationID = UUID().uuidString.lowercased()
         let startedAt = CFAbsoluteTimeGetCurrent()
         let stepTarget = Self.telemetryTargetSummary(for: name, arguments: arguments)
         let sanitizedArgsJSON = Self.sanitizedArgumentsJSON(for: name, arguments: arguments)
         let transportDisplayLabel = Self.transportDisplayName(transport)
-        let activeMode = guiPolicyStore.executionTargetMode
+        let activeMode = scope.targetID.executionTargetMode
         let preContext = await buildExecutionContextMetadata()
         let telemetry = telemetryModel
         let completionMonitor = taskCompletionMonitor
@@ -200,7 +307,11 @@ actor CanonicalToolDispatcher {
                 mode: activeMode,
                 transportLabel: transportDisplayLabel,
                 requestArgumentsJSON: sanitizedArgsJSON,
-                executionContext: preContext
+                executionContext: preContext,
+                connectionIDRaw: scope.connectionID.rawValue,
+                connectionDisplayName: scope.connectionID.displayName,
+                targetIDRaw: scope.targetID.rawValue,
+                targetDisplayName: scope.targetDisplayName
             )
             return (sid, projectWorkspaceManager?.activeRun?.id)
         }
@@ -227,11 +338,15 @@ actor CanonicalToolDispatcher {
         case "app.open":
             response = await handleAppOpen(operationID: operationID, arguments: arguments, transport: transport)
         case "terminal.run":
-            response = await handleTerminalRun(operationID: operationID, arguments: arguments, transport: transport)
+            response = await handleTerminalRun(operationID: operationID, acceptedAtMs: Int64((Date().timeIntervalSince1970 * 1000.0).rounded()), arguments: arguments, transport: transport)
+        case "terminal.cancel":
+            response = await handleTerminalCancel(operationID: operationID, arguments: arguments, transport: transport)
         case "screen.capture":
             response = await handleScreenCapture(operationID: operationID, stepID: stepID, arguments: arguments, transport: transport)
         case "gui.click":
             response = await handleGUIClick(operationID: operationID, stepID: stepID, arguments: arguments, transport: transport)
+        case "gui.drag":
+            response = await handleGUIDrag(operationID: operationID, stepID: stepID, arguments: arguments, transport: transport)
         case "gui.type":
             response = await handleGUIType(operationID: operationID, arguments: arguments, transport: transport)
         case "gui.hotkey":
@@ -248,13 +363,17 @@ actor CanonicalToolDispatcher {
             response = await handleBridgePullFromTarget(operationID: operationID, arguments: arguments, transport: transport)
         case "session.wait":
             response = await handleSessionWait(arguments: arguments, transport: transport)
+        case "target.list":
+            response = await handleTargetList(store: store, scope: scope, transport: transport)
+        case "target.select":
+            response = await handleTargetSelect(arguments: arguments, store: store, scope: scope, transport: transport)
         default:
             await record(
                 transport: transport,
                 operation: name,
                 target: "-",
                 outcome: .blocked,
-                detail: "Unknown operation rejected by closed v1.1 tool vocabulary."
+                detail: "Unknown operation rejected by closed v1.2 tool vocabulary."
             )
             response = .error("Unknown tool '\(name)'.")
         }
@@ -419,12 +538,19 @@ actor CanonicalToolDispatcher {
             return (arguments["bundle_identifier"] as? String) ?? "-"
         case "terminal.run":
             return String(((arguments["command"] as? String) ?? "").prefix(90))
+        case "terminal.cancel":
+            return (arguments["operation_id"] as? String) ?? "-"
         case "screen.capture":
             let width = (arguments["max_width"] as? Int) ?? 1280
             return "max_width=\(width)"
         case "gui.click", "gui.scroll":
             if let x = arguments["x"], let y = arguments["y"] {
                 return "(\(x), \(y))"
+            }
+            return "-"
+        case "gui.drag":
+            if let sx = arguments["start_x"], let sy = arguments["start_y"], let ex = arguments["end_x"], let ey = arguments["end_y"] {
+                return "(\(sx), \(sy)) -> (\(ex), \(ey))"
             }
             return "-"
         case "gui.type":
@@ -444,6 +570,295 @@ actor CanonicalToolDispatcher {
         }
     }
 
+    private func handleTargetList(
+        store: ScopedProfileStore,
+        scope: ResolvedDispatchScope,
+        transport: ActivityTransport
+    ) async -> ToolDispatchResponse {
+        let routing = scope.routing
+        let allowedTargets: [TargetID] = (routing.mode == .pinned)
+            ? [routing.pinnedTargetID]
+            : routing.allowedTargetIDs
+        let sshProfiles = await MainActor.run { sshConnectionManager?.profiles ?? [] }
+        #if arch(arm64)
+        let agentVMs = await MainActor.run { agentVMManager?.vms ?? [] }
+        let activeVMID = await MainActor.run { agentVMManager?.activeVM?.id }
+        let activeVMReady = await MainActor.run {
+            (agentVMManager?.isVMRunning ?? false) && (agentVMManager?.guestAgentConnected ?? false)
+        }
+        #else
+        let agentVMs: [AgentVMManifest] = []
+        let activeVMID: String? = nil
+        let activeVMReady = false
+        #endif
+        let virtualReady = await MainActor.run { virtualDisplayManager?.isReady ?? false }
+        let topBarProjectSlug = await MainActor.run { projectWorkspaceManager?.activeProject.slug }
+        let mountedVolumes = mountedVolumeService?.activeSnapshots() ?? []
+
+        var entries: [[String: Any]] = []
+        for targetID in allowedTargets {
+            let name = await MainActor.run {
+                store.displayName(for: targetID, sshProfiles: sshProfiles, agentVMs: agentVMs)
+            }
+            let ready: Bool
+            switch targetID.kind {
+            case .localMac:
+                ready = true
+            case .virtualDisplay:
+                ready = virtualReady
+            case .agentVM:
+                ready = (activeVMID == targetID.instanceKey) && activeVMReady
+            case .remoteSSH:
+                ready = await MainActor.run { sshConnectionManager?.isTargetConnected(targetID.instanceKey) ?? false }
+            }
+            let pairScope = ProfileScopeID(connectionID: scope.connectionID, targetID: targetID)
+            let pairProfile = store.profile(for: pairScope)
+
+            var authorizedRoots: [[String: Any]] = []
+            let resolvedProjectSlug: String? = {
+                if let topBarProjectSlug, pairProfile.isProjectAllowed(topBarProjectSlug) {
+                    return topBarProjectSlug
+                }
+                if let activeSlug = pairProfile.activeProjectSlug, pairProfile.isProjectAllowed(activeSlug) {
+                    return activeSlug
+                }
+                return pairProfile.allowedProjectSlugs.first
+            }()
+            if let resolvedProjectSlug {
+                authorizedRoots.append([
+                    "root_id": "project",
+                    "kind": "project",
+                    "label": "Active Project (\(resolvedProjectSlug))",
+                    "access": "read_write",
+                    "active_project_slug": resolvedProjectSlug
+                ])
+                authorizedRoots.append([
+                    "root_id": "workspace",
+                    "kind": "workspace",
+                    "label": "Sherman St Managed Workspace",
+                    "access": "read_write"
+                ])
+            }
+            if targetID.kind == .remoteSSH || (targetID.kind == .agentVM && pairProfile.targetScopedFilesInVM) {
+                authorizedRoots.append([
+                    "root_id": "target",
+                    "kind": "target",
+                    "label": "\(name) Pinned Workspace",
+                    "access": "read_write"
+                ])
+            }
+            let homePath = NSHomeDirectory()
+            if pairProfile.isFolderPermitted(folderPath: homePath, writeAccess: true) {
+                authorizedRoots.append([
+                    "root_id": "home",
+                    "kind": "home",
+                    "label": "Home Folder",
+                    "access": "read_write"
+                ])
+            } else if pairProfile.isFolderPermitted(folderPath: homePath, writeAccess: false) {
+                authorizedRoots.append([
+                    "root_id": "home",
+                    "kind": "home",
+                    "label": "Home Folder",
+                    "access": "read_only"
+                ])
+            }
+            for folder in pairProfile.authorizedFolderRoots() {
+                authorizedRoots.append([
+                    "root_id": folder.rootID,
+                    "kind": "folder",
+                    "label": folder.path,
+                    "access": folder.writeAccess ? "read_write" : "read_only"
+                ])
+            }
+            for volumeID in pairProfile.allowedMountedVolumeIDs {
+                let matchedVol = mountedVolumes.first {
+                    $0.generation.uuidString.caseInsensitiveCompare(volumeID) == .orderedSame ||
+                    ($0.identity.volumeUUID?.caseInsensitiveCompare(volumeID) == .orderedSame)
+                }
+                let volLabel = matchedVol.map { URL(fileURLWithPath: $0.identity.mountPath).lastPathComponent }
+                    ?? "Mounted Volume (\(volumeID.prefix(8)))"
+                authorizedRoots.append([
+                    "root_id": "mounted-volume:\(volumeID.lowercased())",
+                    "kind": "mounted_volume",
+                    "label": volLabel,
+                    "access": "read_write"
+                ])
+            }
+
+            entries.append([
+                "target_id": targetID.rawValue,
+                "kind": targetID.kind.rawValue,
+                "display_name": name,
+                "is_active": targetID == routing.activeTargetID,
+                "ready": ready,
+                "posture": pairProfile.postureSummary,
+                "authorized_roots": authorizedRoots
+            ])
+        }
+
+        let payload: [String: Any] = [
+            "status": "ok",
+            "connection_id": scope.connectionID.rawValue,
+            "connection_name": scope.connectionID.displayName,
+            "routing_mode": routing.mode.protocolLabel,
+            "active_target_id": routing.activeTargetID.rawValue,
+            "targets": entries
+        ]
+        let jsonData = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .prettyPrinted])) ?? Data()
+        await record(
+            transport: transport,
+            operation: "target.list",
+            target: scope.connectionID.displayName,
+            outcome: .succeeded,
+            detail: "Listed \(entries.count) authorized destination(s) (\(routing.mode.protocolLabel))."
+        )
+        return .ok(String(data: jsonData, encoding: .utf8) ?? "{}")
+    }
+
+    private func handleTargetSelect(
+        arguments: [String: Any],
+        store: ScopedProfileStore,
+        scope: ResolvedDispatchScope,
+        transport: ActivityTransport
+    ) async -> ToolDispatchResponse {
+        guard Set(arguments.keys) == Set(["target_id"]),
+              let rawTargetID = boundedString(arguments["target_id"], max: 255),
+              let requestedTarget = TargetID.parse(rawTargetID) else {
+            await record(transport: transport, operation: "target.select", target: "-", outcome: .blocked, detail: "Invalid target_id.")
+            return .error("INVALID_ARGUMENT: target.select requires a valid 'target_id'.")
+        }
+
+        switch store.selectTarget(requestedTarget, for: scope.connectionID) {
+        case .failure(.targetSwitchForbidden):
+            let msg = "\(RemoteTargetErrorCode.targetSwitchForbidden.rawValue): Connection '\(scope.connectionID.displayName)' is pinned to '\(scope.targetDisplayName)' and cannot switch targets."
+            await record(transport: transport, operation: "target.select", target: requestedTarget.rawValue, outcome: .blocked, detail: msg)
+            return .error(msg)
+        case .failure(.targetNotAllowed):
+            let msg = "\(RemoteTargetErrorCode.targetNotAllowed.rawValue): Target '\(requestedTarget.rawValue)' is not allowed for '\(scope.connectionID.displayName)'."
+            await record(transport: transport, operation: "target.select", target: requestedTarget.rawValue, outcome: .blocked, detail: msg)
+            return .error(msg)
+        case .failure(let err):
+            let msg = "\(err.rawValue): Unable to select target '\(requestedTarget.rawValue)'."
+            await record(transport: transport, operation: "target.select", target: requestedTarget.rawValue, outcome: .blocked, detail: msg)
+            return .error(msg)
+        case .success(let selectedTarget):
+            var targetReady = true
+            var connectNote: String? = nil
+            if selectedTarget.kind == .remoteSSH {
+                let alreadyConnected = await MainActor.run {
+                    sshConnectionManager?.isTargetConnected(selectedTarget.instanceKey) ?? false
+                }
+                if !alreadyConnected, let sshMgr = sshConnectionManager {
+                    do {
+                        _ = try await sshMgr.ensureConnected(targetID: selectedTarget.instanceKey)
+                        targetReady = true
+                    } catch {
+                        targetReady = false
+                        connectNote = error.localizedDescription
+                    }
+                }
+            } else if selectedTarget.kind == .virtualDisplay {
+                targetReady = await MainActor.run { virtualDisplayManager?.isReady ?? false }
+            } else if selectedTarget.kind == .agentVM {
+                #if arch(arm64)
+                targetReady = await MainActor.run {
+                    agentVMManager?.activeVM?.id == selectedTarget.instanceKey && (agentVMManager?.isVMRunning ?? false)
+                }
+                #else
+                targetReady = false
+                #endif
+            }
+
+            let sshProfiles = await MainActor.run { sshConnectionManager?.profiles ?? [] }
+            #if arch(arm64)
+            let agentVMs = await MainActor.run { agentVMManager?.vms ?? [] }
+            #else
+            let agentVMs: [AgentVMManifest] = []
+            #endif
+            let newName = await MainActor.run {
+                store.displayName(for: selectedTarget, sshProfiles: sshProfiles, agentVMs: agentVMs)
+            }
+            let newScope = ProfileScopeID(connectionID: scope.connectionID, targetID: selectedTarget)
+            let newProfile = store.profile(for: newScope)
+            // Also refresh task-local context metadata cleanly by constructing updated context below
+            var payload: [String: Any] = [
+                "status": "ok",
+                "connection_id": scope.connectionID.rawValue,
+                "active_target_id": selectedTarget.rawValue,
+                "display_name": newName,
+                "profile_scope_id": newScope.rawValue,
+                "posture": newProfile.postureSummary,
+                "ready": targetReady
+            ]
+            if let connectNote {
+                payload["connection_note"] = connectNote
+            }
+            await record(
+                transport: transport,
+                operation: "target.select",
+                target: selectedTarget.rawValue,
+                outcome: .succeeded,
+                detail: "Switched active target for '\(scope.connectionID.displayName)' to '\(newName)'."
+            )
+            let jsonData = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .prettyPrinted])) ?? Data()
+            return .ok(String(data: jsonData, encoding: .utf8) ?? "{}")
+        }
+    }
+
+    private func enforceScopedFileAccess(
+        rootID: String,
+        path: String,
+        writeAccess: Bool,
+        operation: String,
+        transport: ActivityTransport
+    ) async -> String? {
+        guard let scope = ScopedDispatchContext.current else { return nil }
+        let profile = scope.profile
+
+        if let matchedPattern = profile.isPathDenied(path) {
+            await record(transport: transport, operation: operation, target: "\(rootID):/\(path)", outcome: .blocked, detail: "Path matched denied pattern '\(matchedPattern)'.")
+            return "Access denied: path '\(path)' matches denied pattern '\(matchedPattern)' for \(scope.connectionID.displayName) → \(scope.targetDisplayName)."
+        }
+
+        if rootID == "home" {
+            let targetUsesRemoteHome = (scope.targetID.kind == .remoteSSH) || (scope.targetID.kind == .agentVM && profile.targetScopedFilesInVM)
+            if targetUsesRemoteHome {
+                let allowsRemoteRead = !profile.readOnlyFolders.isEmpty
+                    || !profile.readWriteFolders.isEmpty
+                    || profile.presetOrigin != ProfileStarterPreset.strictDefault.rawValue
+                let allowsRemoteWrite = !profile.readWriteFolders.isEmpty
+                    || profile.presetOrigin == ProfileStarterPreset.workspaceTerminal.rawValue
+                    || profile.presetOrigin == ProfileStarterPreset.fullSupervisedDesktop.rawValue
+                let permitted = writeAccess ? allowsRemoteWrite : allowsRemoteRead
+                if !permitted {
+                    await record(transport: transport, operation: operation, target: "\(rootID):/\(path)", outcome: .denied, detail: "Folder not granted in pair profile (\(scope.scopeID.rawValue)).")
+                    return "Access denied: '\(rootID):/\(path)' is not permitted for \(writeAccess ? "write" : "read") in \(scope.connectionID.displayName) → \(scope.targetDisplayName). Grant folder access in Sherman St Settings."
+                }
+            } else {
+                let homePath = NSHomeDirectory()
+                let candidatePath: String = (path == ".")
+                    ? homePath
+                    : URL(fileURLWithPath: homePath, isDirectory: true).appendingPathComponent(path).standardizedFileURL.path
+                if let matchedPattern = profile.isPathDenied(candidatePath) {
+                    await record(transport: transport, operation: operation, target: "\(rootID):/\(path)", outcome: .blocked, detail: "Path matched denied pattern '\(matchedPattern)'.")
+                    return "Access denied: path '\(path)' matches denied pattern '\(matchedPattern)' for \(scope.connectionID.displayName) → \(scope.targetDisplayName)."
+                }
+                if !profile.isFolderPermitted(folderPath: candidatePath, writeAccess: writeAccess) {
+                    await record(transport: transport, operation: operation, target: "\(rootID):/\(path)", outcome: .denied, detail: "Folder not granted in pair profile (\(scope.scopeID.rawValue)).")
+                    return "Access denied: '\(rootID):/\(path)' is not permitted for \(writeAccess ? "write" : "read") in \(scope.connectionID.displayName) → \(scope.targetDisplayName). Grant folder access in Sherman St Settings."
+                }
+            }
+        } else if rootID.hasPrefix("mounted-volume:") {
+            let uuid = String(rootID.dropFirst("mounted-volume:".count))
+            if !profile.isMountedVolumeAllowed(uuid) {
+                await record(transport: transport, operation: operation, target: "\(rootID):/\(path)", outcome: .denied, detail: "Mounted volume '\(uuid)' not allowed in pair profile (\(scope.scopeID.rawValue)).")
+                return "Access denied: mounted volume '\(uuid)' is not enabled for \(scope.connectionID.displayName) → \(scope.targetDisplayName). Enable it in Sherman St Access."
+            }
+        }
+        return nil
+    }
+
     // MARK: - file.list
 
     private func handleFileList(
@@ -456,12 +871,21 @@ actor CanonicalToolDispatcher {
             await record(transport: transport, operation: "file.list", target: "-", outcome: .blocked, detail: "Invalid root_id or relative path.")
             return .error("Invalid file.list arguments: root_id must be 'home', 'workspace', 'project', or 'mounted-volume:<uuid>' and path must be a relative path without '..'.")
         }
+        if rootID == "project" && projectWorkspaceManager != nil {
+            if let blocked = await enforceScopedFileAccess(rootID: rootID, path: path, writeAccess: false, operation: "file.list", transport: transport) {
+                return .error(blocked)
+            }
+            return await handleWorkspaceFileList(rootID: rootID, path: path, transport: transport)
+        }
         let fileListRouting = await evaluateRouting(for: .fileList)
         switch fileListRouting {
         case let .failClosed(reason):
             await record(transport: transport, operation: "file.list", target: "\(rootID):/\(path)", outcome: .blocked, detail: reason)
             return .error(reason)
         case .dispatchToRemoteSSH, .dispatchToGuestVM:
+            if let blocked = await enforceScopedFileAccess(rootID: rootID, path: path, writeAccess: false, operation: "file.list", transport: transport) {
+                return .error(blocked)
+            }
             return await handleRemoteTargetFileList(
                 operationID: operationID,
                 rootID: rootID,
@@ -470,7 +894,12 @@ actor CanonicalToolDispatcher {
                 transport: transport
             )
         case .executeOnHost, .dispatchToVirtualDisplay:
-            break
+            if let blocked = await enforceScopedFileAccess(rootID: rootID, path: path, writeAccess: false, operation: "file.list", transport: transport) {
+                return .error(blocked)
+            }
+        }
+        if ScopedConnectionTargetProfile.isValidFolderRootID(rootID) {
+            return await handleGrantedFolderList(rootID: rootID, path: path, transport: transport)
         }
         if rootID == "workspace" || rootID == "project" {
             return await handleWorkspaceFileList(rootID: rootID, path: path, transport: transport)
@@ -543,12 +972,21 @@ actor CanonicalToolDispatcher {
             await record(transport: transport, operation: "file.read", target: "-", outcome: .blocked, detail: "Invalid root_id or relative file path.")
             return .error("Invalid file.read arguments.")
         }
+        if rootID == "project" && projectWorkspaceManager != nil {
+            if let blocked = await enforceScopedFileAccess(rootID: rootID, path: path, writeAccess: false, operation: "file.read", transport: transport) {
+                return .error(blocked)
+            }
+            return await handleWorkspaceFileRead(operationID: operationID, rootID: rootID, path: path, transport: transport)
+        }
         let fileReadRouting = await evaluateRouting(for: .fileRead)
         switch fileReadRouting {
         case let .failClosed(reason):
             await record(transport: transport, operation: "file.read", target: "\(rootID):/\(path)", outcome: .blocked, detail: reason)
             return .error(reason)
         case .dispatchToRemoteSSH, .dispatchToGuestVM:
+            if let blocked = await enforceScopedFileAccess(rootID: rootID, path: path, writeAccess: false, operation: "file.read", transport: transport) {
+                return .error(blocked)
+            }
             return await handleRemoteTargetFileRead(
                 operationID: operationID,
                 rootID: rootID,
@@ -557,7 +995,12 @@ actor CanonicalToolDispatcher {
                 transport: transport
             )
         case .executeOnHost, .dispatchToVirtualDisplay:
-            break
+            if let blocked = await enforceScopedFileAccess(rootID: rootID, path: path, writeAccess: false, operation: "file.read", transport: transport) {
+                return .error(blocked)
+            }
+        }
+        if ScopedConnectionTargetProfile.isValidFolderRootID(rootID) {
+            return await handleGrantedFolderRead(operationID: operationID, rootID: rootID, path: path, transport: transport)
         }
         if rootID == "workspace" || rootID == "project" {
             return await handleWorkspaceFileRead(operationID: operationID, rootID: rootID, path: path, transport: transport)
@@ -635,12 +1078,21 @@ actor CanonicalToolDispatcher {
             await record(transport: transport, operation: "file.write", target: "\(rootID):/\(path)", outcome: .blocked, detail: "Content exceeds 1 MiB write limit.")
             return .error("Content exceeds the 1 MiB v1.0 file.write limit.")
         }
+        if rootID == "project" && projectWorkspaceManager != nil {
+            if let blocked = await enforceScopedFileAccess(rootID: rootID, path: path, writeAccess: true, operation: "file.write", transport: transport) {
+                return .error(blocked)
+            }
+            return await handleWorkspaceFileWrite(rootID: rootID, path: path, bytes: bytes, transport: transport)
+        }
         let fileWriteRouting = await evaluateRouting(for: .fileWrite)
         switch fileWriteRouting {
         case let .failClosed(reason):
             await record(transport: transport, operation: "file.write", target: "\(rootID):/\(path)", outcome: .blocked, detail: reason)
             return .error(reason)
         case .dispatchToRemoteSSH, .dispatchToGuestVM:
+            if let blocked = await enforceScopedFileAccess(rootID: rootID, path: path, writeAccess: true, operation: "file.write", transport: transport) {
+                return .error(blocked)
+            }
             return await handleRemoteTargetFileWrite(
                 operationID: operationID,
                 rootID: rootID,
@@ -651,7 +1103,12 @@ actor CanonicalToolDispatcher {
                 transport: transport
             )
         case .executeOnHost, .dispatchToVirtualDisplay:
-            break
+            if let blocked = await enforceScopedFileAccess(rootID: rootID, path: path, writeAccess: true, operation: "file.write", transport: transport) {
+                return .error(blocked)
+            }
+        }
+        if ScopedConnectionTargetProfile.isValidFolderRootID(rootID) {
+            return await handleGrantedFolderWrite(rootID: rootID, path: path, bytes: bytes, transport: transport)
         }
         if rootID == "workspace" || rootID == "project" {
             return await handleWorkspaceFileWrite(rootID: rootID, path: path, bytes: bytes, transport: transport)
@@ -742,12 +1199,21 @@ actor CanonicalToolDispatcher {
             await record(transport: transport, operation: "file.move_to_trash", target: "-", outcome: .blocked, detail: "Invalid file.move_to_trash arguments.")
             return .error("Invalid file.move_to_trash arguments.")
         }
+        if rootID == "project" && projectWorkspaceManager != nil {
+            if let blocked = await enforceScopedFileAccess(rootID: rootID, path: path, writeAccess: true, operation: "file.move_to_trash", transport: transport) {
+                return .error(blocked)
+            }
+            return await handleWorkspaceMoveToTrash(rootID: rootID, path: path, transport: transport)
+        }
         let trashRouting = await evaluateRouting(for: .fileMoveToTrash)
         switch trashRouting {
         case let .failClosed(reason):
             await record(transport: transport, operation: "file.move_to_trash", target: "\(rootID):/\(path)", outcome: .blocked, detail: reason)
             return .error(reason)
         case .dispatchToRemoteSSH, .dispatchToGuestVM:
+            if let blocked = await enforceScopedFileAccess(rootID: rootID, path: path, writeAccess: true, operation: "file.move_to_trash", transport: transport) {
+                return .error(blocked)
+            }
             return await handleRemoteTargetMoveToTrash(
                 operationID: operationID,
                 rootID: rootID,
@@ -756,7 +1222,12 @@ actor CanonicalToolDispatcher {
                 transport: transport
             )
         case .executeOnHost, .dispatchToVirtualDisplay:
-            break
+            if let blocked = await enforceScopedFileAccess(rootID: rootID, path: path, writeAccess: true, operation: "file.move_to_trash", transport: transport) {
+                return .error(blocked)
+            }
+        }
+        if ScopedConnectionTargetProfile.isValidFolderRootID(rootID) {
+            return await handleGrantedFolderMoveToTrash(rootID: rootID, path: path, transport: transport)
         }
         if rootID == "workspace" || rootID == "project" {
             return await handleWorkspaceMoveToTrash(rootID: rootID, path: path, transport: transport)
@@ -856,6 +1327,169 @@ actor CanonicalToolDispatcher {
         }
     }
 
+    // MARK: - Granted External Folders (`folder:<id>`)
+
+    private struct ResolvedGrantedFolderTarget {
+        let rootURL: URL
+        let store: ProjectWorkspaceStore
+        let relativePath: String
+        let components: [String]
+        let writeAccess: Bool
+    }
+
+    private enum GrantedFolderTargetResolution {
+        case resolved(ResolvedGrantedFolderTarget)
+        case invalid(String)
+    }
+
+    private func resolveGrantedFolderTarget(
+        rootID: String,
+        path: String,
+        writeAccess: Bool,
+        allowRootDot: Bool,
+        operation: String,
+        transport: ActivityTransport
+    ) async -> GrantedFolderTargetResolution {
+        guard let scope = ScopedDispatchContext.current else {
+            return .invalid("ACCESS_DENIED: '\(rootID)' requires an active (Connection, Target) profile.")
+        }
+        guard let grant = scope.profile.resolvedFolderGrant(for: rootID) else {
+            let msg = "ACCESS_DENIED: Folder root '\(rootID)' is not granted for \(scope.connectionID.shortDisplayName) → \(scope.targetDisplayName)."
+            await record(transport: transport, operation: operation, target: "\(rootID):/\(path)", outcome: .denied, detail: msg)
+            return .invalid(msg)
+        }
+        if writeAccess && !grant.writeAccess {
+            let msg = "READ_ONLY_FOLDER: Folder root '\(rootID)' is granted read-only for \(scope.connectionID.shortDisplayName) → \(scope.targetDisplayName)."
+            await record(transport: transport, operation: operation, target: "\(rootID):/\(path)", outcome: .denied, detail: msg)
+            return .invalid(msg)
+        }
+        guard let components = ProjectWorkspaceSecurity.validatedRelativeComponents(path) else {
+            let msg = "Invalid relative path '\(path)' for '\(rootID)' (no leading '/', '..', '\\\\', or null bytes)."
+            await record(transport: transport, operation: operation, target: "\(rootID):/\(path)", outcome: .blocked, detail: msg)
+            return .invalid(msg)
+        }
+        if !allowRootDot && components.isEmpty {
+            let msg = "A relative file path within '\(rootID)' is required."
+            await record(transport: transport, operation: operation, target: "\(rootID):/\(path)", outcome: .blocked, detail: msg)
+            return .invalid(msg)
+        }
+
+        let grantRootURL = URL(fileURLWithPath: grant.path, isDirectory: true).standardizedFileURL
+        let candidateURL = components.reduce(grantRootURL) { $0.appendingPathComponent($1, isDirectory: false) }.standardizedFileURL
+        if let denied = scope.profile.isPathDenied(candidateURL.path) {
+            let msg = "Access denied: path '\(path)' matches denied pattern '\(denied)'."
+            await record(transport: transport, operation: operation, target: "\(rootID):/\(path)", outcome: .blocked, detail: msg)
+            return .invalid(msg)
+        }
+
+        // Canonicalize via realpath + O_NOFOLLOW ReadOnlyDescriptorRoot before constructing store.
+        var resolvedBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        guard grantRootURL.path.withCString({ realpath($0, &resolvedBuf) }) != nil else {
+            return .invalid("Granted folder '\(rootID)' is unavailable on disk.")
+        }
+        let canonicalPath = String(decoding: resolvedBuf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        guard (try? ReadOnlyDescriptorRoot.openRoot(at: canonicalPath)) != nil else {
+            return .invalid("Granted folder '\(rootID)' could not be pinned via O_NOFOLLOW.")
+        }
+
+        return .resolved(ResolvedGrantedFolderTarget(
+            rootURL: URL(fileURLWithPath: canonicalPath, isDirectory: true),
+            store: ProjectWorkspaceStore(),
+            relativePath: components.isEmpty ? "." : components.joined(separator: "/"),
+            components: components,
+            writeAccess: grant.writeAccess
+        ))
+    }
+
+    private func handleGrantedFolderList(rootID: String, path: String, transport: ActivityTransport) async -> ToolDispatchResponse {
+        let target: ResolvedGrantedFolderTarget
+        switch await resolveGrantedFolderTarget(rootID: rootID, path: path, writeAccess: false, allowRootDot: true, operation: "file.list", transport: transport) {
+        case .invalid(let err): return .error(err)
+        case .resolved(let resolved): target = resolved
+        }
+        do {
+            let entries = try target.store.listDirectory(rootURL: target.rootURL, relativePath: target.relativePath)
+            let jsonEntries: [[String: Any]] = entries.map { entry in
+                ["name": entry.name, "kind": entry.kind.rawValue, "size_bytes": entry.sizeBytes]
+            }
+            let payload: [String: Any] = [
+                "root_id": rootID,
+                "access": target.writeAccess ? "read_write" : "read_only",
+                "path": path,
+                "entry_count": entries.count,
+                "entries": jsonEntries
+            ]
+            let jsonData = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .prettyPrinted])) ?? Data()
+            await record(transport: transport, operation: "file.list", target: "\(rootID):/\(path)", outcome: .succeeded, detail: "Listed \(entries.count) granted folder entries (O_NOFOLLOW).")
+            return .ok(String(data: jsonData, encoding: .utf8) ?? "{}")
+        } catch {
+            await record(transport: transport, operation: "file.list", target: "\(rootID):/\(path)", outcome: .failed, detail: "Granted folder listing failed.")
+            return .error("Failed to list '\(path)' in '\(rootID)': \(error)")
+        }
+    }
+
+    private func handleGrantedFolderRead(operationID: String, rootID: String, path: String, transport: ActivityTransport) async -> ToolDispatchResponse {
+        let target: ResolvedGrantedFolderTarget
+        switch await resolveGrantedFolderTarget(rootID: rootID, path: path, writeAccess: false, allowRootDot: false, operation: "file.read", transport: transport) {
+        case .invalid(let err): return .error(err)
+        case .resolved(let resolved): target = resolved
+        }
+        let data: Data
+        do {
+            data = try target.store.readFile(rootURL: target.rootURL, relativePath: target.relativePath, maxBytes: Self.maximumReadBytes)
+        } catch {
+            await record(transport: transport, operation: "file.read", target: "\(rootID):/\(path)", outcome: .failed, detail: "Granted folder O_NOFOLLOW read failed.")
+            return .error("Unable to open regular file '\(path)' safely in '\(rootID)'.")
+        }
+        let authResult = await authorizeSensitiveReadIfNeeded(
+            data: data,
+            components: target.components,
+            canonicalRootID: rootID,
+            rootID: rootID,
+            path: path,
+            operationID: operationID,
+            transport: transport
+        )
+        if let denialError = authResult.error {
+            return .error(denialError)
+        }
+        let textOutput = String(data: data, encoding: .utf8) ?? ("[binary file: \(data.count) bytes, base64]\n" + data.base64EncodedString())
+        await record(transport: transport, operation: "file.read", target: "\(rootID):/\(path)", outcome: .succeeded, detail: "Read \(data.count) bytes from granted folder via O_NOFOLLOW.")
+        return .ok(textOutput)
+    }
+
+    private func handleGrantedFolderWrite(rootID: String, path: String, bytes: Data, transport: ActivityTransport) async -> ToolDispatchResponse {
+        let target: ResolvedGrantedFolderTarget
+        switch await resolveGrantedFolderTarget(rootID: rootID, path: path, writeAccess: true, allowRootDot: false, operation: "file.write", transport: transport) {
+        case .invalid(let err): return .error(err)
+        case .resolved(let resolved): target = resolved
+        }
+        do {
+            try target.store.writeFileAtomic(rootURL: target.rootURL, relativePath: target.relativePath, data: bytes, ensureDirectories: true)
+            await record(transport: transport, operation: "file.write", target: "\(rootID):/\(path)", outcome: .succeeded, detail: "Atomically wrote \(bytes.count) bytes in granted folder via O_NOFOLLOW.")
+            return .ok("Wrote \(bytes.count) bytes to \(rootID):/\(path).")
+        } catch {
+            await record(transport: transport, operation: "file.write", target: "\(rootID):/\(path)", outcome: .blocked, detail: "Granted folder atomic write failed: \(error).")
+            return .error("Failed to write '\(path)' in '\(rootID)': \(error)")
+        }
+    }
+
+    private func handleGrantedFolderMoveToTrash(rootID: String, path: String, transport: ActivityTransport) async -> ToolDispatchResponse {
+        let target: ResolvedGrantedFolderTarget
+        switch await resolveGrantedFolderTarget(rootID: rootID, path: path, writeAccess: true, allowRootDot: false, operation: "file.move_to_trash", transport: transport) {
+        case .invalid(let err): return .error(err)
+        case .resolved(let resolved): target = resolved
+        }
+        do {
+            try target.store.moveToTrash(rootURL: target.rootURL, relativePath: target.relativePath)
+            await record(transport: transport, operation: "file.move_to_trash", target: "\(rootID):/\(path)", outcome: .succeeded, detail: "Moved granted folder item to macOS Trash (recoverable).")
+            return .ok("Moved '\(path)' in '\(rootID)' to macOS Trash.")
+        } catch {
+            await record(transport: transport, operation: "file.move_to_trash", target: "\(rootID):/\(path)", outcome: .failed, detail: "Granted folder Trash operation failed.")
+            return .error("Failed to move '\(path)' in '\(rootID)' to Trash: \(error)")
+        }
+    }
+
     // MARK: - Sherman St Projects & Managed Workspace Helpers
 
     private struct ResolvedWorkspaceTarget {
@@ -864,6 +1498,7 @@ actor CanonicalToolDispatcher {
         let store: ProjectWorkspaceStore
         let scopedRelativePath: String
         let components: [String]
+        let resolvedProjectSlug: String?
     }
 
     private enum WorkspaceTargetResolution {
@@ -891,12 +1526,26 @@ actor CanonicalToolDispatcher {
         guard snapshot.0 else {
             return .invalid("Workspace volume '\(snapshot.1)' is unmounted. Connect the drive or select another Workspace Root.")
         }
+        let targetSlug: String
+        if let scope = ScopedDispatchContext.current {
+            if scope.profile.isProjectAllowed(snapshot.3) {
+                targetSlug = snapshot.3
+            } else if let explicitActive = scope.profile.activeProjectSlug, scope.profile.isProjectAllowed(explicitActive) {
+                targetSlug = explicitActive
+            } else if let firstAllowed = scope.profile.allowedProjectSlugs.first {
+                targetSlug = firstAllowed
+            } else {
+                return .invalid("Access denied: no project grant enabled for \(scope.connectionID.shortDisplayName) → \(scope.targetDisplayName). Grant a project in Sherman St Access.")
+            }
+        } else {
+            targetSlug = snapshot.3
+        }
         let scopedRelativePath: String
         if rootID == "project" {
             if components.isEmpty {
-                scopedRelativePath = "projects/\(snapshot.3)"
+                scopedRelativePath = "projects/\(targetSlug)"
             } else {
-                scopedRelativePath = "projects/\(snapshot.3)/" + components.joined(separator: "/")
+                scopedRelativePath = "projects/\(targetSlug)/" + components.joined(separator: "/")
             }
         } else {
             scopedRelativePath = components.isEmpty ? "." : components.joined(separator: "/")
@@ -906,7 +1555,8 @@ actor CanonicalToolDispatcher {
             rootURL: snapshot.2,
             store: snapshot.4,
             scopedRelativePath: scopedRelativePath,
-            components: components
+            components: components,
+            resolvedProjectSlug: rootID == "project" ? targetSlug : nil
         ))
     }
 
@@ -942,13 +1592,31 @@ actor CanonicalToolDispatcher {
         let now = Date()
         let canonicalTarget = ScopedLocation(rootIdentifier: canonicalRootID, pathComponents: components)
         let logicalTarget = ScopedLocation(rootIdentifier: rootID, pathComponents: components)
-        let matchingGrants = authority.localGrantRecords().filter { record in
-            !record.grant.revoked &&
-                record.grant.origin == .localControlPanel &&
-                record.grant.category == category &&
-                record.grant.createdAt <= now &&
-                record.grant.expiresAt > now &&
-                (record.grant.folder.contains(canonicalTarget) || record.grant.folder.contains(logicalTarget))
+        let matchingGrants: [SensitiveGrantRecord]
+        if let scope = ScopedDispatchContext.current {
+            var scopedMatches: [SensitiveGrantRecord] = []
+            for item in scope.profile.sensitiveDataGrants {
+                let grant = item.toSensitiveDataGrant()
+                guard !grant.revoked,
+                      grant.origin == .localControlPanel,
+                      grant.category == category,
+                      grant.createdAt <= now,
+                      grant.expiresAt > now,
+                      grant.folder.contains(canonicalTarget) || grant.folder.contains(logicalTarget) else {
+                    continue
+                }
+                scopedMatches.append(SensitiveGrantRecord(id: UUID().uuidString.lowercased(), grant: grant))
+            }
+            matchingGrants = scopedMatches
+        } else {
+            matchingGrants = authority.localGrantRecords().filter { record in
+                !record.grant.revoked &&
+                    record.grant.origin == .localControlPanel &&
+                    record.grant.category == category &&
+                    record.grant.createdAt <= now &&
+                    record.grant.expiresAt > now &&
+                    (record.grant.folder.contains(canonicalTarget) || record.grant.folder.contains(logicalTarget))
+            }
         }
         guard let grantRecord = matchingGrants.first else {
             await record(
@@ -1015,12 +1683,15 @@ actor CanonicalToolDispatcher {
                     "size_bytes": entry.sizeBytes
                 ]
             }
-            let payload: [String: Any] = [
+            var payload: [String: Any] = [
                 "root_id": rootID,
                 "path": path,
                 "entry_count": entries.count,
                 "entries": jsonEntries
             ]
+            if let slug = target.resolvedProjectSlug {
+                payload["project_slug"] = slug
+            }
             let jsonData = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .prettyPrinted])) ?? Data()
             let text = String(data: jsonData, encoding: .utf8) ?? "{}"
             await record(
@@ -1092,6 +1763,18 @@ actor CanonicalToolDispatcher {
             outcome: .succeeded,
             detail: "Read \(data.count) bytes from managed workspace via O_NOFOLLOW."
         )
+        if let slug = target.resolvedProjectSlug {
+            let metaPayload: [String: Any] = [
+                "root_id": rootID,
+                "project_slug": slug,
+                "path": path,
+                "byte_count": data.count
+            ]
+            if let metaData = try? JSONSerialization.data(withJSONObject: metaPayload, options: [.sortedKeys]),
+               let metaText = String(data: metaData, encoding: .utf8) {
+                return .ok(content: [.text(textOutput), .text(metaText)])
+            }
+        }
         return .ok(textOutput)
     }
 
@@ -1149,6 +1832,19 @@ actor CanonicalToolDispatcher {
                 outcome: .succeeded,
                 detail: "Atomically wrote \(bytes.count) bytes in managed workspace via O_NOFOLLOW."
             )
+            if let slug = target.resolvedProjectSlug {
+                let writePayload: [String: Any] = [
+                    "status": "ok",
+                    "root_id": rootID,
+                    "project_slug": slug,
+                    "path": effectiveDisplayPath,
+                    "bytes_written": bytes.count
+                ]
+                if let jsonData = try? JSONSerialization.data(withJSONObject: writePayload, options: [.sortedKeys, .prettyPrinted]),
+                   let jsonText = String(data: jsonData, encoding: .utf8) {
+                    return .ok(jsonText)
+                }
+            }
             return .ok("Wrote \(bytes.count) bytes to \(rootID):/\(effectiveDisplayPath).")
         } catch {
             await record(transport: transport, operation: "file.write", target: "\(rootID):/\(effectiveDisplayPath)", outcome: .blocked, detail: "Managed workspace atomic write failed: \(error).")
@@ -1202,6 +1898,18 @@ actor CanonicalToolDispatcher {
         }
 
         let routing = await evaluateRouting(for: .appOpen)
+        let scope = ScopedDispatchContext.current
+        func isScopedAppAllowed(_ identifier: String) -> Bool {
+            if let scope {
+                return scope.profile.isAppAllowed(identifier: identifier, name: nil)
+            }
+            return appAllowlistStore.isAllowed(bundleIdentifier: identifier)
+        }
+        func appRuleForScope(_ identifier: String) -> ScopedAppRule? {
+            scope?.profile.appRule(for: identifier, name: nil)
+        }
+        let scopeLabel = scope.map { "\($0.connectionID.displayName) → \($0.targetDisplayName)" } ?? "Sherman St"
+
         let targetIsVirtualDisplay: Bool
         switch routing {
         case let .failClosed(reason):
@@ -1213,19 +1921,28 @@ actor CanonicalToolDispatcher {
                 await record(transport: transport, operation: "app.open", target: bundleID, outcome: .blocked, detail: "Invalid remote application identifier.")
                 return .error("Invalid app.open arguments: application identifier must contain only letters, digits, '.', '_', '+', or '-'.")
             }
-            if AppAllowlistStore.isValidBundleIdentifier(bundleID) && !appAllowlistStore.isAllowed(bundleIdentifier: bundleID) {
-                await record(transport: transport, operation: "app.open", target: bundleID, outcome: .blocked, detail: "Application is not on the configured local allowlist.")
-                return .error("Application '\(bundleID)' is not allowlisted. Manage allowed apps in Sherman St → Access Control.")
+            guard isScopedAppAllowed(bundleID) else {
+                await record(transport: transport, operation: "app.open", target: bundleID, outcome: .blocked, detail: "Application is not allowlisted for \(scopeLabel).")
+                return .error("Application '\(bundleID)' is not allowlisted for \(scopeLabel). Manage allowed apps in Sherman St Settings.")
             }
             return await dispatchAppOpenToRemoteSSH(bundleID: bundleID, transport: transport)
         case .dispatchToGuestVM:
             #if arch(arm64)
-            let isLinuxVM = await MainActor.run { agentVMManager?.activeVM?.osFamily.isLinux == true }
+            let isLinuxVM = await MainActor.run {
+                if let scope, scope.targetID.kind == .agentVM {
+                    return agentVMManager?.vms.first(where: { $0.id == scope.targetID.instanceKey })?.osFamily.isLinux == true
+                }
+                return agentVMManager?.activeVM?.osFamily.isLinux == true
+            }
             if isLinuxVM {
                 let validLinuxName = bundleID.range(of: #"^[A-Za-z0-9][A-Za-z0-9._+-]*$"#, options: .regularExpression) != nil
                 guard validLinuxName else {
                     await record(transport: transport, operation: "app.open", target: bundleID, outcome: .blocked, detail: "Invalid Linux application name.")
                     return .error("Invalid app.open arguments: Linux application name must contain only letters, digits, '.', '_', '+', or '-'.")
+                }
+                guard isScopedAppAllowed(bundleID) else {
+                    await record(transport: transport, operation: "app.open", target: bundleID, outcome: .blocked, detail: "Application is not allowlisted for \(scopeLabel).")
+                    return .error("Application '\(bundleID)' is not allowlisted for \(scopeLabel). Manage allowed apps in Sherman St Settings.")
                 }
                 return await dispatchAppOpenToAgentVM(bundleID: bundleID, transport: transport)
             }
@@ -1234,9 +1951,9 @@ actor CanonicalToolDispatcher {
                 await record(transport: transport, operation: "app.open", target: "-", outcome: .blocked, detail: "Missing or invalid bundle_identifier.")
                 return .error("Invalid app.open arguments: a valid reverse-DNS bundle_identifier is required.")
             }
-            guard appAllowlistStore.isAllowed(bundleIdentifier: bundleID) else {
-                await record(transport: transport, operation: "app.open", target: bundleID, outcome: .blocked, detail: "Application is not on the configured local allowlist.")
-                return .error("Application '\(bundleID)' is not allowlisted. Manage allowed apps in Sherman St → Access or Settings.")
+            guard isScopedAppAllowed(bundleID) else {
+                await record(transport: transport, operation: "app.open", target: bundleID, outcome: .blocked, detail: "Application is not allowlisted for \(scopeLabel).")
+                return .error("Application '\(bundleID)' is not allowlisted for \(scopeLabel). Manage allowed apps in Sherman St Settings.")
             }
             return await dispatchAppOpenToAgentVM(bundleID: bundleID, transport: transport)
         case .dispatchToVirtualDisplay:
@@ -1249,9 +1966,9 @@ actor CanonicalToolDispatcher {
             await record(transport: transport, operation: "app.open", target: "-", outcome: .blocked, detail: "Missing or invalid bundle_identifier.")
             return .error("Invalid app.open arguments: a valid reverse-DNS bundle_identifier is required.")
         }
-        guard appAllowlistStore.isAllowed(bundleIdentifier: bundleID) else {
-            await record(transport: transport, operation: "app.open", target: bundleID, outcome: .blocked, detail: "Application is not on the configured local allowlist.")
-            return .error("Application '\(bundleID)' is not allowlisted. Manage allowed apps in Sherman St → Access or Settings.")
+        guard isScopedAppAllowed(bundleID) else {
+            await record(transport: transport, operation: "app.open", target: bundleID, outcome: .blocked, detail: "Application is not allowlisted for \(scopeLabel).")
+            return .error("Application '\(bundleID)' is not allowlisted for \(scopeLabel). Manage allowed apps in Sherman St Settings.")
         }
 
         guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
@@ -1259,12 +1976,30 @@ actor CanonicalToolDispatcher {
             return .error("Allowlisted application '\(bundleID)' was not found on this Mac.")
         }
 
+        let matchedRule = appRuleForScope(bundleID)
+        let ruleVirtual = (matchedRule?.windowPlacement == "virtual_display")
+        let ruleHidden = (matchedRule?.windowPlacement == "hidden_mode") || (matchedRule?.hideCompletely == true)
+        let (globalHideCompletely, hasBoundApp) = await MainActor.run {
+            (BackgroundAppSessionManager.shared.hideCompletely, BackgroundAppSessionManager.shared.boundApp != nil)
+        }
+        let hideCompletely = (scope != nil) ? ruleHidden : globalHideCompletely
+        let useVirtualBinding = targetIsVirtualDisplay || ruleVirtual
         let config = NSWorkspace.OpenConfiguration()
-        config.activates = true
+        config.activates = !useVirtualBinding && !hideCompletely
         do {
             let runningApp = try await NSWorkspace.shared.openApplication(at: appURL, configuration: config)
-            if targetIsVirtualDisplay {
-                await virtualDisplayManager?.moveApplicationWindowToVirtualDisplay(pid: runningApp.processIdentifier)
+            if useVirtualBinding {
+                await BackgroundAppSessionManager.shared.bindApp(
+                    pid: runningApp.processIdentifier,
+                    virtualDisplayManager: virtualDisplayManager,
+                    isVirtualMode: true
+                )
+            } else if hideCompletely || hasBoundApp {
+                await BackgroundAppSessionManager.shared.bindApp(
+                    pid: runningApp.processIdentifier,
+                    virtualDisplayManager: virtualDisplayManager,
+                    isVirtualMode: false
+                )
             }
             await record(
                 transport: transport,
@@ -1286,17 +2021,61 @@ actor CanonicalToolDispatcher {
 
     private func handleTerminalRun(
         operationID: String,
+        acceptedAtMs: Int64,
         arguments: [String: Any],
         transport: ActivityTransport
     ) async -> ToolDispatchResponse {
-        guard let command = boundedString(arguments["command"], max: 16_384),
-              !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            await record(transport: transport, operation: "terminal.run", target: "-", outcome: .blocked, detail: "Empty or oversized terminal command.")
+        guard Set(arguments.keys).isSubset(of: Set(["command", "working_directory", "idempotency_key"])),
+              let rawCommand = arguments["command"] as? String,
+              !rawCommand.contains("\0") else {
+            await record(transport: transport, operation: "terminal.run", target: "-", outcome: .blocked, detail: "Invalid terminal.run arguments.")
             return .error("Invalid terminal.run arguments: non-empty command is required.")
         }
-        let workingDirectory = arguments["working_directory"] as? String
+        let trimmed = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            await record(transport: transport, operation: "terminal.run", target: "-", outcome: .blocked, detail: "Empty terminal command.")
+            return .error("Invalid terminal.run arguments: non-empty command is required.")
+        }
+        if rawCommand.count > 16_384 {
+            await record(transport: transport, operation: "terminal.run", target: String(rawCommand.prefix(120)), outcome: .blocked, detail: "Command exceeded 16,384 character limit (\(rawCommand.count) chars).")
+            return .error("Invalid terminal.run arguments: command exceeds the 16,384-character limit (got \(rawCommand.count) chars). Write large scripts with file.write or bridge.push_to_target and execute that script file instead.")
+        }
+        let command = rawCommand
+        let workingDirectory: String?
+        if let rawWD = arguments["working_directory"] {
+            guard let wd = boundedString(rawWD, max: 4_096) else {
+                await record(transport: transport, operation: "terminal.run", target: "-", outcome: .blocked, detail: "Invalid working_directory argument.")
+                return .error("Invalid terminal.run arguments: invalid working_directory.")
+            }
+            workingDirectory = wd
+        } else {
+            workingDirectory = nil
+        }
+        let idempotencyKey: String?
+        if let rawIdem = arguments["idempotency_key"] {
+            guard let key = boundedString(rawIdem, max: 256) else {
+                await record(transport: transport, operation: "terminal.run", target: "-", outcome: .blocked, detail: "Invalid idempotency_key argument.")
+                return .error("Invalid terminal.run arguments: invalid idempotency_key.")
+            }
+            idempotencyKey = key
+        } else {
+            idempotencyKey = nil
+        }
         let classification = TerminalCommandEffectClassifier.classify(command)
         let targetSummary = String(command.prefix(120))
+
+        if let scope = ScopedDispatchContext.current {
+            guard scope.profile.terminalEnabled else {
+                let msg = "Terminal execution is disabled for \(scope.connectionID.displayName) → \(scope.targetDisplayName)."
+                await record(transport: transport, operation: "terminal.run", target: targetSummary, outcome: .denied, detail: msg)
+                return .error(msg)
+            }
+            if let deniedPattern = scope.profile.isCommandDenied(command) {
+                let msg = "Blocked: command matches denied pattern '\(deniedPattern)' in \(scope.connectionID.displayName) → \(scope.targetDisplayName)."
+                await record(transport: transport, operation: "terminal.run", target: targetSummary, outcome: .blocked, detail: msg)
+                return .error(msg)
+            }
+        }
 
         switch classification {
         case .permanentDeletion(let summary):
@@ -1339,8 +2118,9 @@ actor CanonicalToolDispatcher {
         }
 
         let routingMode = await evaluateRouting(for: .terminalRun)
-        let effectiveWorkingDirectory: String
-        let result: (exitCode: Int32, stdout: String, stderr: String, truncated: Bool)
+        var effectiveWorkingDirectory: String
+        let dispatchedAtMs = Self.nowEpochMs()
+        let result: TerminalExecutionResult
         switch routingMode {
         case let .failClosed(reason):
             await record(transport: transport, operation: "terminal.run", target: targetSummary, outcome: .blocked, detail: reason)
@@ -1361,21 +2141,41 @@ actor CanonicalToolDispatcher {
                 return .error(errorMessage)
             }
             effectiveWorkingDirectory = resolvedDir.path
-            // Execute in a supervised child with scrubbed environment, isolated TMPDIR, and 1 MiB output cap.
-            result = await runSupervisedCommand(command: command, workingDirectory: effectiveWorkingDirectory)
+            // Execute in a supervised child with scrubbed environment and isolated TMPDIR.
+            result = await runSupervisedCommand(operationID: operationID, command: command, workingDirectory: effectiveWorkingDirectory)
         }
+        if let finalWD = result.effectiveWorkingDirectory, !finalWD.isEmpty {
+            effectiveWorkingDirectory = finalWD
+        }
+        let completedAtMs = Self.nowEpochMs()
         let activeArtifactsRelativePath: String? = await MainActor.run {
             guard let mgr = projectWorkspaceManager,
                   let run = mgr.activeRun else { return nil }
             return "projects/\(mgr.activeProject.slug)/runs/\(run.folderName)/artifacts"
         }
         var payload: [String: Any] = [
+            "request_id": operationID,
+            "accepted_at_ms": acceptedAtMs,
+            "dispatched_at_ms": dispatchedAtMs,
+            "completed_at_ms": completedAtMs,
             "exit_code": result.exitCode,
             "stdout": result.stdout,
             "stderr": result.stderr,
             "output_truncated": result.truncated,
+            "stdout_truncated": result.stdoutTruncated,
+            "stderr_truncated": result.stderrTruncated,
+            "total_stdout_bytes": result.totalStdoutBytes,
+            "total_stderr_bytes": result.totalStderrBytes,
+            "capture_limit_bytes": result.captureLimitBytes,
+            "timed_out": result.timedOut,
             "working_directory": effectiveWorkingDirectory
         ]
+        if let remoteStartedAtMs = result.remoteStartedAtMs {
+            payload["remote_started_at_ms"] = remoteStartedAtMs
+        }
+        if let idempotencyKey {
+            payload["idempotency_key"] = idempotencyKey
+        }
         if let activeArtifactsRelativePath {
             payload["active_run_artifacts_path"] = activeArtifactsRelativePath
         }
@@ -1395,14 +2195,89 @@ actor CanonicalToolDispatcher {
             )
         }
 
+        let limitLabel = result.captureLimitBytes >= 1_048_576
+            ? "\(result.captureLimitBytes / 1_048_576) MiB"
+            : "\(result.captureLimitBytes / 1024) KiB"
         await record(
             transport: transport,
             operation: "terminal.run",
             target: targetSummary,
             outcome: result.exitCode == 0 ? .succeeded : .failed,
-            detail: "Exited with status \(result.exitCode)\(result.truncated ? " (output truncated at 1 MiB)" : "")."
+            detail: "Exited with status \(result.exitCode)\(result.truncated ? " (output truncated at \(limitLabel))" : "")."
         )
         return .ok(text)
+    }
+
+    // MARK: - terminal.cancel
+
+    private func handleTerminalCancel(
+        operationID: String,
+        arguments: [String: Any],
+        transport: ActivityTransport
+    ) async -> ToolDispatchResponse {
+        guard Set(arguments.keys) == Set(["operation_id"]),
+              let targetOperationID = boundedString(arguments["operation_id"], max: 128) else {
+            await record(transport: transport, operation: "terminal.cancel", target: "-", outcome: .blocked, detail: "Invalid terminal.cancel operation_id.")
+            return .error("Invalid terminal.cancel arguments: operation_id is required.")
+        }
+
+        var canceledTarget: String? = nil
+        if let proc = activeLocalTerminalProcesses.removeValue(forKey: targetOperationID) {
+            canceledLocalTerminalOperations.insert(targetOperationID)
+            if proc.isRunning {
+                let pid = proc.processIdentifier
+                if pid > 0 {
+                    _ = Darwin.kill(-pid, SIGINT)
+                    _ = Darwin.kill(pid, SIGTERM)
+                }
+                proc.terminate()
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.35) {
+                    if proc.isRunning {
+                        if pid > 0 {
+                            _ = Darwin.kill(-pid, SIGKILL)
+                            _ = Darwin.kill(pid, SIGKILL)
+                        }
+                    }
+                }
+            }
+            canceledTarget = "host_mac"
+        } else {
+            let mode = await MainActor.run { guiPolicyStore.executionTargetMode }
+            if mode == .remoteSSH {
+                await sshConnectionManager?.cancelRemoteOperation(operationID: targetOperationID)
+                if activeRemoteTerminalOperationID == targetOperationID {
+                    activeRemoteTerminalOperationID = nil
+                }
+                canceledTarget = "remote_ssh"
+            } else if mode == .agentVM {
+                #if arch(arm64)
+                await agentVMManager?.cancelGuestOperation(operationID: targetOperationID, reason: "terminal.cancel")
+                if activeRemoteTerminalOperationID == targetOperationID {
+                    activeRemoteTerminalOperationID = nil
+                }
+                canceledTarget = "agent_vm"
+                #endif
+            }
+        }
+
+        let payload: [String: Any] = [
+            "status": "ok",
+            "request_id": operationID,
+            "operation_id": targetOperationID,
+            "canceled": (canceledTarget != nil),
+            "execution_target": canceledTarget ?? "none"
+        ]
+        await record(
+            transport: transport,
+            operation: "terminal.cancel",
+            target: targetOperationID,
+            outcome: .succeeded,
+            detail: canceledTarget != nil
+                ? "Sent cancellation signal to operation \(targetOperationID) (\(canceledTarget!))."
+                : "Processed terminal.cancel for \(targetOperationID)."
+        )
+        let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .prettyPrinted])) ?? Data()
+        return .ok(String(data: data, encoding: .utf8) ?? "{}")
     }
 
     private func authorizeSupervisedTerminalCommand(
@@ -1412,9 +2287,24 @@ actor CanonicalToolDispatcher {
         effectSummary: String,
         transport: ActivityTransport
     ) async -> String? {
-        let configuredDuration = guiPolicyStore.terminalSessionDuration
-        let commandBudgetLimit = guiPolicyStore.terminalCommandBudget.limitCount
+        let activeScope = ScopedDispatchContext.current
+        let scopeID = activeScope?.scopeID ?? .defaultScope
+        let configuredDuration: SupervisedTerminalSessionDuration
+        let commandBudgetLimit: Int?
+        if let profile = activeScope?.profile {
+            if profile.terminalApprovalRequired && profile.terminalSessionDuration == 0 {
+                configuredDuration = .perCommand
+            } else {
+                configuredDuration = SupervisedTerminalSessionDuration(rawValue: profile.terminalSessionDuration) ?? .perCommand
+            }
+            let budget = SupervisedTerminalCommandBudget(rawValue: profile.terminalCommandBudget) ?? .twentyFive
+            commandBudgetLimit = budget.limitCount
+        } else {
+            configuredDuration = guiPolicyStore.terminalSessionDuration
+            commandBudgetLimit = guiPolicyStore.terminalCommandBudget.limitCount
+        }
         let decision = authority.evaluateTerminalOperation(
+            scopeID: scopeID,
             requestedSessionDuration: configuredDuration,
             commandBudgetLimit: commandBudgetLimit,
             consumeCommandBudget: true,
@@ -1423,18 +2313,18 @@ actor CanonicalToolDispatcher {
 
         switch decision {
         case .allow:
-            await MainActor.run { hudController?.syncWithAuthority() }
+            await MainActor.run { hudController?.syncWithAuthority(scopeID: scopeID) }
             return nil
 
         case .sessionPaused:
-            let message = "Supervised Terminal Session is paused by the user. Resume or stop it in Sherman St (Settings, Menu Bar, or Mini HUD)."
+            let message = "Supervised Terminal Session for \(activeScope?.targetDisplayName ?? "target") is paused by the user. Resume or stop it in Sherman St."
             await record(transport: transport, operation: "terminal.run", target: targetSummary, outcome: .blocked, detail: message)
             return message
 
         case let .commandBudgetExhausted(count, limit):
             let message = "Supervised Terminal Session auto-paused after reaching the command budget (\(count)/\(limit)). Click Resume or Stop in Sherman St to continue."
             await MainActor.run {
-                hudController?.syncWithAuthority()
+                hudController?.syncWithAuthority(scopeID: scopeID)
                 NSApp.requestUserAttention(.criticalRequest)
             }
             await record(transport: transport, operation: "terminal.run", target: targetSummary, outcome: .blocked, detail: message)
@@ -1445,11 +2335,13 @@ actor CanonicalToolDispatcher {
             let binding = ApprovalBinding.supervisedTerminalSession(
                 durationSeconds: duration.rawValue,
                 triggerSummary: targetSummary,
-                requestFingerprint: sha256Hex("terminal-session|\(operationID)|\(command)")
+                requestFingerprint: sha256Hex("terminal-session|\(scopeID.rawValue)|\(operationID)|\(command)")
             )
             let requirement = ApprovalRequirement.supervisedTerminalSession(durationSeconds: duration.rawValue)
             let started = await requestAndAwaitTerminalSessionApproval(
                 requestID: operationID,
+                scopeID: scopeID,
+                commandBudgetLimit: commandBudgetLimit,
                 requirement: requirement,
                 binding: binding,
                 duration: duration
@@ -1474,14 +2366,28 @@ actor CanonicalToolDispatcher {
 
     private func requestAndAwaitTerminalSessionApproval(
         requestID: String,
+        scopeID: ProfileScopeID,
+        commandBudgetLimit: Int?,
         requirement: ApprovalRequirement,
         binding: ApprovalBinding,
         duration: SupervisedTerminalSessionDuration
     ) async -> Bool {
+        let activeScope = ScopedDispatchContext.current
+        let uiMeta: ApprovalChallengeUIMetadata? = activeScope.map {
+            ApprovalChallengeUIMetadata(
+                executionTargetBadge: $0.targetDisplayName.uppercased(),
+                executionTargetTintKey: $0.targetID.kind == .localMac ? "amber" : "teal",
+                connectionIDRaw: $0.connectionID.rawValue,
+                connectionDisplayName: $0.connectionID.displayName,
+                targetIDRaw: $0.targetID.rawValue,
+                profileScopeIDRaw: $0.scopeID.rawValue
+            )
+        }
         let challenge = await approvalCenterModel.requestOperationApproval(
             requestID: requestID,
             requirement: requirement,
-            binding: binding
+            binding: binding,
+            uiMetadata: uiMeta
         )
         guard let challenge else { return false }
 
@@ -1491,11 +2397,12 @@ actor CanonicalToolDispatcher {
             switch status {
             case .approved:
                 let session = authority.startApprovedTerminalSession(
+                    scopeID: scopeID,
                     approvalID: challenge.id,
                     requestID: requestID,
                     binding: binding,
                     duration: duration,
-                    commandBudget: guiPolicyStore.terminalCommandBudget.limitCount,
+                    commandBudget: commandBudgetLimit,
                     now: Date()
                 )
                 if session != nil {
@@ -1505,7 +2412,7 @@ actor CanonicalToolDispatcher {
                         binding: binding
                     )
                     await MainActor.run {
-                        hudController?.syncWithAuthority()
+                        hudController?.syncWithAuthority(scopeID: scopeID)
                     }
                     return true
                 }
@@ -1586,7 +2493,8 @@ actor CanonicalToolDispatcher {
 
         let routing = await evaluateRouting(for: .screenCapture)
         if case let .failClosed(reason) = routing {
-            await record(transport: transport, operation: "screen.capture", target: guiPolicyStore.executionTargetMode.displayName, outcome: .blocked, detail: reason)
+            let targetDesc = ScopedDispatchContext.current?.targetDisplayName ?? guiPolicyStore.executionTargetMode.displayName
+            await record(transport: transport, operation: "screen.capture", target: targetDesc, outcome: .blocked, detail: reason)
             return .error(reason)
         }
         let targetIsAgentVM = (routing == .dispatchToGuestVM)
@@ -1603,6 +2511,7 @@ actor CanonicalToolDispatcher {
             destructiveReason: nil,
             isAgentVM: targetIsAgentVM,
             isRemoteSSH: targetIsRemoteSSH,
+            isVirtualDisplay: targetIsVirtualDisplay,
             transport: transport
         ) {
             return .error(denial)
@@ -1633,17 +2542,28 @@ actor CanonicalToolDispatcher {
         }
 
         let outcome: Result<ScreenCaptureOutput, NSError>
+        let hasBoundLocalApp = await MainActor.run { BackgroundAppSessionManager.shared.boundApp != nil }
         if targetIsVirtualDisplay {
             guard let vdm = virtualDisplayManager else {
                 return .error("Virtual display manager is unavailable.")
             }
             outcome = await vdm.captureSingleFrame(maxWidth: maxWidth, format: format)
+        } else if hasBoundLocalApp {
+            outcome = await BackgroundAppSessionManager.shared.captureBoundWindow(maxWidth: maxWidth, format: format)
         } else {
-            let sensitivePolicy = guiPolicyStore.currentSensitivePolicy()
-            let (allowedIDs, redactNonAllowed) = (
-                appAllowlistStore.allowedBundleIdentifiers(),
-                guiPolicyStore.redactNonAllowlistedAppsInScreenshots
-            )
+            let scope = ScopedDispatchContext.current
+            let sensitivePolicy: SupervisedGUISensitiveAppPolicy
+            let allowedIDs: [String]
+            let redactNonAllowed: Bool
+            if let profile = scope?.profile {
+                sensitivePolicy = SupervisedGUISensitiveAppPolicy(denylistedBundleIdentifiers: profile.sensitiveAppIdentifiers)
+                allowedIDs = profile.appRules.filter(\.allowed).map(\.identifier)
+                redactNonAllowed = profile.redactNonAllowlistedAppsInScreenshots
+            } else {
+                sensitivePolicy = guiPolicyStore.currentSensitivePolicy()
+                allowedIDs = appAllowlistStore.allowedBundleIdentifiers()
+                redactNonAllowed = guiPolicyStore.redactNonAllowlistedAppsInScreenshots
+            }
             outcome = await DarwinScreenAndGUIDriver.captureScreen(
                 displayID: displayID,
                 maxWidth: maxWidth,
@@ -1742,18 +2662,60 @@ actor CanonicalToolDispatcher {
         }
     }
 
+    /// Converts `'image'` (last `screen.capture` pixel space) or `'normalized_1000'` (`0...1000`)
+    /// coordinates into logical display coordinates so callers never need manual scaling math.
+    private func resolveLogicalCoordinates(rawX: Double, rawY: Double, coordinateSpace: String) -> (Double, Double) {
+        let logicalW: Double
+        let logicalH: Double
+        if let last = lastScreenCaptureDimensions, last.logicalWidth > 0, last.logicalHeight > 0 {
+            logicalW = Double(last.logicalWidth)
+            logicalH = Double(last.logicalHeight)
+        } else if let dim = authority.displayStateSnapshot().dimensions, dim.width > 0, dim.height > 0 {
+            logicalW = Double(dim.width)
+            logicalH = Double(dim.height)
+        } else {
+            logicalW = 1920
+            logicalH = 1080
+        }
+
+        switch coordinateSpace {
+        case "normalized_1000":
+            return ((rawX / 1000.0) * logicalW, (rawY / 1000.0) * logicalH)
+        case "image":
+            if let last = lastScreenCaptureDimensions, last.imageWidth > 0, last.imageHeight > 0 {
+                let sx = logicalW / Double(last.imageWidth)
+                let sy = logicalH / Double(last.imageHeight)
+                return (rawX * sx, rawY * sy)
+            }
+            return (rawX, rawY)
+        default:
+            return (rawX, rawY)
+        }
+    }
+
     private func handleGUIClick(
         operationID: String,
         stepID: UUID? = nil,
         arguments: [String: Any],
         transport: ActivityTransport
     ) async -> ToolDispatchResponse {
-        guard Set(arguments.keys).isSubset(of: Set(["x", "y", "button", "modifiers", "display_generation"])),
-              let x = coordinateArgument(arguments["x"]),
-              let y = coordinateArgument(arguments["y"]) else {
+        guard Set(arguments.keys).isSubset(of: Set(["x", "y", "button", "modifiers", "display_generation", "coordinate_space"])),
+              let rawX = coordinateArgument(arguments["x"]),
+              let rawY = coordinateArgument(arguments["y"]) else {
             await record(transport: transport, operation: "gui.click", target: "-", outcome: .blocked, detail: "Invalid gui.click coordinates.")
             return .error("Invalid gui.click arguments: finite x and y coordinates are required.")
         }
+        let coordinateSpace: String
+        if let rawSpace = arguments["coordinate_space"] {
+            guard let space = rawSpace as? String,
+                  space == "logical" || space == "image" || space == "normalized_1000" else {
+                return .error("Invalid coordinate_space for gui.click (expected 'logical', 'image', or 'normalized_1000').")
+            }
+            coordinateSpace = space
+        } else {
+            coordinateSpace = "logical"
+        }
+        let (x, y) = resolveLogicalCoordinates(rawX: rawX, rawY: rawY, coordinateSpace: coordinateSpace)
         let suppliedDisplayGen: UInt64?
         if let rawGen = arguments["display_generation"] {
             guard let parsed = integerArgument(rawGen, min: 1, max: Int.max) else {
@@ -1839,6 +2801,7 @@ actor CanonicalToolDispatcher {
             destructiveReason: nil,
             isAgentVM: targetIsAgentVM,
             isRemoteSSH: targetIsRemoteSSH,
+            isVirtualDisplay: targetIsVirtualDisplay,
             transport: transport
         ) {
             return .error(denial)
@@ -1897,7 +2860,6 @@ actor CanonicalToolDispatcher {
         }
 
         if targetIsVirtualDisplay {
-            let activatedApp = await virtualDisplayManager?.activateTargetAppOnVirtualDisplayIfNeeded(localX: x, localY: y)
             let failure = await MainActor.run {
                 virtualDisplayManager?.performClickWithCursorSnapBack(localX: x, localY: y, button: button, modifiers: modifiers)
             }
@@ -1912,7 +2874,7 @@ actor CanonicalToolDispatcher {
                     virtualDisplayManager?.virtualDisplayID ?? CGMainDisplayID()
                 )
             }
-            let focusedLabel = await sanitizedFocusedAppLabel(at: authPoint, fallback: activatedApp)
+            let focusedLabel = await sanitizedFocusedAppLabel(at: authPoint, fallback: nil)
             await recordReticleAndFlightFrame(
                 localPoint: localPoint,
                 logicalSize: vBounds.size,
@@ -1921,7 +2883,7 @@ actor CanonicalToolDispatcher {
                 stepID: stepID,
                 snapshotImage: liveImg
             )
-            await record(transport: transport, operation: "gui.click", target: "VirtualDisplay (\(Int(x)), \(Int(y)))", outcome: .succeeded, detail: "Performed \(button) click on Virtual Display with host cursor snap-back\(modSuffix).")
+            await record(transport: transport, operation: "gui.click", target: "VirtualDisplay (\(Int(x)), \(Int(y)))", outcome: .succeeded, detail: "Performed zero-interruption \(button) click on Virtual Display\(modSuffix).")
             return .ok(structuredGUIActionJSON(
                 action: "gui.click",
                 x: x,
@@ -1932,6 +2894,44 @@ actor CanonicalToolDispatcher {
                 logicalWidth: Int(vBounds.width),
                 logicalHeight: Int(vBounds.height),
                 focusedApp: focusedLabel
+            ))
+        }
+
+        if let boundTarget = await MainActor.run(body: { BackgroundAppSessionManager.shared.boundApp }) {
+            let failure = await MainActor.run {
+                BackgroundAppSessionManager.shared.performBoundClick(
+                    windowLocalX: x,
+                    windowLocalY: y,
+                    button: button,
+                    modifiers: modifiers
+                )
+            }
+            if let failure {
+                await record(transport: transport, operation: "gui.click", target: "\(boundTarget.displayName) (\(Int(x)), \(Int(y)))", outcome: .failed, detail: failure)
+                return .error(failure)
+            }
+            let (boundImg, boundSize) = await MainActor.run {
+                (BackgroundAppSessionManager.shared.liveBoundWindowImage, BackgroundAppSessionManager.shared.liveBoundWindowSize)
+            }
+            await recordReticleAndFlightFrame(
+                localPoint: localPoint,
+                logicalSize: boundSize,
+                sourceLabel: "BACKGROUND · \(boundTarget.displayName.uppercased())",
+                actionLabel: summary,
+                stepID: stepID,
+                snapshotImage: boundImg
+            )
+            await record(transport: transport, operation: "gui.click", target: "\(boundTarget.displayName) (\(Int(x)), \(Int(y)))", outcome: .succeeded, detail: "Performed zero-interruption background \(button) click in \(boundTarget.displayName)\(modSuffix).")
+            return .ok(structuredGUIActionJSON(
+                action: "gui.click",
+                x: x,
+                y: y,
+                extra: ["button": button, "modifiers": modifiers],
+                executionTarget: "local_background_app",
+                displayID: Int(CGMainDisplayID()),
+                logicalWidth: Int(boundSize.width),
+                logicalHeight: Int(boundSize.height),
+                focusedApp: boundTarget.displayName
             ))
         }
 
@@ -1997,15 +2997,6 @@ actor CanonicalToolDispatcher {
         let targetIsRemoteSSH = (routing == .dispatchToRemoteSSH)
         let targetIsVirtualDisplay = (routing == .dispatchToVirtualDisplay)
 
-        if targetIsVirtualDisplay {
-            let frontIsOwnApp = await MainActor.run {
-                NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
-            }
-            if frontIsOwnApp {
-                _ = await virtualDisplayManager?.focusFrontmostAppOnVirtualDisplay()
-            }
-        }
-
         let summary = "gui.type (\(text.count) chars\(pressEnter ? " + Enter" : ""))"
         if let denial = await authorizeGUIAction(
             operationID: operationID,
@@ -2016,6 +3007,7 @@ actor CanonicalToolDispatcher {
             destructiveReason: nil,
             isAgentVM: targetIsAgentVM,
             isRemoteSSH: targetIsRemoteSSH,
+            isVirtualDisplay: targetIsVirtualDisplay,
             transport: transport
         ) {
             return .error(denial)
@@ -2049,6 +3041,30 @@ actor CanonicalToolDispatcher {
                 summary: "VM \(summary)",
                 transport: transport
             )
+        }
+
+        if targetIsVirtualDisplay {
+            let failure = await MainActor.run {
+                virtualDisplayManager?.performBackgroundTypeOnVirtualDisplay(text: text, pressEnter: pressEnter)
+            }
+            if let failure {
+                await record(transport: transport, operation: "gui.type", target: "VirtualDisplay", outcome: .failed, detail: failure)
+                return .error(failure)
+            }
+            await record(transport: transport, operation: "gui.type", target: "VirtualDisplay", outcome: .succeeded, detail: "Typed \(text.count) character(s) in background on Virtual Display.")
+            return .ok("Typed \(text.count) character(s) on Virtual Display.")
+        }
+
+        if let boundTarget = await MainActor.run(body: { BackgroundAppSessionManager.shared.boundApp }) {
+            let failure = await MainActor.run {
+                BackgroundAppSessionManager.shared.performBoundType(text: text, pressEnter: pressEnter)
+            }
+            if let failure {
+                await record(transport: transport, operation: "gui.type", target: boundTarget.displayName, outcome: .failed, detail: failure)
+                return .error(failure)
+            }
+            await record(transport: transport, operation: "gui.type", target: boundTarget.displayName, outcome: .succeeded, detail: "Typed \(text.count) character(s) in background in \(boundTarget.displayName).")
+            return .ok("Typed \(text.count) character(s) in \(boundTarget.displayName).")
         }
 
         if let failure = DarwinScreenAndGUIDriver.performType(text: text, pressEnter: pressEnter) {
@@ -2089,15 +3105,6 @@ actor CanonicalToolDispatcher {
         let targetIsRemoteSSH = (routing == .dispatchToRemoteSSH)
         let targetIsVirtualDisplay = (routing == .dispatchToVirtualDisplay)
 
-        if targetIsVirtualDisplay {
-            let frontIsOwnApp = await MainActor.run {
-                NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
-            }
-            if frontIsOwnApp {
-                _ = await virtualDisplayManager?.focusFrontmostAppOnVirtualDisplay()
-            }
-        }
-
         let normalizedCombo = keys.map(GUIDestructiveShortcutClassifier.normalizeKey).joined(separator: "+")
         let destructiveReason = GUIDestructiveShortcutClassifier.destructiveReason(for: keys)
         let summary = "gui.hotkey [\(normalizedCombo)]"
@@ -2111,6 +3118,7 @@ actor CanonicalToolDispatcher {
             destructiveReason: destructiveReason,
             isAgentVM: targetIsAgentVM,
             isRemoteSSH: targetIsRemoteSSH,
+            isVirtualDisplay: targetIsVirtualDisplay,
             transport: transport
         ) {
             return .error(denial)
@@ -2140,6 +3148,30 @@ actor CanonicalToolDispatcher {
             )
         }
 
+        if targetIsVirtualDisplay {
+            let failure = await MainActor.run {
+                virtualDisplayManager?.performBackgroundHotkeyOnVirtualDisplay(keys: keys)
+            }
+            if let failure {
+                await record(transport: transport, operation: "gui.hotkey", target: "VirtualDisplay [\(normalizedCombo)]", outcome: .failed, detail: failure)
+                return .error(failure)
+            }
+            await record(transport: transport, operation: "gui.hotkey", target: "VirtualDisplay [\(normalizedCombo)]", outcome: .succeeded, detail: "Sent background hotkey [\(normalizedCombo)] on Virtual Display.")
+            return .ok("Pressed hotkey [\(normalizedCombo)] on Virtual Display.")
+        }
+
+        if let boundTarget = await MainActor.run(body: { BackgroundAppSessionManager.shared.boundApp }) {
+            let failure = await MainActor.run {
+                BackgroundAppSessionManager.shared.performBoundHotkey(keys: keys)
+            }
+            if let failure {
+                await record(transport: transport, operation: "gui.hotkey", target: "\(boundTarget.displayName) [\(normalizedCombo)]", outcome: .failed, detail: failure)
+                return .error(failure)
+            }
+            await record(transport: transport, operation: "gui.hotkey", target: "\(boundTarget.displayName) [\(normalizedCombo)]", outcome: .succeeded, detail: "Sent background hotkey [\(normalizedCombo)] in \(boundTarget.displayName).")
+            return .ok("Pressed hotkey [\(normalizedCombo)] in \(boundTarget.displayName).")
+        }
+
         if let failure = DarwinScreenAndGUIDriver.performHotkey(keys: keys) {
             await record(transport: transport, operation: "gui.hotkey", target: normalizedCombo, outcome: .failed, detail: failure)
             return .error(failure)
@@ -2151,19 +3183,292 @@ actor CanonicalToolDispatcher {
         return .ok("Pressed hotkey [\(normalizedCombo)].")
     }
 
+    private func handleGUIDrag(
+        operationID: String,
+        stepID: UUID? = nil,
+        arguments: [String: Any],
+        transport: ActivityTransport
+    ) async -> ToolDispatchResponse {
+        guard Set(arguments.keys).isSubset(of: Set(["start_x", "start_y", "end_x", "end_y", "button", "duration_ms", "display_generation", "coordinate_space"])),
+              let rawStartX = coordinateArgument(arguments["start_x"]),
+              let rawStartY = coordinateArgument(arguments["start_y"]),
+              let rawEndX = coordinateArgument(arguments["end_x"]),
+              let rawEndY = coordinateArgument(arguments["end_y"]) else {
+            await record(transport: transport, operation: "gui.drag", target: "-", outcome: .blocked, detail: "Invalid gui.drag coordinates.")
+            return .error("Invalid gui.drag arguments: finite start_x, start_y, end_x, and end_y are required.")
+        }
+        let coordinateSpace: String
+        if let rawSpace = arguments["coordinate_space"] {
+            guard let space = rawSpace as? String,
+                  space == "logical" || space == "image" || space == "normalized_1000" else {
+                return .error("Invalid coordinate_space for gui.drag (expected 'logical', 'image', or 'normalized_1000').")
+            }
+            coordinateSpace = space
+        } else {
+            coordinateSpace = "logical"
+        }
+        let (sx, sy) = resolveLogicalCoordinates(rawX: rawStartX, rawY: rawStartY, coordinateSpace: coordinateSpace)
+        let (ex, ey) = resolveLogicalCoordinates(rawX: rawEndX, rawY: rawEndY, coordinateSpace: coordinateSpace)
+        let suppliedDisplayGen: UInt64?
+        if let rawGen = arguments["display_generation"] {
+            guard let parsed = integerArgument(rawGen, min: 1, max: Int.max) else {
+                return .error("Invalid display_generation for gui.drag.")
+            }
+            suppliedDisplayGen = UInt64(parsed)
+        } else {
+            suppliedDisplayGen = nil
+        }
+        let expectedDisplayGen = suppliedDisplayGen ?? lastScreenCaptureDimensions?.displayGeneration
+        for (px, py) in [(sx, sy), (ex, ey)] {
+            if case let .failClosed(_, _, _, reason) = authority.validateDisplayCoordinates(
+                x: px,
+                y: py,
+                expectedDisplayGeneration: expectedDisplayGen
+            ) {
+                await record(transport: transport, operation: "gui.drag", target: "(\(Int(px)), \(Int(py)))", outcome: .blocked, detail: reason)
+                return .error(reason)
+            }
+        }
+        let button: String
+        if let rawButton = arguments["button"] {
+            guard let value = rawButton as? String, value == "left" || value == "right" else {
+                return .error("Invalid button for gui.drag (expected 'left' or 'right').")
+            }
+            button = value
+        } else {
+            button = "left"
+        }
+        let durationMs: Int
+        if let rawDuration = arguments["duration_ms"] {
+            guard let parsed = integerArgument(rawDuration, min: 50, max: 3_000) else {
+                return .error("Invalid duration_ms for gui.drag (50...3000).")
+            }
+            durationMs = parsed
+        } else {
+            durationMs = 300
+        }
+
+        let routing = await evaluateRouting(for: .guiDrag)
+        if case let .failClosed(reason) = routing {
+            await record(transport: transport, operation: "gui.drag", target: "(\(Int(sx)), \(Int(sy))) -> (\(Int(ex)), \(Int(ey)))", outcome: .blocked, detail: reason)
+            return .error(reason)
+        }
+        let targetIsAgentVM = (routing == .dispatchToGuestVM)
+        let targetIsRemoteSSH = (routing == .dispatchToRemoteSSH)
+        let targetIsVirtualDisplay = (routing == .dispatchToVirtualDisplay)
+
+        let authStartPoint: CGPoint
+        let authEndPoint: CGPoint
+        if targetIsVirtualDisplay {
+            let mapped = await MainActor.run { () -> (CGPoint, CGPoint)? in
+                guard let vdm = virtualDisplayManager,
+                      vdm.isLocalPointWithinVirtualBounds(x: sx, y: sy),
+                      vdm.isLocalPointWithinVirtualBounds(x: ex, y: ey),
+                      let s = vdm.globalQuartzPoint(localX: sx, localY: sy),
+                      let e = vdm.globalQuartzPoint(localX: ex, localY: ey) else {
+                    return nil
+                }
+                return (s, e)
+            }
+            guard let mapped else {
+                await record(transport: transport, operation: "gui.drag", target: "(\(Int(sx)), \(Int(sy))) -> (\(Int(ex)), \(Int(ey)))", outcome: .blocked, detail: "Drag coordinates outside virtual display bounds.")
+                return .error("\(RemoteTargetErrorCode.coordinatesOutOfBounds.rawValue): Target drag coordinates are outside virtual display bounds.")
+            }
+            authStartPoint = mapped.0
+            authEndPoint = mapped.1
+        } else {
+            if !targetIsAgentVM && !targetIsRemoteSSH {
+                guard DarwinScreenAndGUIDriver.isPointWithinDisplayBounds(x: sx, y: sy),
+                      DarwinScreenAndGUIDriver.isPointWithinDisplayBounds(x: ex, y: ey) else {
+                    await record(transport: transport, operation: "gui.drag", target: "(\(Int(sx)), \(Int(sy))) -> (\(Int(ex)), \(Int(ey)))", outcome: .blocked, detail: "Drag coordinates outside active display bounds.")
+                    return .error("\(RemoteTargetErrorCode.coordinatesOutOfBounds.rawValue): Target drag coordinates are outside active display bounds.")
+                }
+            }
+            authStartPoint = CGPoint(x: sx, y: sy)
+            authEndPoint = CGPoint(x: ex, y: ey)
+        }
+
+        let summary = "gui.drag \(button) (\(Int(sx)), \(Int(sy))) -> (\(Int(ex)), \(Int(ey)))"
+        if let denial = await authorizeGUIAction(
+            operationID: operationID,
+            operationName: "gui.drag",
+            actionSummary: summary,
+            point: authStartPoint,
+            checkAntiSelfApproval: true,
+            destructiveReason: nil,
+            isAgentVM: targetIsAgentVM,
+            isRemoteSSH: targetIsRemoteSSH,
+            isVirtualDisplay: targetIsVirtualDisplay,
+            transport: transport
+        ) {
+            return .error(denial)
+        }
+        if !targetIsAgentVM && !targetIsRemoteSSH && authEndPoint != authStartPoint {
+            let endInspect = await inspectTargetWindow(point: authEndPoint, sensitivePolicy: await MainActor.run { guiPolicyStore.currentSensitivePolicy() })
+            if let hardBlock = endInspect.antiSelfApprovalBlockReason {
+                await record(transport: transport, operation: "gui.drag", target: "(\(Int(ex)), \(Int(ey)))", outcome: .blocked, detail: hardBlock)
+                return .error("Blocked (Anti-Self-Approval): \(hardBlock)")
+            }
+        }
+
+        let localEndPoint = CGPoint(x: ex, y: ey)
+        if targetIsRemoteSSH {
+            return await dispatchGUIDragToRemoteSSH(
+                startX: sx, startY: sy, endX: ex, endY: ey,
+                button: button, durationMs: durationMs,
+                summary: summary, stepID: stepID, transport: transport
+            )
+        }
+
+        if targetIsAgentVM {
+            let response = await dispatchSimpleGUIActionToAgentVM(
+                method: "gui.drag",
+                operation: "gui.drag",
+                targetSummary: "VM (\(Int(sx)), \(Int(sy))) -> (\(Int(ex)), \(Int(ey)))",
+                arguments: [
+                    "start_x": .double(sx),
+                    "start_y": .double(sy),
+                    "end_x": .double(ex),
+                    "end_y": .double(ey),
+                    "button": .string(button),
+                    "duration_ms": .int(durationMs)
+                ],
+                successText: "Dragged (\(Int(sx)), \(Int(sy))) -> (\(Int(ex)), \(Int(ey))) [\(button)] inside Agent VM.",
+                summary: "VM \(summary)",
+                transport: transport
+            )
+            if response.status == "ok" {
+                let vmSize = lastAgentVMLogicalSize
+                await recordReticleAndFlightFrame(localPoint: localEndPoint, logicalSize: vmSize, sourceLabel: "AGENT VM", actionLabel: summary, stepID: stepID, snapshotImage: nil)
+                return .ok(structuredGUIActionJSON(
+                    action: "gui.drag",
+                    x: ex,
+                    y: ey,
+                    extra: ["start_x": sx, "start_y": sy, "end_x": ex, "end_y": ey, "button": button, "duration_ms": durationMs],
+                    executionTarget: "agent_vm",
+                    displayID: 1,
+                    logicalWidth: Int(vmSize.width),
+                    logicalHeight: Int(vmSize.height),
+                    focusedApp: "agent-vm"
+                ))
+            }
+            return response
+        }
+
+        if targetIsVirtualDisplay {
+            let failure = await MainActor.run {
+                virtualDisplayManager?.performDragWithCursorSnapBack(
+                    localStartX: sx, localStartY: sy, localEndX: ex, localEndY: ey,
+                    button: button, durationMs: durationMs
+                )
+            }
+            if let failure {
+                await record(transport: transport, operation: "gui.drag", target: "VirtualDisplay (\(Int(sx)), \(Int(sy))) -> (\(Int(ex)), \(Int(ey)))", outcome: .failed, detail: failure)
+                return .error(failure)
+            }
+            let (liveImg, vBounds, vDisplayID) = await MainActor.run {
+                (
+                    virtualDisplayManager?.liveFrameImage,
+                    virtualDisplayManager?.virtualBounds ?? CGRect(x: 0, y: 0, width: 1920, height: 1080),
+                    virtualDisplayManager?.virtualDisplayID ?? CGMainDisplayID()
+                )
+            }
+            let focusedLabel = await sanitizedFocusedAppLabel(at: authStartPoint, fallback: nil)
+            await recordReticleAndFlightFrame(localPoint: localEndPoint, logicalSize: vBounds.size, sourceLabel: "VIRTUAL DISPLAY", actionLabel: summary, stepID: stepID, snapshotImage: liveImg)
+            await record(transport: transport, operation: "gui.drag", target: "VirtualDisplay (\(Int(sx)), \(Int(sy))) -> (\(Int(ex)), \(Int(ey)))", outcome: .succeeded, detail: "Dragged in background on Virtual Display.")
+            return .ok(structuredGUIActionJSON(
+                action: "gui.drag",
+                x: ex,
+                y: ey,
+                extra: ["start_x": sx, "start_y": sy, "end_x": ex, "end_y": ey, "button": button, "duration_ms": durationMs],
+                executionTarget: "virtual_display",
+                displayID: Int(vDisplayID),
+                logicalWidth: Int(vBounds.width),
+                logicalHeight: Int(vBounds.height),
+                focusedApp: focusedLabel
+            ))
+        }
+
+        if let boundTarget = await MainActor.run(body: { BackgroundAppSessionManager.shared.boundApp }) {
+            let failure = await MainActor.run {
+                BackgroundAppSessionManager.shared.performBoundDrag(
+                    windowLocalStartX: sx, windowLocalStartY: sy,
+                    windowLocalEndX: ex, windowLocalEndY: ey,
+                    button: button, durationMs: durationMs
+                )
+            }
+            if let failure {
+                await record(transport: transport, operation: "gui.drag", target: "\(boundTarget.displayName)", outcome: .failed, detail: failure)
+                return .error(failure)
+            }
+            let (boundImg, boundSize) = await MainActor.run {
+                (BackgroundAppSessionManager.shared.liveBoundWindowImage, BackgroundAppSessionManager.shared.liveBoundWindowSize)
+            }
+            await recordReticleAndFlightFrame(localPoint: localEndPoint, logicalSize: boundSize, sourceLabel: "BACKGROUND · \(boundTarget.displayName.uppercased())", actionLabel: summary, stepID: stepID, snapshotImage: boundImg)
+            await record(transport: transport, operation: "gui.drag", target: "\(boundTarget.displayName)", outcome: .succeeded, detail: "Dragged in background in \(boundTarget.displayName).")
+            return .ok(structuredGUIActionJSON(
+                action: "gui.drag",
+                x: ex,
+                y: ey,
+                extra: ["start_x": sx, "start_y": sy, "end_x": ex, "end_y": ey, "button": button, "duration_ms": durationMs],
+                executionTarget: "local_background_app",
+                displayID: Int(CGMainDisplayID()),
+                logicalWidth: Int(boundSize.width),
+                logicalHeight: Int(boundSize.height),
+                focusedApp: boundTarget.displayName
+            ))
+        }
+
+        if let failure = DarwinScreenAndGUIDriver.performDrag(startX: sx, startY: sy, endX: ex, endY: ey, button: button, durationMs: durationMs) {
+            await record(transport: transport, operation: "gui.drag", target: "(\(Int(sx)), \(Int(sy))) -> (\(Int(ex)), \(Int(ey)))", outcome: .failed, detail: failure)
+            return .error(failure)
+        }
+        let (hostSize, hostDisplayID) = await MainActor.run {
+            (NSScreen.main?.frame.size ?? CGSize(width: 1920, height: 1080), CGMainDisplayID())
+        }
+        let hostFocused = await sanitizedFocusedAppLabel(at: authStartPoint, fallback: nil)
+        await MainActor.run {
+            hudController?.showActionIndicator(at: authEndPoint, summary: summary)
+        }
+        await recordReticleAndFlightFrame(localPoint: localEndPoint, logicalSize: hostSize, sourceLabel: "LOCAL MAC", actionLabel: summary, stepID: stepID, snapshotImage: nil)
+        await record(transport: transport, operation: "gui.drag", target: "(\(Int(sx)), \(Int(sy))) -> (\(Int(ex)), \(Int(ey)))", outcome: .succeeded, detail: "Dragged (\(Int(sx)), \(Int(sy))) -> (\(Int(ex)), \(Int(ey))).")
+        return .ok(structuredGUIActionJSON(
+            action: "gui.drag",
+            x: ex,
+            y: ey,
+            extra: ["start_x": sx, "start_y": sy, "end_x": ex, "end_y": ey, "button": button, "duration_ms": durationMs],
+            executionTarget: "host_mac",
+            displayID: Int(hostDisplayID),
+            logicalWidth: Int(hostSize.width),
+            logicalHeight: Int(hostSize.height),
+            focusedApp: hostFocused
+        ))
+    }
+
     private func handleGUIScroll(
         operationID: String,
         stepID: UUID? = nil,
         arguments: [String: Any],
         transport: ActivityTransport
     ) async -> ToolDispatchResponse {
-        guard Set(arguments.keys).isSubset(of: Set(["x", "y", "delta_x", "delta_y", "display_generation"])),
-              let x = coordinateArgument(arguments["x"]),
-              let y = coordinateArgument(arguments["y"]),
+        guard Set(arguments.keys).isSubset(of: Set(["x", "y", "delta_x", "delta_y", "display_generation", "coordinate_space"])),
+              let rawX = coordinateArgument(arguments["x"]),
+              let rawY = coordinateArgument(arguments["y"]),
               let deltaY = integerArgument(arguments["delta_y"], min: -1_000, max: 1_000) else {
             await record(transport: transport, operation: "gui.scroll", target: "-", outcome: .blocked, detail: "Invalid gui.scroll arguments.")
             return .error("Invalid gui.scroll arguments: finite x, y, and integer delta_y (-1000...1000) are required.")
         }
+        let coordinateSpace: String
+        if let rawSpace = arguments["coordinate_space"] {
+            guard let space = rawSpace as? String,
+                  space == "logical" || space == "image" || space == "normalized_1000" else {
+                return .error("Invalid coordinate_space for gui.scroll (expected 'logical', 'image', or 'normalized_1000').")
+            }
+            coordinateSpace = space
+        } else {
+            coordinateSpace = "logical"
+        }
+        let (x, y) = resolveLogicalCoordinates(rawX: rawX, rawY: rawY, coordinateSpace: coordinateSpace)
         let suppliedDisplayGen: UInt64?
         if let rawGen = arguments["display_generation"] {
             guard let parsed = integerArgument(rawGen, min: 1, max: Int.max) else {
@@ -2236,6 +3541,7 @@ actor CanonicalToolDispatcher {
             destructiveReason: nil,
             isAgentVM: targetIsAgentVM,
             isRemoteSSH: targetIsRemoteSSH,
+            isVirtualDisplay: targetIsVirtualDisplay,
             transport: transport
         ) {
             return .error(denial)
@@ -2294,7 +3600,6 @@ actor CanonicalToolDispatcher {
         }
 
         if targetIsVirtualDisplay {
-            let activatedApp = await virtualDisplayManager?.activateTargetAppOnVirtualDisplayIfNeeded(localX: x, localY: y)
             let failure = await MainActor.run {
                 virtualDisplayManager?.performScrollWithCursorSnapBack(localX: x, localY: y, deltaX: deltaX, deltaY: deltaY)
             }
@@ -2309,7 +3614,7 @@ actor CanonicalToolDispatcher {
                     virtualDisplayManager?.virtualDisplayID ?? CGMainDisplayID()
                 )
             }
-            let focusedLabel = await sanitizedFocusedAppLabel(at: authPoint, fallback: activatedApp)
+            let focusedLabel = await sanitizedFocusedAppLabel(at: authPoint, fallback: nil)
             await recordReticleAndFlightFrame(
                 localPoint: localPoint,
                 logicalSize: vBounds.size,
@@ -2318,7 +3623,7 @@ actor CanonicalToolDispatcher {
                 stepID: stepID,
                 snapshotImage: liveImg
             )
-            await record(transport: transport, operation: "gui.scroll", target: "VirtualDisplay (\(Int(x)), \(Int(y)))", outcome: .succeeded, detail: "Scrolled dx=\(deltaX), dy=\(deltaY) on Virtual Display with cursor snap-back.")
+            await record(transport: transport, operation: "gui.scroll", target: "VirtualDisplay (\(Int(x)), \(Int(y)))", outcome: .succeeded, detail: "Scrolled dx=\(deltaX), dy=\(deltaY) in background on Virtual Display.")
             return .ok(structuredGUIActionJSON(
                 action: "gui.scroll",
                 x: x,
@@ -2329,6 +3634,44 @@ actor CanonicalToolDispatcher {
                 logicalWidth: Int(vBounds.width),
                 logicalHeight: Int(vBounds.height),
                 focusedApp: focusedLabel
+            ))
+        }
+
+        if let boundTarget = await MainActor.run(body: { BackgroundAppSessionManager.shared.boundApp }) {
+            let failure = await MainActor.run {
+                BackgroundAppSessionManager.shared.performBoundScroll(
+                    windowLocalX: x,
+                    windowLocalY: y,
+                    deltaX: deltaX,
+                    deltaY: deltaY
+                )
+            }
+            if let failure {
+                await record(transport: transport, operation: "gui.scroll", target: "\(boundTarget.displayName) (\(Int(x)), \(Int(y)))", outcome: .failed, detail: failure)
+                return .error(failure)
+            }
+            let (boundImg, boundSize) = await MainActor.run {
+                (BackgroundAppSessionManager.shared.liveBoundWindowImage, BackgroundAppSessionManager.shared.liveBoundWindowSize)
+            }
+            await recordReticleAndFlightFrame(
+                localPoint: localPoint,
+                logicalSize: boundSize,
+                sourceLabel: "BACKGROUND · \(boundTarget.displayName.uppercased())",
+                actionLabel: summary,
+                stepID: stepID,
+                snapshotImage: boundImg
+            )
+            await record(transport: transport, operation: "gui.scroll", target: "\(boundTarget.displayName) (\(Int(x)), \(Int(y)))", outcome: .succeeded, detail: "Scrolled dx=\(deltaX), dy=\(deltaY) in background in \(boundTarget.displayName).")
+            return .ok(structuredGUIActionJSON(
+                action: "gui.scroll",
+                x: x,
+                y: y,
+                extra: ["delta_x": deltaX, "delta_y": deltaY],
+                executionTarget: "local_background_app",
+                displayID: Int(CGMainDisplayID()),
+                logicalWidth: Int(boundSize.width),
+                logicalHeight: Int(boundSize.height),
+                focusedApp: boundTarget.displayName
             ))
         }
 
@@ -2451,14 +3794,59 @@ actor CanonicalToolDispatcher {
         destructiveReason: String?,
         isAgentVM: Bool = false,
         isRemoteSSH: Bool = false,
+        isVirtualDisplay: Bool = false,
         transport: ActivityTransport
     ) async -> String? {
-        let sensitivePolicy = guiPolicyStore.currentSensitivePolicy()
-        let configuredDuration = guiPolicyStore.sessionDuration
-        let actionBudgetLimit = guiPolicyStore.actionBudget.limitCount
+        let activeScope = ScopedDispatchContext.current
+        let scopeID = activeScope?.scopeID ?? .defaultScope
+        if let profile = activeScope?.profile {
+            if operationName == "screen.capture" {
+                guard profile.screenCaptureEnabled else {
+                    let msg = "Screen capture is disabled for \(activeScope?.connectionID.displayName ?? "connection") → \(activeScope?.targetDisplayName ?? "target")."
+                    await record(transport: transport, operation: operationName, target: activeScope?.targetDisplayName ?? "-", outcome: .denied, detail: msg)
+                    return msg
+                }
+            } else {
+                guard profile.guiInputEnabled else {
+                    let msg = "GUI input automation is disabled for \(activeScope?.connectionID.displayName ?? "connection") → \(activeScope?.targetDisplayName ?? "target")."
+                    await record(transport: transport, operation: operationName, target: activeScope?.targetDisplayName ?? "-", outcome: .denied, detail: msg)
+                    return msg
+                }
+            }
+        }
+
+        let sensitivePolicy: SupervisedGUISensitiveAppPolicy
+        let configuredDuration: SupervisedGUISessionDuration
+        let actionBudgetLimit: Int?
+        if let profile = activeScope?.profile {
+            sensitivePolicy = SupervisedGUISensitiveAppPolicy(denylistedBundleIdentifiers: profile.sensitiveAppIdentifiers)
+            if profile.guiApprovalRequired && profile.guiSessionDuration == 0 {
+                configuredDuration = .perCommand
+            } else {
+                configuredDuration = SupervisedGUISessionDuration(rawValue: profile.guiSessionDuration) ?? .perCommand
+            }
+            let budget = SupervisedGUIActionBudget(rawValue: profile.guiActionBudget) ?? .fifteen
+            actionBudgetLimit = budget.limitCount
+        } else {
+            sensitivePolicy = guiPolicyStore.currentSensitivePolicy()
+            configuredDuration = guiPolicyStore.sessionDuration
+            actionBudgetLimit = guiPolicyStore.actionBudget.limitCount
+        }
         let isRemoteTarget = isAgentVM || isRemoteSSH
 
         let (targetBadge, targetTint) = await MainActor.run { () -> (String, String) in
+            if let activeScope {
+                switch activeScope.targetID.kind {
+                case .localMac:
+                    return ("LOCAL MAC", "amber")
+                case .virtualDisplay:
+                    return ("VIRTUAL DISPLAY", "cyan")
+                case .agentVM:
+                    return ("AGENT VM · \(activeScope.targetDisplayName)", "cyan")
+                case .remoteSSH:
+                    return ("REMOTE SSH · \(activeScope.targetDisplayName)", "teal")
+                }
+            }
             let mode = guiPolicyStore.executionTargetMode
             switch mode {
             case .hostMac:
@@ -2501,19 +3889,33 @@ actor CanonicalToolDispatcher {
                     frontmostTarget: nil,
                     antiSelfApprovalBlockReason: nil,
                     sensitiveAppReason: nil,
-                    targetDescription: isRemoteSSH ? "Remote SSH Target" : "Agent VM"
+                    targetDescription: isRemoteSSH ? (activeScope?.targetDisplayName ?? "Remote SSH Target") : (activeScope?.targetDisplayName ?? "Agent VM")
                 )
             }
         } else {
-            inspection = await inspectTargetWindow(point: point, sensitivePolicy: sensitivePolicy)
+            inspection = await inspectTargetWindow(point: point, sensitivePolicy: sensitivePolicy, isVirtualDisplay: isVirtualDisplay)
             if checkAntiSelfApproval {
-                nonAllowlistedReason = inspection.nonAllowlistedReason(
-                    using: appAllowlistStore,
-                    ownBundleIdentifier: Bundle.main.bundleIdentifier
-                )
-                if nonAllowlistedReason != nil, let eff = inspection.effectiveTarget {
-                    nonAllowlistedID = eff.bundleIdentifier ?? eff.processName
-                    nonAllowlistedName = eff.processName
+                if let profile = activeScope?.profile {
+                    if let eff = inspection.effectiveTarget {
+                        let ownBundle = Bundle.main.bundleIdentifier
+                        let isSelf = (ownBundle != nil && eff.bundleIdentifier?.caseInsensitiveCompare(ownBundle!) == .orderedSame)
+                        let isNonEscalatedSystem = DarwinScreenAndGUIDriver.isNonEscalatedSystemBundle(eff.bundleIdentifier)
+                        if !isSelf && !isNonEscalatedSystem && !profile.isAppAllowed(identifier: eff.bundleIdentifier, name: eff.processName) {
+                            let label = eff.processName ?? eff.bundleIdentifier ?? "Application"
+                            nonAllowlistedReason = "Open window '\(label)' is not on the allowlist for \(activeScope?.connectionID.displayName ?? "connection") → \(activeScope?.targetDisplayName ?? "target")."
+                            nonAllowlistedID = eff.bundleIdentifier ?? eff.processName
+                            nonAllowlistedName = eff.processName
+                        }
+                    }
+                } else {
+                    nonAllowlistedReason = inspection.nonAllowlistedReason(
+                        using: appAllowlistStore,
+                        ownBundleIdentifier: Bundle.main.bundleIdentifier
+                    )
+                    if nonAllowlistedReason != nil, let eff = inspection.effectiveTarget {
+                        nonAllowlistedID = eff.bundleIdentifier ?? eff.processName
+                        nonAllowlistedName = eff.processName
+                    }
                 }
             }
         }
@@ -2526,9 +3928,28 @@ actor CanonicalToolDispatcher {
             if let idToAdd = (nonAllowlistedID ?? nonAllowlistedName),
                !idToAdd.isEmpty,
                (AppAllowlistStore.isValidBundleIdentifier(idToAdd) || AppAllowlistStore.isValidTargetAppName(idToAdd)) {
-                let store = appAllowlistStore
-                addAction = {
-                    _ = store.addTargetAppIdentifier(idToAdd)
+                if let activeScope {
+                    let displayLabel = nonAllowlistedName ?? idToAdd
+                    let overrideStore = self.scopedProfileStoreOverride
+                    addAction = {
+                        Task { @MainActor in
+                            let store = overrideStore ?? ScopedProfileStore.shared
+                            store.mutateProfile(for: activeScope.scopeID) { profile in
+                                if !profile.appRules.contains(where: { $0.identifier.caseInsensitiveCompare(idToAdd) == .orderedSame }) {
+                                    profile.appRules.append(ScopedAppRule(identifier: idToAdd, displayName: displayLabel, allowed: true))
+                                } else {
+                                    for idx in profile.appRules.indices where profile.appRules[idx].identifier.caseInsensitiveCompare(idToAdd) == .orderedSame {
+                                        profile.appRules[idx].allowed = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let store = appAllowlistStore
+                    addAction = {
+                        _ = store.addTargetAppIdentifier(idToAdd)
+                    }
                 }
             } else {
                 addAction = nil
@@ -2538,11 +3959,16 @@ actor CanonicalToolDispatcher {
                 executionTargetTintKey: targetTint,
                 nonAllowlistedIdentifier: nonAllowlistedID,
                 nonAllowlistedAppName: nonAllowlistedName,
-                addToAllowlistAction: addAction
+                addToAllowlistAction: addAction,
+                connectionIDRaw: activeScope?.connectionID.rawValue,
+                connectionDisplayName: activeScope?.connectionID.displayName,
+                targetIDRaw: activeScope?.targetID.rawValue,
+                profileScopeIDRaw: activeScope?.scopeID.rawValue
             )
         }()
 
         let decision = authority.evaluateGUIOperation(
+            scopeID: scopeID,
             antiSelfApprovalHit: antiSelfHit,
             destructiveReason: destructiveReason,
             sensitiveAppReason: sensitiveReason,
@@ -2569,7 +3995,7 @@ actor CanonicalToolDispatcher {
         case let .actionBudgetExhausted(count, limit):
             let message = "Supervised GUI session auto-paused after reaching the consecutive action budget (\(count)/\(limit)). Click Resume or Stop in Sherman St to continue."
             await MainActor.run {
-                hudController?.syncWithAuthority(actionSummary: "Action budget reached (\(count)/\(limit))")
+                hudController?.syncWithAuthority(scopeID: scopeID, actionSummary: "Action budget reached (\(count)/\(limit))")
                 NSApp.requestUserAttention(.criticalRequest)
             }
             await record(transport: transport, operation: operationName, target: inspection.targetDescription, outcome: .blocked, detail: message)
@@ -2581,11 +4007,13 @@ actor CanonicalToolDispatcher {
             let binding = ApprovalBinding.supervisedGUISession(
                 durationSeconds: duration.rawValue,
                 triggerSummary: "\(actionSummary) on \(inspection.targetDescription)",
-                requestFingerprint: sha256Hex("gui-session|\(operationID)|\(actionSummary)")
+                requestFingerprint: sha256Hex("gui-session|\(scopeID.rawValue)|\(operationID)|\(actionSummary)")
             )
             let requirement = ApprovalRequirement.supervisedGUISession(durationSeconds: duration.rawValue)
             let started = await requestAndAwaitSessionApproval(
                 requestID: operationID,
+                scopeID: scopeID,
+                actionBudgetLimit: actionBudgetLimit,
                 requirement: requirement,
                 binding: binding,
                 duration: duration,
@@ -2595,15 +4023,16 @@ actor CanonicalToolDispatcher {
                 await record(transport: transport, operation: operationName, target: inspection.targetDescription, outcome: .denied, detail: "Supervised GUI Session request was declined or expired.")
                 return "Supervised GUI Session denied or expired. No GUI action was executed."
             }
+            let effectiveMode = activeScope?.targetID.executionTargetMode ?? guiPolicyStore.executionTargetMode
             await MainActor.run {
-                _ = projectWorkspaceManager?.ensureActiveRun(mode: guiPolicyStore.executionTargetMode)
+                _ = projectWorkspaceManager?.ensureActiveRun(mode: effectiveMode)
             }
             if !isRemoteTarget {
                 await restoreFocusAfterApproval(previousApp: previousApp)
             }
             // Re-inspect live window target after approval so nothing swapped to Sherman St / SecurityAgent.
             if !isRemoteTarget && checkAntiSelfApproval {
-                let postInspection = await inspectTargetWindow(point: point, sensitivePolicy: sensitivePolicy)
+                let postInspection = await inspectTargetWindow(point: point, sensitivePolicy: sensitivePolicy, isVirtualDisplay: isVirtualDisplay)
                 if let postHit = postInspection.antiSelfApprovalBlockReason {
                     await record(transport: transport, operation: operationName, target: postInspection.targetDescription, outcome: .blocked, detail: postHit)
                     return postHit
@@ -2637,7 +4066,7 @@ actor CanonicalToolDispatcher {
                 await restoreFocusAfterApproval(previousApp: previousApp)
             }
             if !isRemoteTarget && checkAntiSelfApproval {
-                let postInspection = await inspectTargetWindow(point: point, sensitivePolicy: sensitivePolicy)
+                let postInspection = await inspectTargetWindow(point: point, sensitivePolicy: sensitivePolicy, isVirtualDisplay: isVirtualDisplay)
                 if let postHit = postInspection.antiSelfApprovalBlockReason {
                     await record(transport: transport, operation: operationName, target: postInspection.targetDescription, outcome: .blocked, detail: postHit)
                     return postHit
@@ -2659,27 +4088,59 @@ actor CanonicalToolDispatcher {
         }
         if restored {
             try? await Task.sleep(nanoseconds: 200_000_000)
-        } else if guiPolicyStore.executionTargetMode == .virtualDisplay {
+        } else if (ScopedDispatchContext.current?.targetID.kind == .virtualDisplay) || guiPolicyStore.executionTargetMode == .virtualDisplay {
             _ = await virtualDisplayManager?.focusFrontmostAppOnVirtualDisplay()
         }
     }
 
     private func inspectTargetWindow(
         point: CGPoint?,
-        sensitivePolicy: SupervisedGUISensitiveAppPolicy
+        sensitivePolicy: SupervisedGUISensitiveAppPolicy,
+        isVirtualDisplay: Bool = false
     ) async -> WindowInspectionResult {
         await MainActor.run {
             let ignored = hudController?.clickThroughOverlayWindowNumbers ?? []
+            var overrideTarget: AntiSelfApprovalTarget? = nil
+            if point == nil {
+                if isVirtualDisplay {
+                    if let vTarget = virtualDisplayManager?.frontmostWindowOnVirtualDisplay() {
+                        overrideTarget = AntiSelfApprovalTarget(
+                            bundleIdentifier: vTarget.bundleID,
+                            processIdentifier: vTarget.pid,
+                            processName: vTarget.ownerName,
+                            windowTitle: nil
+                        )
+                    } else {
+                        return WindowInspectionResult(
+                            hitTarget: nil,
+                            frontmostTarget: nil,
+                            antiSelfApprovalBlockReason: nil,
+                            sensitiveAppReason: nil,
+                            targetDescription: "Virtual Display (no window)"
+                        )
+                    }
+                } else if let bound = BackgroundAppSessionManager.shared.refreshBoundAppWindowMetadata() {
+                    overrideTarget = AntiSelfApprovalTarget(
+                        bundleIdentifier: bound.bundleIdentifier,
+                        processIdentifier: bound.pid,
+                        processName: bound.displayName,
+                        windowTitle: nil
+                    )
+                }
+            }
             return DarwinScreenAndGUIDriver.inspectTarget(
                 at: point,
                 sensitivePolicy: sensitivePolicy,
-                ignoredWindowNumbers: ignored
+                ignoredWindowNumbers: ignored,
+                overrideTarget: overrideTarget
             )
         }
     }
 
     private func requestAndAwaitSessionApproval(
         requestID: String,
+        scopeID: ProfileScopeID,
+        actionBudgetLimit: Int?,
         requirement: ApprovalRequirement,
         binding: ApprovalBinding,
         duration: SupervisedGUISessionDuration,
@@ -2699,11 +4160,12 @@ actor CanonicalToolDispatcher {
             switch status {
             case .approved:
                 let session = authority.startApprovedGUISession(
+                    scopeID: scopeID,
                     approvalID: challenge.id,
                     requestID: requestID,
                     binding: binding,
                     duration: duration,
-                    actionBudget: guiPolicyStore.actionBudget.limitCount,
+                    actionBudget: actionBudgetLimit,
                     now: Date()
                 )
                 if session != nil {
@@ -2713,7 +4175,7 @@ actor CanonicalToolDispatcher {
                         binding: binding
                     )
                     await MainActor.run {
-                        hudController?.syncWithAuthority(actionSummary: "Supervised GUI session started")
+                        hudController?.syncWithAuthority(scopeID: scopeID, actionSummary: "Supervised GUI session started")
                     }
                     return true
                 }
@@ -2737,11 +4199,43 @@ actor CanonicalToolDispatcher {
         binding: ApprovalBinding,
         uiMetadata: ApprovalChallengeUIMetadata? = nil
     ) async -> Bool {
+        let effectiveUIMeta: ApprovalChallengeUIMetadata? = {
+            if let uiMetadata {
+                if uiMetadata.connectionIDRaw == nil, let scope = ScopedDispatchContext.current {
+                    return ApprovalChallengeUIMetadata(
+                        executionTargetBadge: uiMetadata.executionTargetBadge,
+                        executionTargetTintKey: uiMetadata.executionTargetTintKey,
+                        nonAllowlistedIdentifier: uiMetadata.nonAllowlistedIdentifier,
+                        nonAllowlistedAppName: uiMetadata.nonAllowlistedAppName,
+                        addToAllowlistAction: uiMetadata.addToAllowlistAction,
+                        connectionIDRaw: scope.connectionID.rawValue,
+                        connectionDisplayName: scope.connectionID.displayName,
+                        targetIDRaw: scope.targetID.rawValue,
+                        profileScopeIDRaw: scope.scopeID.rawValue
+                    )
+                }
+                return uiMetadata
+            }
+            guard let scope = ScopedDispatchContext.current else { return nil }
+            let tint: String = switch scope.targetID.kind {
+            case .localMac: "amber"
+            case .virtualDisplay, .agentVM: "cyan"
+            case .remoteSSH: "teal"
+            }
+            return ApprovalChallengeUIMetadata(
+                executionTargetBadge: scope.targetDisplayName.uppercased(),
+                executionTargetTintKey: tint,
+                connectionIDRaw: scope.connectionID.rawValue,
+                connectionDisplayName: scope.connectionID.displayName,
+                targetIDRaw: scope.targetID.rawValue,
+                profileScopeIDRaw: scope.scopeID.rawValue
+            )
+        }()
         let challenge = await approvalCenterModel.requestOperationApproval(
             requestID: requestID,
             requirement: requirement,
             binding: binding,
-            uiMetadata: uiMetadata
+            uiMetadata: effectiveUIMeta
         )
         guard let challenge else { return false }
 
@@ -2766,12 +4260,21 @@ actor CanonicalToolDispatcher {
     }
 
     private func runSupervisedCommand(
+        operationID: String,
         command: String,
         workingDirectory: String?
-    ) async -> (exitCode: Int32, stdout: String, stderr: String, truncated: Bool) {
+    ) async -> TerminalExecutionResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        process.arguments = TerminalExecutionPolicy.zshArguments(for: command)
+        if let profile = ScopedDispatchContext.current?.profile {
+            process.arguments = TerminalExecutionPolicy.zshArguments(
+                for: command,
+                loadUserZshStartupFiles: profile.loadUserZshStartupFiles,
+                forwardSSHAgentSocket: profile.forwardSSHAgentSocket
+            )
+        } else {
+            process.arguments = TerminalExecutionPolicy.zshArguments(for: command)
+        }
 
         let cwdPath = workingDirectory ?? NSHomeDirectory()
         process.currentDirectoryURL = URL(fileURLWithPath: cwdPath, isDirectory: true)
@@ -2781,10 +4284,18 @@ actor CanonicalToolDispatcher {
             .appendingPathComponent("shermanst-term-\(UUID().uuidString.lowercased())", isDirectory: true)
         try? FileManager.default.createDirectory(at: isolatedTempDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
-        process.environment = TerminalExecutionPolicy.buildSubprocessEnvironment(
-            homeDirectory: NSHomeDirectory(),
-            isolatedTempDirectory: isolatedTempDir.path
-        )
+        if let profile = ScopedDispatchContext.current?.profile {
+            process.environment = TerminalExecutionPolicy.buildSubprocessEnvironment(
+                homeDirectory: NSHomeDirectory(),
+                isolatedTempDirectory: isolatedTempDir.path,
+                forwardSSHAgentSocket: profile.forwardSSHAgentSocket
+            )
+        } else {
+            process.environment = TerminalExecutionPolicy.buildSubprocessEnvironment(
+                homeDirectory: NSHomeDirectory(),
+                isolatedTempDirectory: isolatedTempDir.path
+            )
+        }
 
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
@@ -2835,15 +4346,34 @@ actor CanonicalToolDispatcher {
             }
         }
 
+        let startedMs = Self.nowEpochMs()
         do {
             try process.run()
+            activeLocalTerminalProcesses[operationID] = process
         } catch {
             stdoutPipe.fileHandleForReading.readabilityHandler = nil
             stderrPipe.fileHandleForReading.readabilityHandler = nil
             if let liveModel {
                 await MainActor.run { liveModel.finish(exitCode: 127, truncated: false) }
             }
-            return (exitCode: 127, stdout: "", stderr: "Failed to spawn terminal process: \(error.localizedDescription)", truncated: false)
+            return TerminalExecutionResult(
+                exitCode: 127,
+                stdout: "",
+                stderr: "Failed to spawn terminal process: \(error.localizedDescription)",
+                truncated: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                totalStdoutBytes: 0,
+                totalStderrBytes: 0,
+                captureLimitBytes: Self.maximumTerminalOutputBytes,
+                timedOut: false,
+                remoteStartedAtMs: startedMs,
+                effectiveWorkingDirectory: cwdPath
+            )
+        }
+        defer {
+            activeLocalTerminalProcesses.removeValue(forKey: operationID)
+            canceledLocalTerminalOperations.remove(operationID)
         }
 
         let deadline = Date().addingTimeInterval(Self.terminalTimeoutSeconds)
@@ -2866,14 +4396,14 @@ actor CanonicalToolDispatcher {
         stdoutPipe.fileHandleForReading.readabilityHandler = nil
         stderrPipe.fileHandleForReading.readabilityHandler = nil
 
-        let (outData, outTruncated) = outAccumulator.snapshot()
-        let (errData, errTruncated) = errAccumulator.snapshot()
+        let (outData, outTruncated, outTotal) = outAccumulator.snapshot()
+        let (errData, errTruncated, errTotal) = errAccumulator.snapshot()
         let truncated = outTruncated || errTruncated
-        let outString = String(data: outData, encoding: .utf8) ?? String(decoding: outData, as: UTF8.self)
-        var errString = String(data: errData, encoding: .utf8) ?? String(decoding: errData, as: UTF8.self)
+        let outString = Self.decodeCleanUTF8(outData, truncated: outTruncated)
+        var errString = Self.decodeCleanUTF8(errData, truncated: errTruncated)
         if timedOut {
             errString += (errString.isEmpty ? "" : "\n") + "[Sherman St: process terminated after \(Int(Self.terminalTimeoutSeconds))s timeout]"
-        } else if stopFlag.isStopped {
+        } else if stopFlag.isStopped || canceledLocalTerminalOperations.contains(operationID) {
             errString += (errString.isEmpty ? "" : "\n") + "[Sherman St: process stopped by local user]"
         }
         if let liveModel {
@@ -2882,7 +4412,49 @@ actor CanonicalToolDispatcher {
         }
         // Note: isolatedTempDir is intentionally preserved after child creation
         // per Sherman St's escaped-descendant lifetime safety finding.
-        return (process.terminationStatus, outString, errString, truncated)
+        return TerminalExecutionResult(
+            exitCode: process.terminationStatus,
+            stdout: outString,
+            stderr: errString,
+            truncated: truncated,
+            stdoutTruncated: outTruncated,
+            stderrTruncated: errTruncated,
+            totalStdoutBytes: outTotal,
+            totalStderrBytes: errTotal,
+            captureLimitBytes: Self.maximumTerminalOutputBytes,
+            timedOut: timedOut,
+            remoteStartedAtMs: startedMs,
+            effectiveWorkingDirectory: cwdPath
+        )
+    }
+
+    private static func decodeCleanUTF8(_ data: Data, truncated: Bool) -> String {
+        guard !data.isEmpty else { return "" }
+        var end = data.count
+        if truncated {
+            var i = max(0, end - 3)
+            while i < end {
+                let b = data[i]
+                if b < 0x80 {
+                    i += 1
+                    continue
+                }
+                let seqLen: Int
+                if (b & 0xE0) == 0xC0 { seqLen = 2 }
+                else if (b & 0xF0) == 0xE0 { seqLen = 3 }
+                else if (b & 0xF8) == 0xF0 { seqLen = 4 }
+                else {
+                    i += 1
+                    continue
+                }
+                if i + seqLen > end {
+                    end = i
+                    break
+                }
+                i += seqLen
+            }
+        }
+        return String(decoding: data.prefix(end), as: UTF8.self)
     }
 
     private final class BoundedStreamAccumulator: @unchecked Sendable {
@@ -2890,6 +4462,7 @@ actor CanonicalToolDispatcher {
         private let limit: Int
         private var data = Data()
         private var truncated = false
+        private var totalBytes = 0
         private var eofReached = false
 
         init(limit: Int) {
@@ -2899,6 +4472,7 @@ actor CanonicalToolDispatcher {
         func append(_ chunk: Data) {
             guard !chunk.isEmpty else { return }
             lock.lock(); defer { lock.unlock() }
+            totalBytes += chunk.count
             if data.count < limit {
                 let remaining = limit - data.count
                 data.append(chunk.prefix(remaining))
@@ -2919,9 +4493,9 @@ actor CanonicalToolDispatcher {
             return eofReached
         }
 
-        func snapshot() -> (Data, Bool) {
+        func snapshot() -> (Data, Bool, Int) {
             lock.lock(); defer { lock.unlock() }
-            return (data, truncated)
+            return (data, truncated, totalBytes)
         }
     }
 
@@ -3010,19 +4584,43 @@ actor CanonicalToolDispatcher {
     // MARK: - Agent VM Routing & vsock Dispatch
 
     private func evaluateRouting(for operation: RemoteOperation) async -> AgentVMRoutingDecision {
-        let (mode, targetScopedFiles) = await MainActor.run {
-            (guiPolicyStore.executionTargetMode, guiPolicyStore.targetScopedFilesInAgentVM)
+        let activeScope = ScopedDispatchContext.current
+        let mode: ExecutionTargetMode
+        let targetScopedFiles: Bool
+        if let activeScope {
+            mode = activeScope.targetID.executionTargetMode
+            targetScopedFiles = activeScope.profile.targetScopedFilesInVM
+        } else {
+            let (m, t) = await MainActor.run {
+                (guiPolicyStore.executionTargetMode, guiPolicyStore.targetScopedFilesInAgentVM)
+            }
+            mode = m
+            targetScopedFiles = t
         }
         #if arch(arm64)
-        let (isRunning, isConnected) = await MainActor.run {
-            (agentVMManager?.isVMRunning ?? false, agentVMManager?.guestAgentConnected ?? false)
+        let (isRunning, isConnected) = await MainActor.run { () -> (Bool, Bool) in
+            if let activeScope, activeScope.targetID.kind == .agentVM {
+                let matchesActive = agentVMManager?.activeVM?.id.lowercased() == activeScope.targetID.instanceKey.lowercased()
+                return (
+                    matchesActive && (agentVMManager?.isVMRunning ?? false),
+                    matchesActive && (agentVMManager?.guestAgentConnected ?? false)
+                )
+            }
+            return (agentVMManager?.isVMRunning ?? false, agentVMManager?.guestAgentConnected ?? false)
         }
         #else
         let isRunning = false
         let isConnected = false
         #endif
-        let (isVirtualDisplayReady, isSSHConnected) = await MainActor.run {
-            (virtualDisplayManager?.isReady ?? false, sshConnectionManager?.isConnected ?? false)
+        let (isVirtualDisplayReady, isSSHConnected) = await MainActor.run { () -> (Bool, Bool) in
+            let vReady = virtualDisplayManager?.isReady ?? false
+            let sshReady: Bool
+            if let activeScope, activeScope.targetID.kind == .remoteSSH {
+                sshReady = sshConnectionManager?.isTargetConnected(activeScope.targetID.instanceKey) ?? false
+            } else {
+                sshReady = sshConnectionManager?.isConnected ?? false
+            }
+            return (vReady, sshReady)
         }
         return AgentVMRoutingPolicy.evaluate(
             operation: operation,
@@ -3076,10 +4674,15 @@ actor CanonicalToolDispatcher {
         operationID: String,
         command: String,
         workingDirectory: String?
-    ) async -> (exitCode: Int32, stdout: String, stderr: String, truncated: Bool) {
+    ) async -> TerminalExecutionResult {
         #if arch(arm64)
         guard let agentVMManager else {
-            return (127, "", "Agent VM manager is unavailable.", false)
+            return TerminalExecutionResult(
+                exitCode: 127, stdout: "", stderr: "Agent VM manager is unavailable.",
+                truncated: false, stdoutTruncated: false, stderrTruncated: false,
+                totalStdoutBytes: 0, totalStderrBytes: 0, captureLimitBytes: 128 * 1024,
+                timedOut: false, remoteStartedAtMs: nil, effectiveWorkingDirectory: workingDirectory
+            )
         }
         activeRemoteTerminalOperationID = operationID
         defer {
@@ -3132,18 +4735,50 @@ actor CanonicalToolDispatcher {
             let exitCode = Int32(response.metadata?["exit_code"]?.intValue ?? (response.ok ? 0 : 1))
             let stdout = response.metadata?["stdout"]?.stringValue ?? response.text ?? ""
             let stderr = response.metadata?["stderr"]?.stringValue ?? response.errorMessage ?? ""
+            let stdoutTrunc = response.metadata?["stdout_truncated"]?.boolValue ?? false
+            let stderrTrunc = response.metadata?["stderr_truncated"]?.boolValue ?? false
+            let anyTrunc = response.metadata?["truncated"]?.boolValue ?? (stdoutTrunc || stderrTrunc)
+            let captureLimit = response.metadata?["capture_limit_bytes"]?.intValue ?? (128 * 1024)
+            let totalOut = response.metadata?["total_stdout_bytes"]?.intValue ?? stdout.utf8.count
+            let totalErr = response.metadata?["total_stderr_bytes"]?.intValue ?? stderr.utf8.count
+            let timedOut = response.metadata?["timed_out"]?.boolValue ?? false
+            let remoteStarted = response.metadata?["remote_started_at_ms"]?.intValue.map(Int64.init)
+            let finalWD = response.metadata?["working_directory"]?.stringValue ?? workingDirectory
             if let liveModel {
-                await MainActor.run { liveModel.finish(exitCode: exitCode, truncated: false) }
+                await MainActor.run { liveModel.finish(exitCode: exitCode, truncated: anyTrunc) }
             }
-            return (exitCode, stdout, stderr, false)
+            return TerminalExecutionResult(
+                exitCode: exitCode,
+                stdout: stdout,
+                stderr: stderr,
+                truncated: anyTrunc,
+                stdoutTruncated: stdoutTrunc,
+                stderrTruncated: stderrTrunc,
+                totalStdoutBytes: totalOut,
+                totalStderrBytes: totalErr,
+                captureLimitBytes: captureLimit,
+                timedOut: timedOut,
+                remoteStartedAtMs: remoteStarted,
+                effectiveWorkingDirectory: finalWD
+            )
         } catch {
             if let liveModel {
                 await MainActor.run { liveModel.finish(exitCode: 127, truncated: false) }
             }
-            return (127, "", error.localizedDescription, false)
+            return TerminalExecutionResult(
+                exitCode: 127, stdout: "", stderr: error.localizedDescription,
+                truncated: false, stdoutTruncated: false, stderrTruncated: false,
+                totalStdoutBytes: 0, totalStderrBytes: 0, captureLimitBytes: 128 * 1024,
+                timedOut: false, remoteStartedAtMs: nil, effectiveWorkingDirectory: workingDirectory
+            )
         }
         #else
-        return (127, "", "Agent VM requires Apple Silicon arm64.", false)
+        return TerminalExecutionResult(
+            exitCode: 127, stdout: "", stderr: "Agent VM requires Apple Silicon arm64.",
+            truncated: false, stdoutTruncated: false, stderrTruncated: false,
+            totalStdoutBytes: 0, totalStderrBytes: 0, captureLimitBytes: 128 * 1024,
+            timedOut: false, remoteStartedAtMs: nil, effectiveWorkingDirectory: workingDirectory
+        )
         #endif
     }
 
@@ -3468,11 +5103,30 @@ actor CanonicalToolDispatcher {
 
     // MARK: - v1.1 Target-Scoped Files, Remote SSH, Bridge & Context Helpers
 
-    private static let maximumBridgeTransferBytes = 64 * 1_048_576
+    private static let maximumBridgeTransferBytes = ProjectWorkspaceSecurity.maximumBridgeTransferBytes
 
     private func buildExecutionContextMetadata() async -> ExecutionContextMetadata {
         let displayState = authority.displayStateSnapshot()
-        let mode = await MainActor.run { guiPolicyStore.executionTargetMode }
+        let activeScope = ScopedDispatchContext.current
+        let resolvedRoute: ConnectionRoutingConfig?
+        if let activeScope {
+            let store = await MainActor.run { scopedProfileStoreOverride ?? ScopedProfileStore.shared }
+            resolvedRoute = store.routingConfig(for: activeScope.connectionID)
+        } else {
+            resolvedRoute = nil
+        }
+        let effectiveTargetID = resolvedRoute?.activeTargetID ?? activeScope?.targetID
+        let effectiveScopeID = activeScope.map {
+            ProfileScopeID(connectionID: $0.connectionID, targetID: effectiveTargetID ?? $0.targetID)
+        }
+        let mode = await MainActor.run {
+            effectiveTargetID?.executionTargetMode ?? guiPolicyStore.executionTargetMode
+        }
+        let connRaw = activeScope?.connectionID.rawValue
+        let targetRaw = effectiveTargetID?.rawValue
+        let scopeRaw = effectiveScopeID?.rawValue
+        let routeLabel = resolvedRoute?.mode.protocolLabel
+
         switch mode {
         case .hostMac:
             let size = await MainActor.run { NSScreen.main?.frame.size ?? CGSize(width: 1920, height: 1080) }
@@ -3484,7 +5138,11 @@ actor CanonicalToolDispatcher {
                 displayID: did,
                 displayGeneration: displayState.generation,
                 displaySize: ExecutionDisplaySize(width: Int(size.width), height: Int(size.height)),
-                cwd: NSHomeDirectory()
+                cwd: NSHomeDirectory(),
+                connectionID: connRaw,
+                targetID: targetRaw,
+                profileScopeID: scopeRaw,
+                routingMode: routeLabel
             )
         case .virtualDisplay:
             let (did, bounds) = await MainActor.run {
@@ -3500,15 +5158,23 @@ actor CanonicalToolDispatcher {
                 displayID: did,
                 displayGeneration: displayState.generation,
                 displaySize: ExecutionDisplaySize(width: Int(bounds.width), height: Int(bounds.height)),
-                cwd: NSHomeDirectory()
+                cwd: NSHomeDirectory(),
+                connectionID: connRaw,
+                targetID: targetRaw,
+                profileScopeID: scopeRaw,
+                routingMode: routeLabel
             )
         case .agentVM:
             #if arch(arm64)
-            let (vmID, vmName) = await MainActor.run {
-                (agentVMManager?.activeVM?.id ?? "none", agentVMManager?.activeVM?.name)
+            let (vmID, vmName) = await MainActor.run { () -> (String, String?) in
+                if let effectiveTargetID, effectiveTargetID.kind == .agentVM {
+                    let vm = agentVMManager?.vms.first { $0.id.lowercased() == effectiveTargetID.instanceKey.lowercased() }
+                    return (vm?.id ?? effectiveTargetID.instanceKey, vm?.name)
+                }
+                return (agentVMManager?.activeVM?.id ?? "none", agentVMManager?.activeVM?.name)
             }
             #else
-            let (vmID, vmName): (String, String?) = ("none", nil)
+            let (vmID, vmName): (String, String?) = (effectiveTargetID?.instanceKey ?? "none", nil)
             #endif
             return ExecutionContextMetadata(
                 executionContextID: "agent-vm:\(vmID)",
@@ -3517,20 +5183,31 @@ actor CanonicalToolDispatcher {
                 displayID: 1,
                 displayGeneration: displayState.generation,
                 displaySize: ExecutionDisplaySize(width: Int(lastAgentVMLogicalSize.width), height: Int(lastAgentVMLogicalSize.height)),
-                cwd: lastRemoteCWD
+                cwd: effectiveTargetID.flatMap { lastRemoteCWDByTarget[$0] } ?? lastRemoteCWD,
+                connectionID: connRaw,
+                targetID: targetRaw,
+                profileScopeID: scopeRaw,
+                routingMode: routeLabel
             )
         case .remoteSSH:
-            let (profile, telemetry) = await MainActor.run {
-                (sshConnectionManager?.selectedProfile, sshConnectionManager?.telemetry)
+            let (profile, telemetry) = await MainActor.run { () -> (SSHTargetProfile?, SSHTargetTelemetrySnapshot?) in
+                if let effectiveTargetID, effectiveTargetID.kind == .remoteSSH,
+                   let match = sshConnectionManager?.profile(forTargetID: effectiveTargetID.instanceKey) {
+                    let meta = sshConnectionManager?.sessionMetadata(forTargetID: match.id)
+                    let snap = meta.map { SSHTargetTelemetrySnapshot(metadata: $0, rttMs: nil) }
+                    return (match, snap)
+                }
+                return (sshConnectionManager?.selectedProfile, sshConnectionManager?.telemetry)
             }
-            let targetID = profile?.id ?? "none"
+            let targetID = profile?.id ?? effectiveTargetID?.instanceKey ?? "none"
             let dSize: ExecutionDisplaySize = {
                 if let t = telemetry, t.logicalWidth > 0, t.logicalHeight > 0 {
                     return ExecutionDisplaySize(width: t.logicalWidth, height: t.logicalHeight)
                 }
+                let cachedSize = effectiveTargetID.flatMap { lastRemoteSSHLogicalSizeByTarget[$0] } ?? lastRemoteSSHLogicalSize
                 return ExecutionDisplaySize(
-                    width: Int(lastRemoteSSHLogicalSize.width),
-                    height: Int(lastRemoteSSHLogicalSize.height)
+                    width: Int(cachedSize.width),
+                    height: Int(cachedSize.height)
                 )
             }()
             return ExecutionContextMetadata(
@@ -3541,7 +5218,11 @@ actor CanonicalToolDispatcher {
                 displayID: 1,
                 displayGeneration: displayState.generation,
                 displaySize: dSize,
-                cwd: lastRemoteCWD ?? profile?.pinnedRemoteRoot
+                cwd: (effectiveTargetID.flatMap { lastRemoteCWDByTarget[$0] } ?? lastRemoteCWD) ?? profile?.pinnedRemoteRoot,
+                connectionID: connRaw,
+                targetID: targetRaw,
+                profileScopeID: scopeRaw,
+                routingMode: routeLabel
             )
         }
     }
@@ -3591,7 +5272,13 @@ actor CanonicalToolDispatcher {
         onStderrChunk: (@Sendable (String) -> Void)? = nil
     ) async throws -> AgentVMVsockResponse {
         if isRemoteSSH {
-            guard let transport = await MainActor.run(body: { sshConnectionManager?.currentTransport }) else {
+            let scopedSSHTargetID = ScopedDispatchContext.current?.targetID.instanceKey
+            guard let transport = await MainActor.run(body: { () -> SSHGuestTransport? in
+                if let scopedSSHTargetID {
+                    return sshConnectionManager?.transport(forTargetID: scopedSSHTargetID)
+                }
+                return sshConnectionManager?.currentTransport
+            }) else {
                 throw NSError(
                     domain: "ShermanSt.RemoteSSH",
                     code: 1,
@@ -3854,10 +5541,64 @@ actor CanonicalToolDispatcher {
 
     // MARK: - Remote SSH Tool Handlers
 
+    private func remoteSSHDisplayFailClosedReason() async -> String? {
+        let scopedTargetKey = ScopedDispatchContext.current?.targetID.instanceKey
+        let canAttemptAutoWake: Bool = await MainActor.run {
+            guard let mgr = sshConnectionManager else {
+                return false
+            }
+            if let scopedTargetKey, let meta = mgr.sessionMetadata(forTargetID: scopedTargetKey) {
+                let state = meta["display_state"]?.stringValue ?? "active"
+                let detail = meta["display_state_detail"]?.stringValue ?? ""
+                return state == "locked_or_blanked" && detail.localizedCaseInsensitiveContains("DPMS")
+            }
+            let detail = mgr.displayStateDetail
+            let isDPMSOnly = (detail ?? "").localizedCaseInsensitiveContains("DPMS")
+            return mgr.displayState == .lockedOrBlanked && isDPMSOnly
+        }
+        if canAttemptAutoWake, let mgr = sshConnectionManager {
+            await mgr.wakeExistingDisplay(unlockSessionWithSudo: false, sudoPassword: nil)
+        }
+        return await MainActor.run {
+            guard let mgr = sshConnectionManager else { return nil }
+            if let scopedTargetKey, let meta = mgr.sessionMetadata(forTargetID: scopedTargetKey) {
+                let stateRaw = meta["display_state"]?.stringValue ?? ((meta["has_display"]?.boolValue ?? true) ? "active" : "headless")
+                let detail = meta["display_state_detail"]?.stringValue
+                if stateRaw == "locked_or_blanked" {
+                    let base = detail ?? "DISPLAY_LOCKED: Remote desktop display is locked or blanked."
+                    if base.contains("Unlock") || base.contains("Virtual Desktop") { return base }
+                    return "\(base) Unlock the screen locally, click Wake / Enter Sudo Password in Sherman St, or switch Remote Desktop mode to Virtual Desktop."
+                }
+                if stateRaw == "portal_consent_required" {
+                    return detail ?? "PORTAL_CONSENT_REQUIRED: Remote Wayland desktop requires ScreenCast portal consent. Switch to Virtual Desktop in Sherman St."
+                }
+                return nil
+            }
+            switch mgr.displayState {
+            case .lockedOrBlanked:
+                let base = mgr.displayStateDetail
+                    ?? "DISPLAY_LOCKED: Remote desktop display is locked or blanked."
+                if base.contains("Unlock") || base.contains("Virtual Desktop") {
+                    return base
+                }
+                return "\(base) Unlock the screen locally, click Wake / Enter Sudo Password in Sherman St, or switch Remote Desktop mode to Virtual Desktop."
+            case .portalConsentRequired:
+                return mgr.displayStateDetail
+                    ?? "PORTAL_CONSENT_REQUIRED: Remote Wayland desktop requires ScreenCast portal consent. Switch to Virtual Desktop in Sherman St."
+            case .active, .headless:
+                return nil
+            }
+        }
+    }
+
     private func dispatchAppOpenToRemoteSSH(
         bundleID: String,
         transport: ActivityTransport
     ) async -> ToolDispatchResponse {
+        if let blockedReason = await remoteSSHDisplayFailClosedReason() {
+            await record(transport: transport, operation: "app.open", target: "SSH:\(bundleID)", outcome: .blocked, detail: blockedReason)
+            return .error(blockedReason)
+        }
         do {
             let response = try await dispatchTargetRPC(
                 method: "app.open",
@@ -3883,7 +5624,7 @@ actor CanonicalToolDispatcher {
         operationID: String,
         command: String,
         workingDirectory: String?
-    ) async -> (exitCode: Int32, stdout: String, stderr: String, truncated: Bool) {
+    ) async -> TerminalExecutionResult {
         activeRemoteTerminalOperationID = operationID
         defer {
             if activeRemoteTerminalOperationID == operationID {
@@ -3894,11 +5635,19 @@ actor CanonicalToolDispatcher {
             "command": .string(command),
             "timeout_seconds": .int(Int(Self.terminalTimeoutSeconds))
         ]
-        let effectiveCWD = (workingDirectory?.isEmpty == false) ? workingDirectory : lastRemoteCWD
+        let targetIDKey = ScopedDispatchContext.current?.targetID
+        let cachedCWD = targetIDKey.flatMap { lastRemoteCWDByTarget[$0] } ?? lastRemoteCWD
+        let effectiveCWD = (workingDirectory?.isEmpty == false) ? workingDirectory : cachedCWD
         if let effectiveCWD, !effectiveCWD.isEmpty {
             args["working_directory"] = .string(effectiveCWD)
         }
-        let targetAlias = await MainActor.run { sshConnectionManager?.selectedProfile?.alias ?? "Remote SSH" }
+        let targetAlias = await MainActor.run {
+            if let key = targetIDKey?.instanceKey,
+               let match = sshConnectionManager?.profile(forTargetID: key) {
+                return match.alias
+            }
+            return sshConnectionManager?.selectedProfile?.alias ?? "Remote SSH"
+        }
         let liveModel = self.liveTerminalModel
         if let liveModel {
             let manager = self.sshConnectionManager
@@ -3932,21 +5681,53 @@ actor CanonicalToolDispatcher {
                     }
                 }
             )
-            if let cwd = response.metadata?["cwd"]?.stringValue, !cwd.isEmpty {
-                lastRemoteCWD = cwd
+            let finalWD = response.metadata?["working_directory"]?.stringValue
+                ?? response.metadata?["cwd"]?.stringValue
+                ?? effectiveCWD
+            if let finalWD, !finalWD.isEmpty {
+                lastRemoteCWD = finalWD
+                if let targetIDKey {
+                    lastRemoteCWDByTarget[targetIDKey] = finalWD
+                }
             }
             let exitCode = Int32(response.metadata?["exit_code"]?.intValue ?? (response.ok ? 0 : 1))
             let stdout = response.metadata?["stdout"]?.stringValue ?? response.text ?? ""
             let stderr = response.metadata?["stderr"]?.stringValue ?? response.errorMessage ?? ""
+            let stdoutTrunc = response.metadata?["stdout_truncated"]?.boolValue ?? false
+            let stderrTrunc = response.metadata?["stderr_truncated"]?.boolValue ?? false
+            let anyTrunc = response.metadata?["truncated"]?.boolValue ?? (stdoutTrunc || stderrTrunc)
+            let captureLimit = response.metadata?["capture_limit_bytes"]?.intValue ?? (128 * 1024)
+            let totalOut = response.metadata?["total_stdout_bytes"]?.intValue ?? stdout.utf8.count
+            let totalErr = response.metadata?["total_stderr_bytes"]?.intValue ?? stderr.utf8.count
+            let timedOut = response.metadata?["timed_out"]?.boolValue ?? false
+            let remoteStarted = response.metadata?["remote_started_at_ms"]?.intValue.map(Int64.init)
             if let liveModel {
-                await MainActor.run { liveModel.finish(exitCode: exitCode, truncated: false) }
+                await MainActor.run { liveModel.finish(exitCode: exitCode, truncated: anyTrunc) }
             }
-            return (exitCode, stdout, stderr, false)
+            return TerminalExecutionResult(
+                exitCode: exitCode,
+                stdout: stdout,
+                stderr: stderr,
+                truncated: anyTrunc,
+                stdoutTruncated: stdoutTrunc,
+                stderrTruncated: stderrTrunc,
+                totalStdoutBytes: totalOut,
+                totalStderrBytes: totalErr,
+                captureLimitBytes: captureLimit,
+                timedOut: timedOut,
+                remoteStartedAtMs: remoteStarted,
+                effectiveWorkingDirectory: finalWD
+            )
         } catch {
             if let liveModel {
                 await MainActor.run { liveModel.finish(exitCode: 127, truncated: false) }
             }
-            return (127, "", error.localizedDescription, false)
+            return TerminalExecutionResult(
+                exitCode: 127, stdout: "", stderr: error.localizedDescription,
+                truncated: false, stdoutTruncated: false, stderrTruncated: false,
+                totalStdoutBytes: 0, totalStderrBytes: 0, captureLimitBytes: 128 * 1024,
+                timedOut: false, remoteStartedAtMs: nil, effectiveWorkingDirectory: effectiveCWD
+            )
         }
     }
 
@@ -3959,6 +5740,10 @@ actor CanonicalToolDispatcher {
         stepID: UUID? = nil,
         transport: ActivityTransport
     ) async -> ToolDispatchResponse {
+        if let blockedReason = await remoteSSHDisplayFailClosedReason() {
+            await record(transport: transport, operation: "screen.capture", target: "Remote SSH Display", outcome: .blocked, detail: blockedReason)
+            return .error(blockedReason)
+        }
         var args: [String: AgentVMJSONValue] = [
             "max_width": .int(maxWidth),
             "format": .string(format)
@@ -4174,6 +5959,58 @@ actor CanonicalToolDispatcher {
         return response
     }
 
+    private func dispatchGUIDragToRemoteSSH(
+        startX: Double,
+        startY: Double,
+        endX: Double,
+        endY: Double,
+        button: String,
+        durationMs: Int,
+        summary: String,
+        stepID: UUID?,
+        transport: ActivityTransport
+    ) async -> ToolDispatchResponse {
+        let response = await dispatchSimpleGUIActionToRemoteSSH(
+            method: "gui.drag",
+            operation: "gui.drag",
+            targetSummary: "Remote SSH (\(Int(startX)), \(Int(startY))) -> (\(Int(endX)), \(Int(endY)))",
+            arguments: [
+                "start_x": .double(startX),
+                "start_y": .double(startY),
+                "end_x": .double(endX),
+                "end_y": .double(endY),
+                "button": .string(button),
+                "duration_ms": .int(durationMs)
+            ],
+            successText: "Dragged (\(Int(startX)), \(Int(startY))) -> (\(Int(endX)), \(Int(endY))) [\(button)] on Remote SSH target.",
+            summary: "SSH \(summary)",
+            transport: transport
+        )
+        if response.status == "ok" {
+            let sshSize = lastRemoteSSHLogicalSize
+            await recordReticleAndFlightFrame(
+                localPoint: CGPoint(x: endX, y: endY),
+                logicalSize: sshSize,
+                sourceLabel: "REMOTE SSH",
+                actionLabel: summary,
+                stepID: stepID,
+                snapshotImage: nil
+            )
+            return .ok(structuredGUIActionJSON(
+                action: "gui.drag",
+                x: endX,
+                y: endY,
+                extra: ["start_x": startX, "start_y": startY, "end_x": endX, "end_y": endY, "button": button, "duration_ms": durationMs],
+                executionTarget: "remote_ssh",
+                displayID: 1,
+                logicalWidth: Int(sshSize.width),
+                logicalHeight: Int(sshSize.height),
+                focusedApp: "remote-ssh"
+            ))
+        }
+        return response
+    }
+
     private func dispatchSimpleGUIActionToRemoteSSH(
         method: String,
         operation: String,
@@ -4183,6 +6020,10 @@ actor CanonicalToolDispatcher {
         summary: String,
         transport: ActivityTransport
     ) async -> ToolDispatchResponse {
+        if let blockedReason = await remoteSSHDisplayFailClosedReason() {
+            await record(transport: transport, operation: operation, target: targetSummary, outcome: .blocked, detail: blockedReason)
+            return .error(blockedReason)
+        }
         do {
             let response = try await dispatchTargetRPC(
                 method: method,
@@ -4262,7 +6103,12 @@ actor CanonicalToolDispatcher {
                 windowTitle: windowTitle
             )
         )
-        let allowlisted = appAllowlistStore.isAllowedTargetApp(identifier: effectiveID, name: effectiveName)
+        let allowlisted: Bool
+        if let activeScope = ScopedDispatchContext.current {
+            allowlisted = activeScope.profile.isAppAllowed(identifier: effectiveID, name: effectiveName)
+        } else {
+            allowlisted = appAllowlistStore.isAllowedTargetApp(identifier: effectiveID, name: effectiveName)
+        }
         let nonAllowlisted = allowlisted
             ? nil
             : "Open window '\(label)' on \(modeLabel) is not on Sherman St's allowlist."
@@ -4284,7 +6130,9 @@ actor CanonicalToolDispatcher {
         arguments: [String: Any],
         transport: ActivityTransport
     ) async -> ToolDispatchResponse {
-        guard let sourceRoot = boundedString(arguments["source_root"], max: 64),
+        let acceptedAtMs = Self.nowEpochMs()
+        guard Set(arguments.keys).isSubset(of: Set(["source_root", "relative_path", "target_path", "purpose", "idempotency_key"])),
+              let sourceRoot = boundedString(arguments["source_root"], max: 64),
               ["workspace", "project", "home"].contains(sourceRoot),
               let relativePath = boundedString(arguments["relative_path"], max: 4_096),
               let targetPath = boundedString(arguments["target_path"], max: 4_096),
@@ -4295,12 +6143,29 @@ actor CanonicalToolDispatcher {
             await record(transport: transport, operation: "bridge.push_to_target", target: "-", outcome: .blocked, detail: "Invalid bridge.push_to_target arguments.")
             return .error("Invalid bridge.push_to_target arguments: source_root ('workspace'|'project'|'home'), relative_path, target_path, and purpose are required.")
         }
+        let idempotencyKey: String?
+        if let rawIdem = arguments["idempotency_key"] {
+            guard let key = boundedString(rawIdem, max: 256) else {
+                await record(transport: transport, operation: "bridge.push_to_target", target: normalizedTargetPath, outcome: .blocked, detail: "Invalid idempotency_key.")
+                return .error("Invalid bridge.push_to_target arguments: invalid idempotency_key.")
+            }
+            idempotencyKey = key
+        } else {
+            idempotencyKey = nil
+        }
 
         if Self.isBlockedBridgeMacPath(sourceComponents) {
             await record(transport: transport, operation: "bridge.push_to_target", target: "\(sourceRoot):/\(relativePath)", outcome: .blocked, detail: "Refused bridging credential directory (.ssh or Keychains).")
             return .error("Access denied: Sherman St blocks bridging credential directories (.ssh, Keychains).")
         }
 
+        if let activeScope = ScopedDispatchContext.current {
+            guard activeScope.profile.bridgePushEnabled else {
+                let msg = "Bridge uploads are disabled for \(activeScope.connectionID.displayName) → \(activeScope.targetDisplayName)."
+                await record(transport: transport, operation: "bridge.push_to_target", target: normalizedTargetPath, outcome: .denied, detail: msg)
+                return .error(msg)
+            }
+        }
         let routing = await evaluateRouting(for: .bridgePushToTarget)
         let isSSH: Bool
         switch routing {
@@ -4325,6 +6190,12 @@ actor CanonicalToolDispatcher {
             case let .resolved(resolved):
                 do {
                     fileData = try resolved.store.readFile(rootURL: resolved.rootURL, relativePath: resolved.scopedRelativePath, maxBytes: Self.maximumBridgeTransferBytes)
+                } catch let fsErr as ProjectWorkspaceFSError {
+                    let msg = fsErr.localizedDescription
+                    let code = RemoteTargetErrorCode.classify(errorMessage: msg)
+                    let formatted = msg.hasPrefix("\(code.rawValue):") ? msg : "\(code.rawValue): \(msg)"
+                    await record(transport: transport, operation: "bridge.push_to_target", target: "\(sourceRoot):/\(relativePath)", outcome: .failed, detail: formatted)
+                    return .error(formatted)
                 } catch {
                     await record(transport: transport, operation: "bridge.push_to_target", target: "\(sourceRoot):/\(relativePath)", outcome: .failed, detail: "Host source read failed.")
                     return .error("Unable to read source file '\(relativePath)' safely in '\(sourceRoot)'.")
@@ -4333,10 +6204,21 @@ actor CanonicalToolDispatcher {
         } else {
             guard let mountedVolumeService,
                   let root = await mountedVolumeService.prepareOperationRoot(identifier: "home"),
-                  let descriptor = try? root.descriptorRoot.openRegularFileForProtectedRead(pathComponents: sourceComponents),
-                  let bytes = readBoundedBytes(from: descriptor.descriptor, maxBytes: Self.maximumBridgeTransferBytes) else {
+                  let descriptor = try? root.descriptorRoot.openRegularFileForProtectedRead(pathComponents: sourceComponents) else {
                 await record(transport: transport, operation: "bridge.push_to_target", target: "home:/\(relativePath)", outcome: .failed, detail: "Host home source file unavailable or symlink.")
-                return .error("Unable to open regular file '\(relativePath)' safely in 'home' (symlinks and files > 64 MiB are rejected).")
+                return .error("\(RemoteTargetErrorCode.pathNotFound.rawValue): Unable to open regular file '\(relativePath)' safely in 'home' (symlinks and missing files are rejected).")
+            }
+            var st = stat()
+            if Darwin.fstat(descriptor.descriptor, &st) == 0,
+               st.st_size > Int64(Self.maximumBridgeTransferBytes) {
+                let msg = "\(RemoteTargetErrorCode.payloadTooLarge.rawValue): Source file 'home:/\(relativePath)' (\(st.st_size) bytes) exceeds 64 MiB bridge transfer limit."
+                await record(transport: transport, operation: "bridge.push_to_target", target: "home:/\(relativePath)", outcome: .blocked, detail: msg)
+                return .error(msg)
+            }
+            guard let bytes = readBoundedBytes(from: descriptor.descriptor, maxBytes: Self.maximumBridgeTransferBytes) else {
+                let msg = "\(RemoteTargetErrorCode.payloadTooLarge.rawValue): Unable to read regular file 'home:/\(relativePath)' (exceeds 64 MiB bridge limit)."
+                await record(transport: transport, operation: "bridge.push_to_target", target: "home:/\(relativePath)", outcome: .failed, detail: msg)
+                return .error(msg)
             }
             if case .privateKey = PrivateKeyFormatProbe.inspect(bytes, inspectionAuthorized: true) {
                 await record(transport: transport, operation: "bridge.push_to_target", target: "home:/\(relativePath)", outcome: .blocked, detail: "Refused bridging private key file.")
@@ -4346,13 +6228,14 @@ actor CanonicalToolDispatcher {
         }
 
         let sha256 = sha256Hex(fileData)
+        let scopedTargetKey = ScopedDispatchContext.current?.targetID.instanceKey
         let (targetID, targetBadge, targetTint) = await MainActor.run { () -> (String, String, String) in
             if isSSH {
-                let p = sshConnectionManager?.selectedProfile
+                let p = scopedTargetKey.flatMap { sshConnectionManager?.profile(forTargetID: $0) } ?? sshConnectionManager?.selectedProfile
                 return (p?.id ?? "remote-ssh", "REMOTE SSH · \(p?.alias ?? "SSH")", "teal")
             } else {
                 #if arch(arm64)
-                let vm = agentVMManager?.activeVM
+                let vm = scopedTargetKey.flatMap { key in agentVMManager?.vms.first { $0.id.lowercased() == key.lowercased() } } ?? agentVMManager?.activeVM
                 return (vm?.id ?? "agent-vm", "AGENT VM · \(vm?.name ?? "VM")", "cyan")
                 #else
                 return ("agent-vm", "AGENT VM", "cyan")
@@ -4387,10 +6270,16 @@ actor CanonicalToolDispatcher {
         }
 
         // Stream binary chunks over 0x10 fileChunk + verify SHA-256 commit ack.
+        let dispatchedAtMs = Self.nowEpochMs()
         do {
             let total = UInt64(fileData.count)
             if isSSH {
-                guard let sshTransport = await MainActor.run(body: { sshConnectionManager?.currentTransport }) else {
+                guard let sshTransport = await MainActor.run(body: { () -> SSHGuestTransport? in
+                    if let scopedTargetKey {
+                        return sshConnectionManager?.transport(forTargetID: scopedTargetKey)
+                    }
+                    return sshConnectionManager?.currentTransport
+                }) else {
                     return .error("\(RemoteTargetErrorCode.agentUnreachable.rawValue): Remote SSH disconnected before upload.")
                 }
                 let manager = self.sshConnectionManager
@@ -4412,15 +6301,21 @@ actor CanonicalToolDispatcher {
                     }
                 )
                 await MainActor.run { manager?.updateTransferProgress(nil) }
+                let completedAtMs = Self.nowEpochMs()
                 await record(transport: transport, operation: "bridge.push_to_target", target: normalizedTargetPath, outcome: .succeeded, detail: "Pushed \(fileData.count) bytes (SHA-256 verified).")
-                let payload: [String: Any] = [
+                var payload: [String: Any] = [
                     "status": "ok",
+                    "request_id": operationID,
+                    "accepted_at_ms": acceptedAtMs,
+                    "dispatched_at_ms": dispatchedAtMs,
+                    "completed_at_ms": completedAtMs,
                     "direction": "push",
                     "target_path": normalizedTargetPath,
                     "bytes_transferred": fileData.count,
                     "sha256": ack.sha256 ?? sha256,
                     "committed": ack.committed
                 ]
+                if let idempotencyKey { payload["idempotency_key"] = idempotencyKey }
                 let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .prettyPrinted])) ?? Data()
                 return .ok(String(data: data, encoding: .utf8) ?? "{}")
             } else {
@@ -4432,15 +6327,21 @@ actor CanonicalToolDispatcher {
                     targetPath: normalizedTargetPath,
                     expectedSHA256: sha256
                 )
+                let completedAtMs = Self.nowEpochMs()
                 await record(transport: transport, operation: "bridge.push_to_target", target: normalizedTargetPath, outcome: .succeeded, detail: "Pushed \(fileData.count) bytes to Agent VM (SHA-256 verified).")
-                let payload: [String: Any] = [
+                var payload: [String: Any] = [
                     "status": "ok",
+                    "request_id": operationID,
+                    "accepted_at_ms": acceptedAtMs,
+                    "dispatched_at_ms": dispatchedAtMs,
+                    "completed_at_ms": completedAtMs,
                     "direction": "push",
                     "target_path": normalizedTargetPath,
                     "bytes_transferred": fileData.count,
                     "sha256": ack.sha256 ?? sha256,
                     "committed": ack.committed
                 ]
+                if let idempotencyKey { payload["idempotency_key"] = idempotencyKey }
                 let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .prettyPrinted])) ?? Data()
                 return .ok(String(data: data, encoding: .utf8) ?? "{}")
                 #else
@@ -4459,7 +6360,9 @@ actor CanonicalToolDispatcher {
         arguments: [String: Any],
         transport: ActivityTransport
     ) async -> ToolDispatchResponse {
-        guard let targetPath = boundedString(arguments["target_path"], max: 4_096),
+        let acceptedAtMs = Self.nowEpochMs()
+        guard Set(arguments.keys).isSubset(of: Set(["target_path", "destination_root", "relative_path", "purpose", "idempotency_key"])),
+              let targetPath = boundedString(arguments["target_path"], max: 4_096),
               let destRoot = boundedString(arguments["destination_root"], max: 64),
               (destRoot == "workspace" || destRoot == "project"),
               let relativePath = boundedString(arguments["relative_path"], max: 4_096),
@@ -4467,6 +6370,16 @@ actor CanonicalToolDispatcher {
               let normalizedTargetPath = validatedTargetRelativePath(targetPath, allowDot: false) else {
             await record(transport: transport, operation: "bridge.pull_from_target", target: "-", outcome: .blocked, detail: "Invalid bridge.pull_from_target arguments.")
             return .error("Invalid bridge.pull_from_target arguments: target_path, destination_root ('workspace'|'project'), relative_path, and purpose are required.")
+        }
+        let idempotencyKey: String?
+        if let rawIdem = arguments["idempotency_key"] {
+            guard let key = boundedString(rawIdem, max: 256) else {
+                await record(transport: transport, operation: "bridge.pull_from_target", target: normalizedTargetPath, outcome: .blocked, detail: "Invalid idempotency_key.")
+                return .error("Invalid bridge.pull_from_target arguments: invalid idempotency_key.")
+            }
+            idempotencyKey = key
+        } else {
+            idempotencyKey = nil
         }
 
         let resolvedDest: ResolvedWorkspaceTarget
@@ -4478,6 +6391,13 @@ actor CanonicalToolDispatcher {
             resolvedDest = resolved
         }
 
+        if let activeScope = ScopedDispatchContext.current {
+            guard activeScope.profile.bridgePullEnabled else {
+                let msg = "Bridge downloads are disabled for \(activeScope.connectionID.displayName) → \(activeScope.targetDisplayName)."
+                await record(transport: transport, operation: "bridge.pull_from_target", target: normalizedTargetPath, outcome: .denied, detail: msg)
+                return .error(msg)
+            }
+        }
         let routing = await evaluateRouting(for: .bridgePullFromTarget)
         let isSSH: Bool
         switch routing {
@@ -4493,10 +6413,17 @@ actor CanonicalToolDispatcher {
         }
 
         // Pull into isolated memory buffer first so we can verify SHA-256 and exact byte count BEFORE requesting host disk write approval.
+        let scopedPullTargetKey = ScopedDispatchContext.current?.targetID.instanceKey
+        let dispatchedAtMs = Self.nowEpochMs()
         let downloaded: (data: Data, sha256: String)
         do {
             if isSSH {
-                guard let sshTransport = await MainActor.run(body: { sshConnectionManager?.currentTransport }) else {
+                guard let sshTransport = await MainActor.run(body: { () -> SSHGuestTransport? in
+                    if let scopedPullTargetKey {
+                        return sshConnectionManager?.transport(forTargetID: scopedPullTargetKey)
+                    }
+                    return sshConnectionManager?.currentTransport
+                }) else {
                     return .error("\(RemoteTargetErrorCode.agentUnreachable.rawValue): Remote SSH disconnected.")
                 }
                 let manager = self.sshConnectionManager
@@ -4539,11 +6466,11 @@ actor CanonicalToolDispatcher {
 
         let (targetID, targetBadge, targetTint) = await MainActor.run { () -> (String, String, String) in
             if isSSH {
-                let p = sshConnectionManager?.selectedProfile
+                let p = scopedPullTargetKey.flatMap { sshConnectionManager?.profile(forTargetID: $0) } ?? sshConnectionManager?.selectedProfile
                 return (p?.id ?? "remote-ssh", "REMOTE SSH · \(p?.alias ?? "SSH")", "teal")
             } else {
                 #if arch(arm64)
-                let vm = agentVMManager?.activeVM
+                let vm = scopedPullTargetKey.flatMap { key in agentVMManager?.vms.first { $0.id.lowercased() == key.lowercased() } } ?? agentVMManager?.activeVM
                 return (vm?.id ?? "agent-vm", "AGENT VM · \(vm?.name ?? "VM")", "cyan")
                 #else
                 return ("agent-vm", "AGENT VM", "cyan")
@@ -4588,8 +6515,13 @@ actor CanonicalToolDispatcher {
                 resolvedDest.manager.refreshActiveListings()
             }
             await record(transport: transport, operation: "bridge.pull_from_target", target: "\(destRoot):/\(relativePath)", outcome: .succeeded, detail: "Pulled \(downloaded.data.count) bytes (SHA-256 verified) to host workspace.")
-            let payload: [String: Any] = [
+            let completedAtMs = Self.nowEpochMs()
+            var payload: [String: Any] = [
                 "status": "ok",
+                "request_id": operationID,
+                "accepted_at_ms": acceptedAtMs,
+                "dispatched_at_ms": dispatchedAtMs,
+                "completed_at_ms": completedAtMs,
                 "direction": "pull",
                 "target_path": normalizedTargetPath,
                 "destination_root": destRoot,
@@ -4597,6 +6529,7 @@ actor CanonicalToolDispatcher {
                 "bytes_transferred": downloaded.data.count,
                 "sha256": downloaded.sha256
             ]
+            if let idempotencyKey { payload["idempotency_key"] = idempotencyKey }
             let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .prettyPrinted])) ?? Data()
             return .ok(String(data: data, encoding: .utf8) ?? "{}")
         } catch {
@@ -4631,13 +6564,18 @@ actor CanonicalToolDispatcher {
         outcome: ActivityOutcome,
         detail: String
     ) async {
+        let activeScope = ScopedDispatchContext.current
         await MainActor.run {
             activityLog.record(
                 transport: transport,
                 operation: operation,
                 targetSummary: target,
                 outcome: outcome,
-                detail: detail
+                detail: detail,
+                connectionIDRaw: activeScope?.connectionID.rawValue,
+                connectionDisplayName: activeScope?.connectionID.displayName,
+                targetIDRaw: activeScope?.targetID.rawValue,
+                targetDisplayName: activeScope?.targetDisplayName
             )
         }
     }

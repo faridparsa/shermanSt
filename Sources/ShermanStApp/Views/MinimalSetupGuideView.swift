@@ -10,9 +10,23 @@ private final class MinimalSetupGuideViewModel: ObservableObject {
     @Published var selectedMode: ExecutionTargetMode = .hostMac
     private var feedbackTask: Task<Void, Never>?
 
+    var installedAppBundlePath: String {
+        let path = Bundle.main.bundlePath
+        if path.hasSuffix(".app"),
+           !path.contains("/.build/"),
+           !path.contains("/DerivedData/") {
+            return path
+        }
+        return "/Applications/Sherman St.app"
+    }
+
+    var quarantineClearCommand: String {
+        "xattr -dr com.apple.quarantine \"\(installedAppBundlePath)\""
+    }
+
     func copyQuarantineCommand() {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString("xattr -dr com.apple.quarantine \"/Applications/Sherman St.app\"", forType: .string)
+        NSPasteboard.general.setString(quarantineClearCommand, forType: .string)
         copiedQuarantineCommand = true
         scheduleClear()
     }
@@ -211,7 +225,7 @@ struct MinimalSetupGuideView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     HStack(spacing: 8) {
-                        Text("xattr -dr com.apple.quarantine \"/Applications/Sherman St.app\"")
+                        Text(model.quarantineClearCommand)
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(ObsidianPalette.emerald)
                             .textSelection(.enabled)

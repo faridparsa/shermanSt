@@ -21,15 +21,24 @@ struct MCPStdioServer {
     private let diagnostics = FileHandle.standardError
     private let peerSocketPath: String
     private let mode: Mode
+    private let connectionID: String?
 
-    init(peerSocketPath: String, mode: Mode = .tunnelPeer) {
+    init(peerSocketPath: String, mode: Mode = .tunnelPeer, connectionID: String? = nil) {
         self.peerSocketPath = peerSocketPath
         self.mode = mode
+        let trimmed = connectionID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.connectionID = (trimmed?.isEmpty == false) ? trimmed : nil
     }
 
     #if DEBUG
     func runStdioForTesting(peerFD: Int32) -> Int32 {
         let controlClient = MCPPeerControlClient(fileDescriptor: peerFD)
+        if mode == .localStdio, let connectionID {
+            if case .failure = controlClient.sendClientIdentity(connectionID) {
+                log("Failed to transmit client identity over local peer control channel")
+                return 78
+            }
+        }
         return runStdio(peerFD: peerFD, controlClient: controlClient)
     }
     #endif
@@ -48,6 +57,12 @@ struct MCPStdioServer {
         }
         defer { _ = Darwin.close(peerFD) }
         let controlClient = MCPPeerControlClient(fileDescriptor: peerFD)
+        if mode == .localStdio, let connectionID {
+            if case .failure = controlClient.sendClientIdentity(connectionID) {
+                log("Failed to transmit client identity over local peer control channel")
+                return 78
+            }
+        }
         return runStdio(peerFD: peerFD, controlClient: controlClient)
     }
 
@@ -429,7 +444,9 @@ struct MCPStdioServer {
                 case "invalid_request":
                     let code = (admission["code"] as? String) ?? "invalid_request"
                     let detail: String
-                    if code == "invalidArguments" && toolName.hasPrefix("file.") {
+                    if code == "commandTooLong" {
+                        detail = "INVALID_ARGUMENT: terminal.run command exceeds the maximum 16,384-character limit. Write or push larger scripts using file.write(root_id: \"target\", ...) or bridge.push_to_target and execute the script file instead."
+                    } else if code == "invalidArguments" && toolName.hasPrefix("file.") {
                         detail = "Invalid tool request (invalidArguments): use root_id 'home', 'workspace', 'project', or 'mounted-volume:<uuid>' and a relative path without leading '/' or '..' (e.g., 'Downloads' instead of '/Users/.../Downloads')."
                     } else if code == "invalidArguments" && toolName == "app.open" {
                         detail = "Invalid app.open arguments (invalidArguments): pass bundle_identifier as a macOS reverse-DNS bundle ID (e.g., 'com.apple.finder') or a Linux application executable name (e.g., 'xfce4-terminal') when targeting a Linux Agent VM."

@@ -555,6 +555,22 @@ struct ShermanStApp: App {
         )
         connectionManager = connManager
 
+        #if arch(arm64)
+        ScopedProfileStore.shared.configureDisplayNameProviders(
+            sshProfiles: { [weak sshManager] in sshManager?.profiles ?? [] },
+            agentVMs: { [weak vmManager] in vmManager?.vms ?? [] },
+            httpClients: { [weak connManager] in connManager?.namedHTTPClients ?? [] },
+            tunnelID: { [weak connManager] in connManager?.tunnelID ?? "" }
+        )
+        #else
+        ScopedProfileStore.shared.configureDisplayNameProviders(
+            sshProfiles: { [weak sshManager] in sshManager?.profiles ?? [] },
+            agentVMs: { [] },
+            httpClients: { [weak connManager] in connManager?.namedHTTPClients ?? [] },
+            tunnelID: { [weak connManager] in connManager?.tunnelID ?? "" }
+        )
+        #endif
+
         let miniHUD = MiniSupervisionHUDController(
             policyStore: .shared,
             themeStore: theme,
@@ -1387,45 +1403,47 @@ private struct ShermanStRootView: View {
             )
         }
         .sheet(item: activeApprovalSheetBinding) { challenge in
-            ZStack {
-                if themeStore.showsTechnicalDotGrid {
-                    ObsidianTechnicalGridBackground(themeStore: themeStore)
+            VStack(alignment: .leading, spacing: 10) {
+                if approvalCenterModel.pendingChallenges.count > 1 {
+                    Text("\(approvalCenterModel.pendingChallenges.count) approvals queued — reviewing first")
+                        .font(.system(.caption, design: .monospaced).weight(.semibold))
+                        .lineLimit(1)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(ObsidianPalette.amber.opacity(0.20), in: Capsule())
+                        .overlay(Capsule().stroke(ObsidianPalette.amber.opacity(0.45), lineWidth: 1))
                 }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        if approvalCenterModel.pendingChallenges.count > 1 {
-                            Text("\(approvalCenterModel.pendingChallenges.count) approvals queued — reviewing first")
-                                .font(.system(.caption, design: .monospaced).weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(ObsidianPalette.amber.opacity(0.20), in: Capsule())
-                                .overlay(Capsule().stroke(ObsidianPalette.amber.opacity(0.45), lineWidth: 1))
-                        }
-                        let challengeMeta = approvalCenterModel.metadata(for: challenge.id)
-                        ApprovalPromptView(
-                            challenge: challenge,
-                            metadata: challengeMeta,
-                            onApprove: {
-                                Task { await approvalCenterModel.approve(challengeID: challenge.id) }
-                            },
-                            onApproveAndAddToAllowlist: challengeMeta?.addToAllowlistAction != nil ? {
-                                Task { await approvalCenterModel.approveAndAddToAllowlist(challengeID: challenge.id) }
-                            } : nil,
-                            onDecline: {
-                                Task { await approvalCenterModel.decline(challengeID: challenge.id) }
-                            }
-                        )
-                        .padding(18)
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(ObsidianPalette.amber.opacity(0.35), lineWidth: 1)
-                        )
+                let challengeMeta = approvalCenterModel.metadata(for: challenge.id)
+                ApprovalPromptView(
+                    challenge: challenge,
+                    metadata: challengeMeta,
+                    embedded: false,
+                    onApprove: {
+                        Task { await approvalCenterModel.approve(challengeID: challenge.id) }
+                    },
+                    onApproveAndAddToAllowlist: challengeMeta?.addToAllowlistAction != nil ? {
+                        Task { await approvalCenterModel.approveAndAddToAllowlist(challengeID: challenge.id) }
+                    } : nil,
+                    onDecline: {
+                        Task { await approvalCenterModel.decline(challengeID: challenge.id) }
                     }
-                    .padding(24)
+                )
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(ObsidianPalette.amber.opacity(0.35), lineWidth: 1)
+                )
+            }
+            .padding(16)
+            .frame(minWidth: 580, idealWidth: 620, minHeight: 360, maxHeight: 680)
+            .background {
+                ZStack {
+                    ObsidianPalette.canvas
+                    if themeStore.showsTechnicalDotGrid {
+                        ObsidianTechnicalGridBackground(themeStore: themeStore)
+                    }
                 }
             }
-            .frame(minWidth: 540, idealWidth: 580, maxHeight: 640)
             .preferredColorScheme(themeStore.preferredColorScheme)
             .tint(themeStore.accentColor)
         }

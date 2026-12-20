@@ -244,6 +244,7 @@ final class ProjectWorkspaceManager: ObservableObject {
         }
         do {
             let (index, loadedProjects) = try store.bootstrapWorkspace(at: workspaceRootURL)
+            store.cleanupStaleTemporaryFiles(in: workspaceRootURL)
             self.projects = loadedProjects
             if let matched = loadedProjects.first(where: { $0.id == index.activeProjectID }) {
                 self.activeProject = matched

@@ -273,11 +273,24 @@ func runLatencyBenchmarks() async -> (exitCode: Int32, jsonOutput: String) {
         )
     }
     let activityLog = await MainActor.run { LocalActivityLog() }
+    let benchProfilesDir = sockTempDir.appendingPathComponent("profiles", isDirectory: true)
+    let scopedStore = await MainActor.run {
+        let store = ScopedProfileStore(baseDirectoryURL: benchProfilesDir, migrateLegacyDefaults: false)
+        for connID in [ConnectionID.genericDefault, ConnectionID.httpDefault] {
+            let scope = ProfileScopeID(connectionID: connID, targetID: .localMac)
+            store.applyPreset(.fullSupervisedDesktop, to: scope, defaultProjectSlug: "inbox")
+            store.mutateProfile(for: scope) { p in
+                p.readWriteFolders = [NSHomeDirectory()]
+            }
+        }
+        return store
+    }
     let dispatcher = CanonicalToolDispatcher(
         authority: authority,
         mountedVolumeService: mountedVolumeService,
         approvalCenterModel: approvalModel,
-        activityLog: activityLog
+        activityLog: activityLog,
+        scopedProfileStore: scopedStore
     )
 
     let listener = DarwinLocalMCPPeerListener(socketPath: socketPath, dispatcher: dispatcher)

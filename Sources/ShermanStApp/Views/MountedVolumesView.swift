@@ -2,6 +2,8 @@ import SwiftUI
 
 struct MountedVolumesView: View {
     @Bindable var model: MountedVolumeBrowserModel
+    @ObservedObject private var scopeStore = ScopedProfileStore.shared
+    @ObservedObject private var scopeState = ProfileScopeUIState.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -83,6 +85,30 @@ struct MountedVolumesView: View {
                                             .foregroundStyle(.secondary)
                                         }
                                         Spacer()
+                                        if let volUUID = volume.identity.volumeUUID, !volUUID.isEmpty {
+                                            let currentProfile = scopeStore.profile(for: scopeState.selectedScopeID)
+                                            let isVolumeAllowed = currentProfile.isMountedVolumeAllowed(volUUID)
+                                            HStack(spacing: 5) {
+                                                Text("Allow Pair")
+                                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                                    .foregroundStyle(isVolumeAllowed ? ObsidianPalette.emerald : .secondary)
+                                                ObsidianToggleSwitch(
+                                                    isOn: Binding(
+                                                        get: { isVolumeAllowed },
+                                                        set: { enabled in
+                                                            scopeStore.mutateProfile(for: scopeState.selectedScopeID) { profile in
+                                                                profile.allowedMountedVolumeIDs.removeAll { $0.caseInsensitiveCompare(volUUID) == .orderedSame }
+                                                                if enabled {
+                                                                    profile.allowedMountedVolumeIDs.append(volUUID)
+                                                                }
+                                                            }
+                                                        }
+                                                    ),
+                                                    tint: ObsidianPalette.emerald
+                                                )
+                                            }
+                                            .help("Allow or block mounted volume '\(volUUID)' for \(scopeState.selectedScopeID.description)")
+                                        }
                                         Button {
                                             model.selectVolume(volume)
                                             Task { await model.scanSelectedVolume() }

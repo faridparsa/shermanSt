@@ -93,7 +93,18 @@ final class DarwinTunnelPeerSessionDirectory {
             return .failure(.invalidSourceExecutable)
         }
 
-        var template = Array("/tmp/shermanst-peer.XXXXXX".utf8CString)
+        let rawTempDir = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
+            .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        let baseTempPath = rawTempDir.isEmpty ? "/private/tmp" : rawTempDir
+        try? FileManager.default.createDirectory(
+            atPath: baseTempPath,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        var template = Array("\(baseTempPath)/shermanst-peer.XXXXXX".utf8CString)
         let created = template.withUnsafeMutableBufferPointer { buffer in
             mkdtemp(buffer.baseAddress)
         }

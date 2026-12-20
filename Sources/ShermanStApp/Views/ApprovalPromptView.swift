@@ -7,19 +7,65 @@ import ShermanStCore
 struct ApprovalPromptView: View {
     let challenge: ApprovalChallenge
     var metadata: ApprovalChallengeUIMetadata? = nil
+    var embedded: Bool = false
     let onApprove: () -> Void
     var onApproveAndAddToAllowlist: (() -> Void)? = nil
     let onDecline: () -> Void
 
+    private var shortConnectionLabel: String? {
+        if let raw = metadata?.connectionIDRaw, let parsed = ConnectionID.parse(raw) {
+            return ScopedProfileStore.shared.shortDisplayName(for: parsed)
+        }
+        if let name = metadata?.connectionDisplayName, !name.isEmpty {
+            return ConnectionID.truncateSingleLine(name, maxLength: 18)
+        }
+        return nil
+    }
+
+    private var shortTargetLabel: String {
+        if let raw = metadata?.targetIDRaw, let parsed = TargetID.parse(raw) {
+            return ScopedProfileStore.shared.shortDisplayName(for: parsed)
+        }
+        if let badge = metadata?.executionTargetBadge, !badge.isEmpty {
+            return ConnectionID.truncateSingleLine(badge, maxLength: 18)
+        }
+        return "TARGET"
+    }
+
+    private var fullScopeTooltip: String {
+        if let rawScope = metadata?.profileScopeIDRaw, let scope = ProfileScopeID.parse(rawScope) {
+            return ScopedProfileStore.shared.fullScopeLabel(for: scope)
+        }
+        let c = metadata?.connectionDisplayName ?? "Connection"
+        let t = metadata?.executionTargetBadge ?? "Target"
+        return "\(c) → \(t)"
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: embedded ? 10 : 12) {
+            // Zone 1: Top Header
+            HStack(spacing: 8) {
                 Label("Local approval required", systemImage: "lock.shield")
-                    .font(.title2.weight(.semibold))
-                Spacer()
-                if let badge = metadata?.executionTargetBadge, !badge.isEmpty {
+                    .font(embedded ? .headline.weight(.semibold) : .title3.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 8)
+                if let connName = shortConnectionLabel {
                     let badgeTint = targetBadgeTint
-                    Text(badge)
+                    Text("\(connName) → \(shortTargetLabel)")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(badgeTint)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(badgeTint.opacity(0.16), in: Capsule())
+                        .overlay(Capsule().stroke(badgeTint.opacity(0.55), lineWidth: 1))
+                        .help(fullScopeTooltip)
+                } else if let badge = metadata?.executionTargetBadge, !badge.isEmpty {
+                    let badgeTint = targetBadgeTint
+                    Text(shortTargetLabel)
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
@@ -28,20 +74,29 @@ struct ApprovalPromptView: View {
                         .padding(.vertical, 4)
                         .background(badgeTint.opacity(0.16), in: Capsule())
                         .overlay(Capsule().stroke(badgeTint.opacity(0.55), lineWidth: 1))
+                        .help(badge)
                 }
             }
 
-            Text(title)
-                .font(.headline)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
 
-            Text(explanation)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                Text(explanation)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
-            ObsidianGroupCard(title: "Exact action details", tint: ObsidianPalette.amber) {
-                VStack(alignment: .leading, spacing: 10) {
-                    if let targetBadge = metadata?.executionTargetBadge, !targetBadge.isEmpty {
-                        detailRow("Execution Target", targetBadge)
+            // Zone 2: Bounded Scrollable Exact Action Details
+            let detailsCard = ObsidianGroupCard(title: "Exact action details", tint: ObsidianPalette.amber) {
+                VStack(alignment: .leading, spacing: 8) {
+                    if shortConnectionLabel != nil {
+                        detailRow("AI Connection", shortConnectionLabel ?? "")
+                    }
+                    if metadata?.executionTargetBadge != nil || metadata?.targetIDRaw != nil {
+                        detailRow("Execution Target", shortTargetLabel)
                     }
                     switch challenge.binding {
                     case let .deletionManifest(_, itemCount, totalBytes, targetSummaries):
@@ -114,7 +169,8 @@ struct ApprovalPromptView: View {
                         }
 
                     case let .bridgeTransfer(direction, sourceSHA256, sourceSize, targetID, targetPath, purpose):
-                        detailRow("Direction", direction == "push" ? "Mac → Target (\(targetID))" : "Target (\(targetID)) → Mac")
+                        let friendlyTarget = metadata?.executionTargetBadge ?? ScopedProfileStore.shared.shortDisplayName(forTargetRawID: targetID)
+                        detailRow("Direction", direction == "push" ? "Mac → Target (\(friendlyTarget))" : "Target (\(friendlyTarget)) → Mac")
                         detailRow("Target path", targetPath)
                         detailRow("Size", ByteCountFormatter.string(fromByteCount: Int64(clamping: sourceSize), countStyle: .file))
                         detailRow("SHA-256", sourceSHA256)
@@ -126,33 +182,46 @@ struct ApprovalPromptView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-
-            HStack(spacing: 10) {
-                Button("Deny", role: .cancel, action: onDecline)
-                    .buttonStyle(.obsidian(tint: ObsidianPalette.crimson))
-                    .keyboardShortcut(.cancelAction)
-                Spacer()
-                if let addAndAllow = onApproveAndAddToAllowlist,
-                   metadata?.addToAllowlistAction != nil {
-                    Button("Allow Once", action: onApprove)
-                        .buttonStyle(.obsidian(tint: ObsidianPalette.cyan))
-                    Button("Allow & Add to Allowlist", action: addAndAllow)
-                        .keyboardShortcut(.defaultAction)
-                        .buttonStyle(.obsidian(tint: ObsidianPalette.emerald, prominent: true))
-                } else {
-                    Button("Approve this exact action", action: onApprove)
-                        .keyboardShortcut(.defaultAction)
-                        .buttonStyle(.obsidian(tint: ObsidianPalette.emerald, prominent: true))
+            if embedded {
+                detailsCard
+            } else {
+                ScrollView(.vertical, showsIndicators: true) {
+                    detailsCard
                 }
+                .frame(maxHeight: 260)
             }
 
-            Text("Approval is local, single-use, and expires automatically. Any change to the request or target invalidates it.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            // Zone 3: Pinned Footer Action Bar (always visible)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Button("Deny", role: .cancel, action: onDecline)
+                        .buttonStyle(.obsidian(tint: ObsidianPalette.crimson))
+                        .keyboardShortcut(.cancelAction)
+                    Spacer()
+                    if let addAndAllow = onApproveAndAddToAllowlist,
+                       metadata?.addToAllowlistAction != nil {
+                        Button("Allow Once", action: onApprove)
+                            .buttonStyle(.obsidian(tint: ObsidianPalette.cyan))
+                        Button("Allow & Add to Allowlist", action: addAndAllow)
+                            .keyboardShortcut(.defaultAction)
+                            .buttonStyle(.obsidian(tint: ObsidianPalette.emerald, prominent: true))
+                    } else {
+                        Button("Approve this exact action", action: onApprove)
+                            .keyboardShortcut(.defaultAction)
+                            .buttonStyle(.obsidian(tint: ObsidianPalette.emerald, prominent: true))
+                    }
+                }
+
+                Text("Approval is local, single-use, and expires automatically. Any change to the request or target invalidates it.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
-        .padding(24)
-        .frame(maxWidth: 680)
-        .background(ObsidianPalette.canvas)
+        .padding(embedded ? 4 : 18)
+        .frame(maxWidth: embedded ? .infinity : 640)
+        .background(embedded ? Color.clear : ObsidianPalette.canvas.opacity(0.96))
         .preferredColorScheme(.dark)
         .accessibilityElement(children: .contain)
     }
@@ -181,9 +250,10 @@ struct ApprovalPromptView: View {
                 ? "Allow interaction with non-allowlisted open app?"
                 : "Allow this escalated GUI action?"
         case let .bridgeTransfer(direction, targetID, _, _):
+            let friendlyTarget = metadata?.executionTargetBadge ?? ScopedProfileStore.shared.shortDisplayName(forTargetRawID: targetID)
             return direction == "push"
-                ? "Send file from Mac to \(targetID)?"
-                : "Pull file from \(targetID) to Mac?"
+                ? "Send file from Mac to \(friendlyTarget)?"
+                : "Pull file from \(friendlyTarget) to Mac?"
         }
     }
 

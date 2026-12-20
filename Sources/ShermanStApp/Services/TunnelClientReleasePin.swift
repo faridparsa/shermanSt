@@ -4,9 +4,23 @@ import Foundation
 /// deployment. Update only after verifying the upstream Sigstore bundle,
 /// checksum manifest, release archive, and extracted executable.
 enum TunnelClientReleasePin {
-    private static let productionExecutablePath = "/opt/homebrew/bin/tunnel-client"
+    #if arch(arm64)
+    static let architecture = "darwin-arm64"
+    private static let defaultExecutablePath = "/opt/homebrew/bin/tunnel-client"
     private static let productionExecutableSHA256 =
         "a0cfc55fe7068849167fc42fd7e7d68d28643d5673ebfb677755c23d8030d059"
+    #elseif arch(x86_64)
+    static let architecture = "darwin-x86_64"
+    private static let defaultExecutablePath = "/usr/local/bin/tunnel-client"
+    private static let productionExecutableSHA256 =
+        "a0cfc55fe7068849167fc42fd7e7d68d28643d5673ebfb677755c23d8030d059"
+    #else
+    static let architecture = "darwin-unknown"
+    private static let defaultExecutablePath = "/usr/local/bin/tunnel-client"
+    private static let productionExecutableSHA256 =
+        "a0cfc55fe7068849167fc42fd7e7d68d28643d5673ebfb677755c23d8030d059"
+    #endif
+
     #if DEBUG
     private static let overrideLock = NSLock()
     nonisolated(unsafe) private static var syntheticOverride: (path: String, digest: String)?
@@ -27,6 +41,33 @@ enum TunnelClientReleasePin {
     }
     #endif
 
+    static func candidateExecutablePaths() -> [String] {
+        var candidates: [String] = []
+        if let envPath = ProcessInfo.processInfo.environment["SHERMANST_TUNNEL_CLIENT_PATH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           envPath.hasPrefix("/"),
+           !envPath.contains("\0") {
+            candidates.append(envPath)
+        }
+        let bundled = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Helpers/tunnel-client", isDirectory: false)
+            .path
+        candidates.append(bundled)
+        candidates.append("/opt/homebrew/bin/tunnel-client")
+        candidates.append("/usr/local/bin/tunnel-client")
+        if let rawPATH = ProcessInfo.processInfo.environment["PATH"] {
+            for entry in rawPATH.split(separator: ":") {
+                let p = URL(fileURLWithPath: String(entry), isDirectory: true)
+                    .appendingPathComponent("tunnel-client", isDirectory: false)
+                    .path
+                if p.hasPrefix("/") && !candidates.contains(p) {
+                    candidates.append(p)
+                }
+            }
+        }
+        return candidates
+    }
+
     static var executablePath: String {
         #if DEBUG
         overrideLock.lock()
@@ -34,12 +75,15 @@ enum TunnelClientReleasePin {
         overrideLock.unlock()
         if let path { return path }
         #endif
-        return productionExecutablePath
+        let fm = FileManager.default
+        for candidate in candidateExecutablePaths() where fm.isExecutableFile(atPath: candidate) {
+            return candidate
+        }
+        return defaultExecutablePath
     }
     static let releaseTag = "v0.0.21"
     static let version = "0.0.21+714f2d67844b660af25754f1d19b0360b346b13b"
     static let sourceCommit = "714f2d67844b660af25754f1d19b0360b346b13b"
-    static let architecture = "darwin-arm64"
 
     static var executableSHA256: String {
         #if DEBUG
@@ -61,7 +105,8 @@ enum TunnelClientReleasePin {
     /// check after the MCP child connects, preventing path replacement between
     /// preflight and peer attestation.
     static func verifyExecutable(at path: String, ownerUID: UInt32) -> Bool {
-        guard path == executablePath else { return false }
+        let allowedPaths = Set([executablePath] + candidateExecutablePaths())
+        guard allowedPaths.contains(path) else { return false }
         return DarwinTunnelPeerInspector.verifyPinnedTunnelClientExecutable(
             at: path,
             ownerUID: ownerUID

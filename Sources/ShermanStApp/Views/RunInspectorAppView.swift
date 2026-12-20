@@ -335,6 +335,18 @@ struct RunInspectorAppView: View {
                                     Text(step.status.uppercased())
                                         .font(.system(size: 9, weight: .bold, design: .monospaced))
                                         .foregroundStyle(isErr ? ObsidianPalette.crimson : ObsidianPalette.emerald)
+                                    if let connRaw = step.executionContext?.connectionID,
+                                       let tgtRaw = step.executionContext?.targetID {
+                                        let connName = ConnectionID.parse(connRaw)?.displayName ?? connRaw
+                                        let tgtName = TargetID.parse(tgtRaw)?.displayName ?? tgtRaw
+                                        Text("\(connName) → \(tgtName)")
+                                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                            .lineLimit(1)
+                                            .foregroundStyle(ObsidianPalette.teal)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(ObsidianPalette.teal.opacity(0.14), in: Capsule())
+                                    }
                                     Spacer()
                                     if let ms = step.durationMs {
                                         Text(String(format: "%.1f ms", ms))

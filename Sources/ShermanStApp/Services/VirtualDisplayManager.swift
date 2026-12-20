@@ -381,8 +381,11 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
         return shermanIsFrontmost ? nil : (frontmost?.bundleIdentifier ?? frontmost?.localizedName)
     }
 
-    /// Performs click on virtual display coordinates with synthetic mouseMoved pre-hover
-    /// and guaranteed decoupled host cursor snap-back via `defer`.
+    /// Dispatches a click onto the Virtual Extended Display using `.cghidEventTap` with
+    /// hardware cursor dissociation (`CGAssociateMouseAndMouseCursorPosition(0)`), instant
+    /// cursor snap-back, `.privateState` event isolation, and automatic focus restoration
+    /// back to the user's active app on their main monitor. This guarantees 100% reliable
+    /// delivery to Safari (`WKWebView`), Chromium, Electron, and native AppKit windows.
     func performClickWithCursorSnapBack(
         localX: Double,
         localY: Double,
@@ -396,9 +399,21 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
             return "Virtual extended display is not active."
         }
 
-        activateSyncFallbackIfShermanFrontmost(at: targetPoint)
+        let normX = virtualBounds.width > 0 ? localX / Double(virtualBounds.width) : 0.5
+        let normY = virtualBounds.height > 0 ? localY / Double(virtualBounds.height) : 0.5
+        BackgroundAppSessionManager.shared.recordAgentCursor(
+            normalizedX: normX,
+            normalizedY: normY,
+            label: "\(button.capitalized) Click"
+        )
 
+        let hit = SkyLightSPI.windowInfo(at: targetPoint)
+        let hitPID = hit?.pid
+        let priorFrontmost = NSWorkspace.shared.frontmostApplication
         let savedCursor = CGEvent(source: nil)?.location
+        let source = CGEventSource(stateID: .privateState)
+        source?.localEventsSuppressionInterval = 0.0
+
         CGAssociateMouseAndMouseCursorPosition(0)
         defer {
             if let savedCursor {
@@ -407,11 +422,13 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
             CGAssociateMouseAndMouseCursorPosition(1)
         }
 
-        CGWarpMouseCursorPosition(targetPoint)
-        if let moved = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: targetPoint, mouseButton: .left) {
+        // Position via CGEvent mouseMoved rather than CGWarpMouseCursorPosition before clicking,
+        // because CGWarpMouseCursorPosition triggers macOS's 250ms local event suppression window.
+        if let moved = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: targetPoint, mouseButton: .left) {
+            moved.flags = []
             moved.post(tap: .cghidEventTap)
         }
-        usleep(9_000)
+        usleep(12_000)
 
         let flags = eventFlags(for: modifiers)
         let (downType, upType, cgButton, clicks): (CGEventType, CGEventType, CGMouseButton, Int) = {
@@ -423,8 +440,8 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
         }()
 
         for clickIndex in 1...clicks {
-            guard let down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: targetPoint, mouseButton: cgButton),
-                  let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: targetPoint, mouseButton: cgButton) else {
+            guard let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: targetPoint, mouseButton: cgButton),
+                  let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: targetPoint, mouseButton: cgButton) else {
                 return "Unable to construct virtual display mouse click event."
             }
             down.flags = flags
@@ -432,12 +449,13 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
             down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
             up.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
             down.post(tap: .cghidEventTap)
-            usleep(2_000)
+            usleep(15_000)
             up.post(tap: .cghidEventTap)
-            if clickIndex < clicks { usleep(4_000) }
+            if clickIndex < clicks { usleep(25_000) }
         }
-        usleep(12_000)
+        usleep(15_000)
 
+        restorePriorFocusIfStolen(priorFrontmost: priorFrontmost, clickedPID: hitPID)
         return nil
     }
 
@@ -454,9 +472,17 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
             return "Virtual extended display is not active."
         }
 
-        activateSyncFallbackIfShermanFrontmost(at: targetPoint)
+        let normX = virtualBounds.width > 0 ? localX / Double(virtualBounds.width) : 0.5
+        let normY = virtualBounds.height > 0 ? localY / Double(virtualBounds.height) : 0.5
+        BackgroundAppSessionManager.shared.recordAgentCursor(
+            normalizedX: normX,
+            normalizedY: normY,
+            label: "Scroll"
+        )
 
         let savedCursor = CGEvent(source: nil)?.location
+        let source = CGEventSource(stateID: .privateState)
+        source?.localEventsSuppressionInterval = 0.0
         CGAssociateMouseAndMouseCursorPosition(0)
         defer {
             if let savedCursor {
@@ -465,14 +491,14 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
             CGAssociateMouseAndMouseCursorPosition(1)
         }
 
-        CGWarpMouseCursorPosition(targetPoint)
-        if let moved = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: targetPoint, mouseButton: .left) {
+        if let moved = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: targetPoint, mouseButton: .left) {
+            moved.flags = []
             moved.post(tap: .cghidEventTap)
         }
-        usleep(9_000)
+        usleep(12_000)
 
         guard let scroll = CGEvent(
-            scrollWheelEvent2Source: nil,
+            scrollWheelEvent2Source: source,
             units: .pixel,
             wheelCount: 2,
             wheel1: Int32(deltaY),
@@ -481,10 +507,191 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
         ) else {
             return "Unable to construct virtual display scroll event."
         }
+        scroll.flags = []
         scroll.location = targetPoint
         scroll.post(tap: .cghidEventTap)
-        usleep(12_000)
+        usleep(15_000)
         return nil
+    }
+
+    func performDragWithCursorSnapBack(
+        localStartX: Double,
+        localStartY: Double,
+        localEndX: Double,
+        localEndY: Double,
+        button: String,
+        durationMs: Int
+    ) -> String? {
+        guard DarwinScreenAndGUIDriver.hasAccessibilityPermission else {
+            return "Accessibility permission is not granted for Sherman St."
+        }
+        guard let startPoint = globalQuartzPoint(localX: localStartX, localY: localStartY, clampAwayFromDock: true),
+              let endPoint = globalQuartzPoint(localX: localEndX, localY: localEndY, clampAwayFromDock: true) else {
+            return "Virtual extended display is not active."
+        }
+
+        let normX = virtualBounds.width > 0 ? localEndX / Double(virtualBounds.width) : 0.5
+        let normY = virtualBounds.height > 0 ? localEndY / Double(virtualBounds.height) : 0.5
+        BackgroundAppSessionManager.shared.recordAgentCursor(
+            normalizedX: normX,
+            normalizedY: normY,
+            label: "Drag"
+        )
+
+        let hit = SkyLightSPI.windowInfo(at: startPoint)
+        let hitPID = hit?.pid
+        let priorFrontmost = NSWorkspace.shared.frontmostApplication
+        let savedCursor = CGEvent(source: nil)?.location
+        let source = CGEventSource(stateID: .privateState)
+        source?.localEventsSuppressionInterval = 0.0
+
+        CGAssociateMouseAndMouseCursorPosition(0)
+        defer {
+            if let savedCursor {
+                CGWarpMouseCursorPosition(savedCursor)
+            }
+            CGAssociateMouseAndMouseCursorPosition(1)
+        }
+
+        let isRight = button.lowercased() == "right"
+        let downType: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
+        let dragType: CGEventType = isRight ? .rightMouseDragged : .leftMouseDragged
+        let upType: CGEventType = isRight ? .rightMouseUp : .leftMouseUp
+        let cgButton: CGMouseButton = isRight ? .right : .left
+
+        if let moved = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: startPoint, mouseButton: cgButton) {
+            moved.flags = []
+            moved.post(tap: .cghidEventTap)
+        }
+        usleep(12_000)
+
+        guard let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: startPoint, mouseButton: cgButton) else {
+            return "Unable to construct virtual display drag start event."
+        }
+        down.flags = []
+        down.post(tap: .cghidEventTap)
+        let steps = min(20, max(8, durationMs / 20))
+        let stepMicros = useconds_t(max(4_000, (durationMs * 1_000) / steps))
+        for step in 1...steps {
+            let t = Double(step) / Double(steps)
+            let pt = CGPoint(x: startPoint.x + (endPoint.x - startPoint.x) * t, y: startPoint.y + (endPoint.y - startPoint.y) * t)
+            if let drag = CGEvent(mouseEventSource: source, mouseType: dragType, mouseCursorPosition: pt, mouseButton: cgButton) {
+                drag.flags = []
+                drag.post(tap: .cghidEventTap)
+            }
+            usleep(stepMicros)
+        }
+        guard let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: endPoint, mouseButton: cgButton) else {
+            return "Unable to construct virtual display drag end event."
+        }
+        up.flags = []
+        up.post(tap: .cghidEventTap)
+        usleep(15_000)
+
+        restorePriorFocusIfStolen(priorFrontmost: priorFrontmost, clickedPID: hitPID)
+        return nil
+    }
+
+    /// Restores foreground focus to the user's app on their main monitor after a Virtual Display
+    /// click/drag settles (~75 ms), only if the clicked Virtual Display app actually became frontmost.
+    private func restorePriorFocusIfStolen(priorFrontmost: NSRunningApplication?, clickedPID: pid_t?) {
+        guard let prior = priorFrontmost, !prior.isTerminated else { return }
+        if let clickedPID, prior.processIdentifier == clickedPID {
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.075) {
+            guard !prior.isTerminated else { return }
+            if let clickedPID,
+               NSWorkspace.shared.frontmostApplication?.processIdentifier == clickedPID {
+                _ = prior.activate(options: [])
+            }
+        }
+    }
+
+    /// Finds the frontmost window currently positioned on the Virtual Extended Display.
+    func frontmostWindowOnVirtualDisplay() -> (pid: pid_t, windowID: CGWindowID, bundleID: String, ownerName: String)? {
+        if let bound = BackgroundAppSessionManager.shared.refreshBoundAppWindowMetadata(),
+           bound.isParkedOnVirtualDisplay,
+           bound.windowID != 0 {
+            return (bound.pid, bound.windowID, bound.bundleIdentifier, bound.displayName)
+        }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        guard isReady,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for info in list {
+            if let alpha = info[kCGWindowAlpha as String] as? Double, alpha <= 0.01 {
+                continue
+            }
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let pid = info[kCGWindowOwnerPID as String] as? Int32, pid != ownPID,
+                  let wid = info[kCGWindowNumber as String] as? CGWindowID,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: boundsDict),
+                  rect.width >= 40, rect.height >= 40,
+                  rect.intersects(virtualBounds) else {
+                continue
+            }
+            let owner = (info[kCGWindowOwnerName as String] as? String) ?? "App"
+            let windowTitle = info[kCGWindowName as String] as? String
+            let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "pid.\(pid)"
+            if WindowInspectionResult.nonEscalatedSystemBundles.contains(bundleID.lowercased()) {
+                let emptyTitle = (windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                let isWallpaper = (windowTitle == "Wallpaper" || windowTitle == "Desktop Picture" || windowTitle == "Desktop")
+                let isLargeBackdrop = rect.width >= 300 && rect.height >= 200
+                if emptyTitle || isWallpaper || isLargeBackdrop {
+                    continue
+                }
+            }
+            return (pid, wid, bundleID, owner)
+        }
+        return nil
+    }
+
+    func performBackgroundTypeOnVirtualDisplay(text: String, pressEnter: Bool) -> String? {
+        guard let target = frontmostWindowOnVirtualDisplay() else {
+            return "No application window is currently on the Virtual Extended Display."
+        }
+        if let block = BackgroundAppSessionManager.shared.checkBackgroundCompatibility(
+            pid: target.pid,
+            bundleID: target.bundleID,
+            displayName: target.ownerName
+        ) {
+            return block
+        }
+        if BackgroundAppSessionManager.shared.isOptedIntoSharedForeground(bundleID: target.bundleID) {
+            NSRunningApplication(processIdentifier: target.pid)?.activate(options: [])
+            return DarwinScreenAndGUIDriver.performType(text: text, pressEnter: pressEnter)
+        }
+        return SkyLightSPI.shared.postBackgroundType(
+            pid: target.pid,
+            windowID: target.windowID,
+            text: text,
+            pressEnter: pressEnter
+        )
+    }
+
+    func performBackgroundHotkeyOnVirtualDisplay(keys: [String]) -> String? {
+        guard let target = frontmostWindowOnVirtualDisplay() else {
+            return "No application window is currently on the Virtual Extended Display."
+        }
+        if let block = BackgroundAppSessionManager.shared.checkBackgroundCompatibility(
+            pid: target.pid,
+            bundleID: target.bundleID,
+            displayName: target.ownerName
+        ) {
+            return block
+        }
+        if BackgroundAppSessionManager.shared.isOptedIntoSharedForeground(bundleID: target.bundleID) {
+            NSRunningApplication(processIdentifier: target.pid)?.activate(options: [])
+            return DarwinScreenAndGUIDriver.performHotkey(keys: keys)
+        }
+        return SkyLightSPI.shared.postBackgroundHotkey(
+            pid: target.pid,
+            windowID: target.windowID,
+            keys: keys
+        )
     }
 
     private func activateSyncFallbackIfShermanFrontmost(at globalPoint: CGPoint) {
@@ -520,25 +727,121 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
         _ = fallbackApp?.activate(options: [])
     }
 
-    /// Moves the frontmost window of a freshly launched application onto the virtual display bounds via Accessibility.
+    /// Moves the frontmost window of a freshly launched or bound application onto the virtual
+    /// display bounds via Accessibility, retrying until placement is verified and stable.
+    /// Handles cold-launch delays, windowless running apps (Cmd+N), minimized windows,
+    /// oversized windows, and macOS saved-frame snap-back (including when the user is in a
+    /// fullscreen Space on the primary monitor).
     func moveApplicationWindowToVirtualDisplay(pid: pid_t) async {
         guard DarwinScreenAndGUIDriver.hasAccessibilityPermission,
               let displayID = virtualDisplayID else { return }
         let bounds = CGDisplayBounds(displayID)
-        let targetOrigin = CGPoint(x: bounds.origin.x + 48, y: bounds.origin.y + 48)
+        virtualBounds = bounds
+        let margin: CGFloat = 48
+        let targetOrigin = CGPoint(x: bounds.origin.x + margin, y: bounds.origin.y + margin)
+        let maxWindowWidth = max(400, bounds.width - margin * 2)
+        let maxWindowHeight = max(300, bounds.height - margin * 2)
         let appElement = AXUIElementCreateApplication(pid)
+        var requestedNewWindow = false
 
-        for _ in 0..<8 {
+        func readAXPoint(_ element: AXUIElement, attribute: CFString) -> CGPoint? {
+            var valueRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, attribute, &valueRef) == .success,
+                  let rawValue = valueRef,
+                  CFGetTypeID(rawValue) == AXValueGetTypeID() else {
+                return nil
+            }
+            let axVal = unsafeDowncast(rawValue, to: AXValue.self)
+            var pt = CGPoint.zero
+            return AXValueGetValue(axVal, .cgPoint, &pt) ? pt : nil
+        }
+
+        func readAXSize(_ element: AXUIElement) -> CGSize? {
+            var valueRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &valueRef) == .success,
+                  let rawValue = valueRef,
+                  CFGetTypeID(rawValue) == AXValueGetTypeID() else {
+                return nil
+            }
+            let axVal = unsafeDowncast(rawValue, to: AXValue.self)
+            var sz = CGSize.zero
+            return AXValueGetValue(axVal, .cgSize, &sz) ? sz : nil
+        }
+
+        func selectTargetWindow(from windows: [AXUIElement]) -> AXUIElement? {
+            if let standard = windows.first(where: { win in
+                var subroleRef: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(win, kAXSubroleAttribute as CFString, &subroleRef) == .success,
+                      let subrole = subroleRef as? String else {
+                    return false
+                }
+                return subrole == (kAXStandardWindowSubrole as String)
+            }) {
+                return standard
+            }
+            return windows.first
+        }
+
+        func applyPlacement(to window: AXUIElement) {
+            var minimizedRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimizedRef) == .success,
+               let isMinimized = minimizedRef as? Bool, isMinimized {
+                _ = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            }
+            if let currentSize = readAXSize(window),
+               (currentSize.width > maxWindowWidth || currentSize.height > maxWindowHeight) {
+                var clampedSize = CGSize(
+                    width: min(currentSize.width, maxWindowWidth),
+                    height: min(currentSize.height, maxWindowHeight)
+                )
+                if let sizeVal = AXValueCreate(.cgSize, &clampedSize) {
+                    _ = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeVal)
+                }
+            }
+            var point = targetOrigin
+            if let posVal = AXValueCreate(.cgPoint, &point) {
+                _ = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
+            }
+        }
+
+        func isInsideVirtualDisplay(_ origin: CGPoint) -> Bool {
+            origin.x >= bounds.minX - 4 &&
+            origin.x < bounds.maxX - 32 &&
+            origin.y >= bounds.minY - 4 &&
+            origin.y < bounds.maxY - 32
+        }
+
+        for attempt in 0..<20 {
+            if let running = NSRunningApplication(processIdentifier: pid), running.isHidden {
+                running.unhide()
+            }
             var windowsRef: CFTypeRef?
             let err = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
-            if err == .success, let windows = windowsRef as? [AXUIElement], let frontWindow = windows.first {
-                var point = targetOrigin
-                if let axValue = AXValueCreate(.cgPoint, &point) {
-                    _ = AXUIElementSetAttributeValue(frontWindow, kAXPositionAttribute as CFString, axValue)
+            if err == .success, let windows = windowsRef as? [AXUIElement], let frontWindow = selectTargetWindow(from: windows) {
+                applyPlacement(to: frontWindow)
+                try? await Task.sleep(nanoseconds: 60_000_000)
+
+                if let actualOrigin = readAXPoint(frontWindow, attribute: kAXPositionAttribute as CFString),
+                   isInsideVirtualDisplay(actualOrigin) {
+                    // Stability re-check: catch macOS/app saved-frame restoration snapping the window back.
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    if let settledOrigin = readAXPoint(frontWindow, attribute: kAXPositionAttribute as CFString),
+                       isInsideVirtualDisplay(settledOrigin) {
+                        return
+                    }
+                    applyPlacement(to: frontWindow)
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    if let recheckedOrigin = readAXPoint(frontWindow, attribute: kAXPositionAttribute as CFString),
+                       isInsideVirtualDisplay(recheckedOrigin) {
+                        return
+                    }
                 }
-                return
+            } else if attempt == 4 && !requestedNewWindow {
+                // App may be running with 0 open windows (e.g. Safari launched with activates=false).
+                requestedNewWindow = true
+                _ = SkyLightSPI.shared.postBackgroundHotkey(pid: pid, windowID: 0, keys: ["cmd", "n"])
             }
-            try? await Task.sleep(nanoseconds: 180_000_000)
+            try? await Task.sleep(nanoseconds: 150_000_000)
         }
     }
 

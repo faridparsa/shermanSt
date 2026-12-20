@@ -33,6 +33,10 @@ struct LocalActivityEntry: Identifiable, Equatable, Sendable {
     let targetSummary: String
     let outcome: ActivityOutcome
     let detail: String
+    let connectionIDRaw: String?
+    let connectionDisplayName: String?
+    let targetIDRaw: String?
+    let targetDisplayName: String?
 
     init(
         id: UUID = UUID(),
@@ -41,7 +45,11 @@ struct LocalActivityEntry: Identifiable, Equatable, Sendable {
         operation: String,
         targetSummary: String,
         outcome: ActivityOutcome,
-        detail: String
+        detail: String,
+        connectionIDRaw: String? = nil,
+        connectionDisplayName: String? = nil,
+        targetIDRaw: String? = nil,
+        targetDisplayName: String? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -50,6 +58,10 @@ struct LocalActivityEntry: Identifiable, Equatable, Sendable {
         self.targetSummary = Self.sanitize(targetSummary, maxLength: 160)
         self.outcome = outcome
         self.detail = Self.sanitize(detail, maxLength: 240)
+        self.connectionIDRaw = connectionIDRaw
+        self.connectionDisplayName = connectionDisplayName
+        self.targetIDRaw = targetIDRaw
+        self.targetDisplayName = targetDisplayName
     }
 
     private static func sanitize(_ value: String, maxLength: Int) -> String {
@@ -71,14 +83,22 @@ final class LocalActivityLog: ObservableObject {
         operation: String,
         targetSummary: String,
         outcome: ActivityOutcome,
-        detail: String
+        detail: String,
+        connectionIDRaw: String? = nil,
+        connectionDisplayName: String? = nil,
+        targetIDRaw: String? = nil,
+        targetDisplayName: String? = nil
     ) {
         let entry = LocalActivityEntry(
             transport: transport,
             operation: operation,
             targetSummary: targetSummary,
             outcome: outcome,
-            detail: detail
+            detail: detail,
+            connectionIDRaw: connectionIDRaw,
+            connectionDisplayName: connectionDisplayName,
+            targetIDRaw: targetIDRaw,
+            targetDisplayName: targetDisplayName
         )
         entries.insert(entry, at: 0)
         if entries.count > Self.maximumEntries {

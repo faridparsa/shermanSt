@@ -31,6 +31,7 @@ public enum MCPRequestValidationError: String, Error, Equatable, Sendable {
     case unknownOperation
     case invalidArgumentsShape
     case invalidArguments
+    case commandTooLong
     case canonicalizationFailed
 }
 
@@ -126,11 +127,15 @@ public enum CanonicalMCPRequestAdmission {
             payload = .fileWrite(rootID: rootID, path: path, content: content)
 
         case .terminalRun:
-            guard Set(arguments.keys).isSubset(of: Set(["command", "working_directory"])),
+            guard Set(arguments.keys).isSubset(of: Set(["command", "working_directory", "idempotency_key"])),
                   Set(arguments.keys).contains("command"),
-                  let command = boundedString(arguments["command"], maximum: maximumCommandLength),
-                  !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                  let rawCommand = arguments["command"] as? String,
+                  !rawCommand.contains("\0"),
+                  !rawCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return .failure(.invalidArguments)
+            }
+            guard rawCommand.count <= maximumCommandLength else {
+                return .failure(.commandTooLong)
             }
             let workingDirectory: String?
             if let rawDirectory = arguments["working_directory"] {
@@ -141,7 +146,17 @@ public enum CanonicalMCPRequestAdmission {
             } else {
                 workingDirectory = nil
             }
-            payload = .terminalRun(command: command, workingDirectory: workingDirectory)
+            let idempotencyKey: String?
+            if let rawKey = arguments["idempotency_key"] {
+                guard let key = boundedString(rawKey, maximum: 128),
+                      !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return .failure(.invalidArguments)
+                }
+                idempotencyKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                idempotencyKey = nil
+            }
+            payload = .terminalRun(command: rawCommand, workingDirectory: workingDirectory, idempotencyKey: idempotencyKey)
 
         case .fileMoveToTrash, .filePermanentDelete:
             return .failure(.unknownOperation)
@@ -217,10 +232,29 @@ public enum CanonicalMCPRequestAdmission {
             )
 
         case .guiClick:
-            guard Set(arguments.keys).isSubset(of: Set(["x", "y", "button", "modifiers"])),
+            guard Set(arguments.keys).isSubset(of: Set(["x", "y", "button", "modifiers", "coordinate_space", "display_generation"])),
                   let x = finiteCoordinate(arguments["x"]),
                   let y = finiteCoordinate(arguments["y"]) else {
                 return .failure(.invalidArguments)
+            }
+            let coordinateSpace: String
+            if let rawSpace = arguments["coordinate_space"] {
+                guard let value = rawSpace as? String,
+                      ["logical", "image", "normalized_1000"].contains(value) else {
+                    return .failure(.invalidArguments)
+                }
+                coordinateSpace = value
+            } else {
+                coordinateSpace = "logical"
+            }
+            let displayGeneration: UInt64?
+            if let rawGen = arguments["display_generation"] {
+                guard let parsed = integerValue(rawGen, min: 0, max: Int.max) else {
+                    return .failure(.invalidArguments)
+                }
+                displayGeneration = UInt64(parsed)
+            } else {
+                displayGeneration = nil
             }
             let button: String
             if let rawButton = arguments["button"] {
@@ -244,7 +278,71 @@ public enum CanonicalMCPRequestAdmission {
             } else {
                 modifiers = []
             }
-            payload = .guiClick(x: x, y: y, button: button, modifiers: modifiers)
+            payload = .guiClick(
+                x: x,
+                y: y,
+                button: button,
+                modifiers: modifiers,
+                coordinateSpace: coordinateSpace,
+                displayGeneration: displayGeneration
+            )
+
+        case .guiDrag:
+            guard Set(arguments.keys).isSubset(of: Set(["start_x", "start_y", "end_x", "end_y", "button", "duration_ms", "coordinate_space", "display_generation"])),
+                  let startX = finiteCoordinate(arguments["start_x"]),
+                  let startY = finiteCoordinate(arguments["start_y"]),
+                  let endX = finiteCoordinate(arguments["end_x"]),
+                  let endY = finiteCoordinate(arguments["end_y"]) else {
+                return .failure(.invalidArguments)
+            }
+            let coordinateSpace: String
+            if let rawSpace = arguments["coordinate_space"] {
+                guard let value = rawSpace as? String,
+                      ["logical", "image", "normalized_1000"].contains(value) else {
+                    return .failure(.invalidArguments)
+                }
+                coordinateSpace = value
+            } else {
+                coordinateSpace = "logical"
+            }
+            let displayGeneration: UInt64?
+            if let rawGen = arguments["display_generation"] {
+                guard let parsed = integerValue(rawGen, min: 0, max: Int.max) else {
+                    return .failure(.invalidArguments)
+                }
+                displayGeneration = UInt64(parsed)
+            } else {
+                displayGeneration = nil
+            }
+            let button: String
+            if let rawButton = arguments["button"] {
+                guard let value = rawButton as? String,
+                      value == "left" || value == "right" else {
+                    return .failure(.invalidArguments)
+                }
+                button = value
+            } else {
+                button = "left"
+            }
+            let durationMs: Int
+            if let rawDuration = arguments["duration_ms"] {
+                guard let parsed = integerValue(rawDuration, min: 50, max: 3_000) else {
+                    return .failure(.invalidArguments)
+                }
+                durationMs = parsed
+            } else {
+                durationMs = 300
+            }
+            payload = .guiDrag(
+                startX: startX,
+                startY: startY,
+                endX: endX,
+                endY: endY,
+                button: button,
+                durationMs: durationMs,
+                coordinateSpace: coordinateSpace,
+                displayGeneration: displayGeneration
+            )
 
         case .guiType:
             guard Set(arguments.keys).isSubset(of: Set(["text", "press_enter"])),
@@ -276,11 +374,30 @@ public enum CanonicalMCPRequestAdmission {
             payload = .guiHotkey(keys: keys)
 
         case .guiScroll:
-            guard Set(arguments.keys).isSubset(of: Set(["x", "y", "delta_x", "delta_y"])),
+            guard Set(arguments.keys).isSubset(of: Set(["x", "y", "delta_x", "delta_y", "coordinate_space", "display_generation"])),
                   let x = finiteCoordinate(arguments["x"]),
                   let y = finiteCoordinate(arguments["y"]),
                   let deltaY = integerValue(arguments["delta_y"], min: -1_000, max: 1_000) else {
                 return .failure(.invalidArguments)
+            }
+            let coordinateSpace: String
+            if let rawSpace = arguments["coordinate_space"] {
+                guard let value = rawSpace as? String,
+                      ["logical", "image", "normalized_1000"].contains(value) else {
+                    return .failure(.invalidArguments)
+                }
+                coordinateSpace = value
+            } else {
+                coordinateSpace = "logical"
+            }
+            let displayGeneration: UInt64?
+            if let rawGen = arguments["display_generation"] {
+                guard let parsed = integerValue(rawGen, min: 0, max: Int.max) else {
+                    return .failure(.invalidArguments)
+                }
+                displayGeneration = UInt64(parsed)
+            } else {
+                displayGeneration = nil
             }
             let deltaX: Int
             if let rawDeltaX = arguments["delta_x"] {
@@ -291,7 +408,22 @@ public enum CanonicalMCPRequestAdmission {
             } else {
                 deltaX = 0
             }
-            payload = .guiScroll(x: x, y: y, deltaX: deltaX, deltaY: deltaY)
+            payload = .guiScroll(
+                x: x,
+                y: y,
+                deltaX: deltaX,
+                deltaY: deltaY,
+                coordinateSpace: coordinateSpace,
+                displayGeneration: displayGeneration
+            )
+
+        case .terminalCancel:
+            guard Set(arguments.keys) == Set(["operation_id"]),
+                  let opID = boundedString(arguments["operation_id"], maximum: 128),
+                  !opID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .failure(.invalidArguments)
+            }
+            payload = .terminalCancel(operationID: opID.trimmingCharacters(in: .whitespacesAndNewlines))
 
         case .runStart:
             guard Set(arguments.keys).isSubset(of: Set(["title", "prompt", "goal"])),
@@ -358,7 +490,7 @@ public enum CanonicalMCPRequestAdmission {
             )
 
         case .bridgePushToTarget:
-            guard Set(arguments.keys) == Set(["source_root", "relative_path", "target_path", "purpose"]),
+            guard Set(arguments.keys).isSubset(of: Set(["source_root", "relative_path", "target_path", "purpose", "idempotency_key"])),
                   let sourceRoot = boundedString(arguments["source_root"], maximum: 64),
                   ["workspace", "project", "home"].contains(sourceRoot),
                   let relativePath = boundedString(arguments["relative_path"], maximum: maximumPathLength),
@@ -371,15 +503,26 @@ public enum CanonicalMCPRequestAdmission {
                   !purpose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return .failure(.invalidArguments)
             }
+            let idempotencyKey: String?
+            if let rawKey = arguments["idempotency_key"] {
+                guard let key = boundedString(rawKey, maximum: 128),
+                      !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return .failure(.invalidArguments)
+                }
+                idempotencyKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                idempotencyKey = nil
+            }
             payload = .bridgePushToTarget(
                 sourceRoot: sourceRoot,
                 relativePath: relativePath,
                 targetPath: targetPath,
-                purpose: purpose.trimmingCharacters(in: .whitespacesAndNewlines)
+                purpose: purpose.trimmingCharacters(in: .whitespacesAndNewlines),
+                idempotencyKey: idempotencyKey
             )
 
         case .bridgePullFromTarget:
-            guard Set(arguments.keys) == Set(["target_path", "destination_root", "relative_path", "purpose"]),
+            guard Set(arguments.keys).isSubset(of: Set(["target_path", "destination_root", "relative_path", "purpose", "idempotency_key"])),
                   let targetPath = boundedString(arguments["target_path"], maximum: maximumPathLength),
                   !targetPath.hasPrefix("/"),
                   ProjectWorkspaceSecurity.validatedRelativeComponents(targetPath) != nil,
@@ -392,11 +535,22 @@ public enum CanonicalMCPRequestAdmission {
                   !purpose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return .failure(.invalidArguments)
             }
+            let idempotencyKey: String?
+            if let rawKey = arguments["idempotency_key"] {
+                guard let key = boundedString(rawKey, maximum: 128),
+                      !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return .failure(.invalidArguments)
+                }
+                idempotencyKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                idempotencyKey = nil
+            }
             payload = .bridgePullFromTarget(
                 targetPath: targetPath,
                 destinationRoot: destinationRoot,
                 relativePath: relativePath,
-                purpose: purpose.trimmingCharacters(in: .whitespacesAndNewlines)
+                purpose: purpose.trimmingCharacters(in: .whitespacesAndNewlines),
+                idempotencyKey: idempotencyKey
             )
 
         case .sessionWait:
@@ -405,6 +559,20 @@ public enum CanonicalMCPRequestAdmission {
                 return .failure(.invalidArguments)
             }
             payload = .sessionWait(seconds: seconds)
+
+        case .targetList:
+            guard arguments.isEmpty else {
+                return .failure(.invalidArguments)
+            }
+            payload = .targetList
+
+        case .targetSelect:
+            guard Set(arguments.keys) == Set(["target_id"]),
+                  let rawTargetID = boundedString(arguments["target_id"], maximum: maximumIdentifierLength),
+                  TargetID.parse(rawTargetID) != nil else {
+                return .failure(.invalidArguments)
+            }
+            payload = .targetSelect(targetID: rawTargetID.trimmingCharacters(in: .whitespacesAndNewlines))
         }
 
         let canonical: Data
