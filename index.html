@@ -14,7 +14,7 @@
       <a class="brand" href="#">
         <img src="img/app-icon.png" alt="Sherman St app icon" />
         <span>Sherman St</span>
-        <span class="version-pill">v1.2.1</span>
+        <span class="version-pill">v1.3.0</span>
       </a>
       <nav class="nav-links" aria-label="Primary navigation">
         <a class="hide-sm" href="#security">Security</a>
@@ -22,7 +22,7 @@
         <a class="hide-sm" href="#tools">Tools</a>
         <a class="hide-sm" href="#install">Install</a>
         <a href="https://github.com/faridparsa/shermanSt">GitHub</a>
-        <a class="nav-cta" href="https://github.com/faridparsa/shermanSt/releases">Download v1.2.1</a>
+        <a class="nav-cta" href="https://github.com/faridparsa/shermanSt/releases">Download v1.3.0</a>
       </nav>
     </div>
   </header>
@@ -38,7 +38,7 @@
         Sherman St is a native macOS authorization control plane, per-<code>(Connection &times; Target)</code> permission firewall, and MCP host. It lets AI models inspect files, edit documents, run terminal commands, and operate apps, virtual displays, isolated VMs, or Remote SSH machines while every tool call passes through one synchronized authority.
       </p>
       <div class="hero-actions">
-        <a class="btn btn-primary" href="https://github.com/faridparsa/shermanSt/releases">Download v1.2.1</a>
+        <a class="btn btn-primary" href="https://github.com/faridparsa/shermanSt/releases">Download v1.3.0</a>
         <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt">View source on GitHub</a>
         <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">Read user guide</a>
       </div>
@@ -187,7 +187,7 @@
         <p class="section-label">Governed tools</p>
         <h2>Explicit tool boundary</h2>
         <p class="section-intro">
-          Models only see the 20 active MCP tools below. Permanent deletion stays disabled in v1.x.
+          Models only see the 62 active MCP tools grouped below. Permanent deletion stays disabled in v1.x.
         </p>
         <div class="table-wrap">
           <table>
@@ -200,59 +200,59 @@
             </thead>
             <tbody>
               <tr>
-                <td><code>file.list</code></td>
-                <td><span class="gate-pill">Routine</span></td>
-                <td>Descriptor-pinned directory listing; never reads file contents.</td>
-              </tr>
-              <tr>
-                <td><code>file.read</code></td>
-                <td><span class="gate-pill">Routine / Two-stage</span></td>
-                <td>Reads up to 1 MiB. Classified secrets require a folder grant and one-use approval.</td>
-              </tr>
-              <tr>
-                <td><code>file.write</code></td>
+                <td><code>file.list</code>, <code>file.stat</code>, <code>file.search</code>, <code>file.grep</code></td>
                 <td><span class="gate-pill">Routine (pinned)</span></td>
-                <td>Atomic write inside a pinned directory (1 MiB cap).</td>
+                <td>Descriptor-pinned (<code>O_NOFOLLOW</code>) directory inspection, metadata/SHA-256, and content search (skips sensitive files like <code>.env</code>).</td>
               </tr>
               <tr>
-                <td><code>file.move_to_trash</code></td>
-                <td><span class="gate-pill">Approval-free</span></td>
-                <td>Recoverable move to macOS Trash after parent validation.</td>
+                <td><code>file.read</code>, <code>file.write</code>, <code>file.edit</code>, <code>file.copy</code>, <code>file.rename</code>, <code>file.mkdir</code>, <code>file.move_to_trash</code></td>
+                <td><span class="gate-pill">Routine / Two-stage</span></td>
+                <td>Atomic text &amp; chunked base64 binary I/O, SHA-256 optimistic-locked edits with diff preview, and recoverable Trash removal. Secrets require a folder grant + one-use approval.</td>
               </tr>
               <tr>
-                <td><code>app.open</code></td>
-                <td><span class="gate-pill">Allowlist</span></td>
-                <td>Opens allowlisted apps on the host, Virtual Display, Agent VM, or Remote SSH target.</td>
+                <td><code>app.list</code>, <code>app.open</code>, <code>app.quit</code>, <code>window.*</code> (5 tools)</td>
+                <td><span class="gate-pill">Allowlist &amp; supervised</span></td>
+                <td>Universal app/window discovery (filtering helper strips) and focus/move/resize/minimize controls across Local Mac, Virtual Display, Agent VM, and Remote SSH.</td>
               </tr>
               <tr>
-                <td><code>terminal.run</code>, <code>terminal.cancel</code></td>
-                <td><span class="gate-pill">Classified &amp; approved</span></td>
-                <td>Read-only commands run directly; mutating commands prompt; destructive deletes block; supports cancellation.</td>
-              </tr>
-              <tr>
-                <td><code>screen.capture</code></td>
+                <td><code>screen.capture</code>, <code>screen.ocr</code>, <code>screen.wait_for</code></td>
                 <td><span class="gate-pill">Supervised session</span></td>
-                <td>Captures a bounded screenshot that excludes Sherman St and sensitive apps, with optional project saving.</td>
+                <td>Bounded captures excluding Sherman St and sensitive apps, coordinate grids, zoomed region crops, native Vision OCR, and text wait.</td>
               </tr>
               <tr>
-                <td><code>gui.click</code>, <code>gui.drag</code>, <code>gui.type</code>, <code>gui.hotkey</code>, <code>gui.scroll</code></td>
+                <td><code>gui.*</code> (14 primitives &amp; AX tools)</td>
                 <td><span class="gate-pill">Supervised &amp; guarded</span></td>
-                <td>Display-bounded background/virtual input with per-action escalation on destructive shortcuts and sensitive apps.</td>
+                <td>Display-bounded input, smooth multi-waypoint drags, virtual cursor tracking, native <code>AXUIElement</code> inspection/actions, and structured post-action feedback.</td>
               </tr>
               <tr>
-                <td><code>target.list</code>, <code>target.select</code></td>
-                <td><span class="gate-pill">Routing-scoped</span></td>
-                <td>Lists authorized targets for the active connection and switches targets when Agent-Switchable routing is enabled.</td>
+                <td><code>clipboard.read</code>, <code>clipboard.write</code></td>
+                <td><span class="gate-pill">Scoped / Approved</span></td>
+                <td>Isolated per-<code>(Connection &times; Target)</code> agent clipboard by default; host clipboard access requires explicit local approval.</td>
               </tr>
               <tr>
-                <td><code>bridge.push_to_target</code>, <code>bridge.pull_from_target</code></td>
-                <td><span class="gate-pill">Workspace-scoped</span></td>
-                <td>Transfers files between the host project workspace and an Agent VM or Remote SSH target.</td>
+                <td><code>browser.navigate</code>, <code>browser.read_dom</code>, <code>browser.click</code>, <code>browser.fill</code>, <code>browser.eval_js</code></td>
+                <td><span class="gate-pill">Domain firewall</span></td>
+                <td>Zero-config Managed Isolated Browser + <code>AXWebArea</code> fallback; blocks non-web schemes &amp; sensitive domains, redacts passwords, and gates <code>eval_js</code> behind approval.</td>
               </tr>
               <tr>
-                <td><code>run.start</code>, <code>run.complete</code>, <code>session.wait</code></td>
-                <td><span class="gate-pill">Project-scoped</span></td>
-                <td>Starts and summarizes structured runs in the active project and waits cleanly for async UI or process state.</td>
+                <td><code>terminal.run</code>, <code>terminal.cancel</code>, <code>terminal.spawn</code>..<code>close</code> (7 tools)</td>
+                <td><span class="gate-pill">Classified &amp; approved</span></td>
+                <td>Command classification and interactive PTY sessions with scrubbed environments, capped output, and cancellation.</td>
+              </tr>
+              <tr>
+                <td><code>macos.applescript</code>, <code>windows.registry_read</code></td>
+                <td><span class="gate-pill">Approved &amp; guarded</span></td>
+                <td>Bounded AppleScript/JXA with Anti-Self-Approval blocks on macOS; read-only Registry queries blocking <code>SAM</code>/<code>SECURITY</code> on Windows targets.</td>
+              </tr>
+              <tr>
+                <td><code>session.record_start</code>, <code>session.record_stop</code>, <code>session.wait</code>, <code>run.start</code>, <code>run.complete</code></td>
+                <td><span class="gate-pill">Project / Approved</span></td>
+                <td>Approval-gated MP4 session recording, structured run tracking, and offline SHA-256 Audit Bundle export.</td>
+              </tr>
+              <tr>
+                <td><code>target.list</code>, <code>target.select</code>, <code>target.forward_port</code>..<code>close_forward</code>, <code>bridge.*</code></td>
+                <td><span class="gate-pill">Routing &amp; scope-isolated</span></td>
+                <td>Multi-target switching, approval-gated loopback-only (<code>127.0.0.1</code>) SSH port forwarding with TTL, and host&harr;target file bridge.</td>
               </tr>
               <tr>
                 <td><code>file.permanent_delete</code></td>
@@ -275,9 +275,9 @@
         <div class="grid-2">
           <div class="card">
             <h3>Download release archive</h3>
-            <p>Unzip <code>ShermanSt-v1.2.1-arm64.zip</code>, drag <code>Sherman St.app</code> to <code>Applications</code>, and verify the download with SHA-256:</p>
+            <p>Open <code>ShermanSt-v1.3.0-arm64.dmg</code>, drag <code>Sherman St.app</code> to <code>Applications</code>, and verify the download with SHA-256:</p>
             <div class="code-block">
-              <pre id="cmd-sha">shasum -a 256 ShermanSt-v1.2.1-arm64.zip</pre>
+              <pre id="cmd-sha">shasum -a 256 ShermanSt-v1.3.0-arm64.dmg</pre>
               <button class="copy-btn" data-copy="cmd-sha">Copy</button>
             </div>
             <p class="checksum-note">
@@ -302,7 +302,7 @@ bash scripts/build-app.sh</pre>
           <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">User Guide</a>
           <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/02-first-launch-gatekeeper-and-permissions.md">First Launch &amp; Gatekeeper</a>
           <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/blob/main/docs/LINUX_VM_SETUP.md">Linux Agent VM Setup</a>
-          <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/releases">Releases (v1.2.1)</a>
+          <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/releases">Releases (v1.3.0)</a>
         </div>
       </div>
     </section>
@@ -320,7 +320,7 @@ bash scripts/build-app.sh</pre>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Sherman St v1.2.1 &middot; Apache License 2.0 &middot; Farid Parsa</span>
+      <span>Sherman St v1.3.0 &middot; Apache License 2.0 &middot; Farid Parsa</span>
       <div class="footer-links">
         <a href="https://github.com/faridparsa/shermanSt">Repository</a>
         <a href="https://github.com/faridparsa/shermanSt/releases">Releases</a>
