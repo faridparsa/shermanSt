@@ -729,3 +729,11 @@ main,
     max-width: none;
   }
 }
+
+.hero-subnote {
+  margin: 12px 0 0;
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  color: var(--emerald);
+  letter-spacing: 0.01em;
+}

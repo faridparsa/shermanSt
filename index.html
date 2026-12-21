@@ -16,7 +16,6 @@
       <a class="brand" href="#">
         <img src="img/app-icon.png" alt="Sherman St app icon" />
         <span>Sherman St</span>
-        <span class="version-pill">v1.3.0</span>
       </a>
       <nav class="nav-links" aria-label="Primary navigation">
         <a class="hide-sm" href="#why">Why Sherman St</a>
@@ -24,7 +23,7 @@
         <a class="hide-sm" href="#security">Safety</a>
         <a class="hide-sm" href="#install">Install</a>
         <a href="https://github.com/faridparsa/shermanSt">GitHub</a>
-        <a class="nav-cta" href="https://github.com/faridparsa/shermanSt/releases">Download v1.3.0</a>
+        <a class="nav-cta" href="https://github.com/faridparsa/shermanSt/releases">Download</a>
       </nav>
     </div>
   </header>
@@ -33,19 +32,16 @@
     <section class="hero-banner">
       <div class="container">
         <div class="hero-panel">
-          <div class="hero-badge">
-            <span class="hero-dot" aria-hidden="true"></span>
-            <span>v1.3.0 &middot; macOS 14.0+ &middot; Apple Silicon &middot; Free &amp; Open Source</span>
-          </div>
           <h1>Let AI use your Mac without touching your screen.</h1>
           <p class="hero-lead">
             Connect Claude, ChatGPT, Codex, Gemini, and local models to your Mac, an off-screen Virtual Display, isolated VMs, or remote SSH servers. One native app handles the shared AI connector (MCP), keeps your mouse and keyboard free, and checks every action before it runs.
           </p>
           <div class="hero-actions">
-            <a class="btn btn-primary btn-lg" href="https://github.com/faridparsa/shermanSt/releases">Download v1.3.0</a>
+            <a class="btn btn-primary btn-lg" href="https://github.com/faridparsa/shermanSt/releases">Download</a>
             <a class="btn btn-secondary btn-lg" href="https://github.com/faridparsa/shermanSt">View on GitHub</a>
             <a class="btn btn-secondary btn-lg" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">Read user guide</a>
           </div>
+          <p class="hero-subnote">Free &amp; Open Source</p>
           <div class="client-strip" aria-label="Supported AI clients">
             <span class="client-chip">Claude Desktop</span>
             <span class="client-chip">ChatGPT Web</span>
@@ -189,9 +185,9 @@
         <div class="install-grid">
           <div class="install-box">
             <h3>Download release disk image</h3>
-            <p>Open <code>ShermanSt-v1.3.0-arm64.dmg</code>, drag <code>Sherman St.app</code> to <code>Applications</code>, and verify the checksum:</p>
+            <p>Open the downloaded <code>.dmg</code>, drag <code>Sherman St.app</code> to <code>Applications</code>, and verify the checksum:</p>
             <div class="code-row">
-              <pre id="cmd-sha">shasum -a 256 ShermanSt-v1.3.0-arm64.dmg</pre>
+              <pre id="cmd-sha">shasum -a 256 ShermanSt-*-arm64.dmg</pre>
               <button class="copy-btn" type="button" data-copy="cmd-sha">Copy</button>
             </div>
             <p>First launch uses macOS Privacy &amp; Security &rarr; Open Anyway for unsigned open-source builds.</p>
@@ -208,7 +204,7 @@ bash scripts/build-app.sh release</pre>
           </div>
         </div>
         <div class="hero-actions" style="margin-top: 24px;">
-          <a class="btn btn-primary" href="https://github.com/faridparsa/shermanSt/releases">Download v1.3.0</a>
+          <a class="btn btn-primary" href="https://github.com/faridparsa/shermanSt/releases">Download</a>
           <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">User guide</a>
           <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt">GitHub repository</a>
         </div>
@@ -218,7 +214,7 @@ bash scripts/build-app.sh release</pre>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Sherman St v1.3.0 &middot; Apache License 2.0 &middot; Farid Parsa</span>
+      <span>Sherman St &middot; Apache License 2.0 &middot; Farid Parsa</span>
       <div class="footer-links">
         <a href="https://github.com/faridparsa/shermanSt">GitHub</a>
         <a href="https://github.com/faridparsa/shermanSt/releases">Releases</a>
