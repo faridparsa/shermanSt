@@ -5,7 +5,7 @@ import Darwin
 import Foundation
 import ShermanStCore
 
-private struct ResolvedDispatchScope: Sendable {
+struct ResolvedDispatchScope: Sendable {
     let connectionID: ConnectionID
     let targetID: TargetID
     let scopeID: ProfileScopeID
@@ -14,7 +14,7 @@ private struct ResolvedDispatchScope: Sendable {
     let targetDisplayName: String
 }
 
-private enum ScopedDispatchContext {
+enum ScopedDispatchContext {
     @TaskLocal static var current: ResolvedDispatchScope?
 }
 
@@ -65,37 +65,38 @@ struct ToolDispatchResponse: Sendable {
 /// SensitiveDataClassifier, TerminalCommandEffectClassifier, and
 /// LocalApprovalCenterModel, and records non-secret entries in LocalActivityLog.
 actor CanonicalToolDispatcher {
-    static let maximumReadBytes = 1_048_576
-    static let maximumWriteBytes = 1_048_576
+    static let maximumReadBytes = Wave2FileConstants.maxChunkReadBytes
+    static let maximumWriteBytes = Wave2FileConstants.maxSingleWriteBytes
     static let maximumTerminalOutputBytes = 1_048_576
     static let terminalTimeoutSeconds: TimeInterval = 30
 
-    private let authority: CanonicalCommitAuthority
-    private let mountedVolumeService: MountedVolumeService?
-    private let approvalCenterModel: LocalApprovalCenterModel
-    private let activityLog: LocalActivityLog
-    private let hudController: SupervisionHUDController?
+    let authority: CanonicalCommitAuthority
+    let mountedVolumeService: MountedVolumeService?
+    let approvalCenterModel: LocalApprovalCenterModel
+    let activityLog: LocalActivityLog
+    let hudController: SupervisionHUDController?
     private let liveTerminalModel: LiveTerminalSessionModel?
-    private let screenPreviewModel: LiveScreenPreviewModel?
-    private let virtualDisplayManager: VirtualDisplayManager?
-    private let telemetryModel: ExecutionTelemetryModel?
-    private let projectWorkspaceManager: ProjectWorkspaceManager?
+    let screenPreviewModel: LiveScreenPreviewModel?
+    let virtualDisplayManager: VirtualDisplayManager?
+    let telemetryModel: ExecutionTelemetryModel?
+    let projectWorkspaceManager: ProjectWorkspaceManager?
     private let taskCompletionMonitor: TaskCompletionMonitor?
-    private let sshConnectionManager: SSHGuestConnectionManager?
+    let sshConnectionManager: SSHGuestConnectionManager?
     #if arch(arm64)
-    private let agentVMManager: AgentVMManager?
+    let agentVMManager: AgentVMManager?
     #endif
-    private let appAllowlistStore: AppAllowlistStore
-    private let guiPolicyStore: SupervisedGUIPolicyStore
-    private let scopedProfileStoreOverride: ScopedProfileStore?
+    let appAllowlistStore: AppAllowlistStore
+    let guiPolicyStore: SupervisedGUIPolicyStore
+    let scopedProfileStoreOverride: ScopedProfileStore?
     private var hintedUnlabeledRunIDs: Set<String> = []
-    private var lastAgentVMLogicalSize: CGSize = CGSize(width: 1920, height: 1080)
-    private var lastRemoteSSHLogicalSize: CGSize = CGSize(width: 1920, height: 1080)
+    var lastAgentVMLogicalSize: CGSize = CGSize(width: 1920, height: 1080)
+    var lastRemoteSSHLogicalSize: CGSize = CGSize(width: 1920, height: 1080)
     private var lastRemoteSSHLogicalSizeByTarget: [TargetID: CGSize] = [:]
     private var lastRemoteCWD: String?
     private var lastRemoteCWDByTarget: [TargetID: String] = [:]
-    private var lastScreenCaptureDimensions: (imageWidth: Int, imageHeight: Int, logicalWidth: Int, logicalHeight: Int, displayGeneration: UInt64)?
+    var lastScreenCaptureDimensions: (imageWidth: Int, imageHeight: Int, logicalWidth: Int, logicalHeight: Int, displayGeneration: UInt64)?
     private var lastScreenCaptureDimensionsByScope: [ProfileScopeID: (imageWidth: Int, imageHeight: Int, logicalWidth: Int, logicalHeight: Int, displayGeneration: UInt64)] = [:]
+    let captureMetadataBuffer = CaptureMetadataRingBuffer()
     private var activeRemoteTerminalOperationID: String?
     private var activeLocalTerminalProcesses: [String: Process] = [:]
     private var canceledLocalTerminalOperations: Set<String> = []
@@ -115,7 +116,7 @@ actor CanonicalToolDispatcher {
         let effectiveWorkingDirectory: String?
     }
 
-    private static func nowEpochMs() -> Int64 {
+    static func nowEpochMs() -> Int64 {
         Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
     }
 
@@ -154,6 +155,9 @@ actor CanonicalToolDispatcher {
         self.appAllowlistStore = appAllowlistStore
         self.guiPolicyStore = guiPolicyStore
         self.scopedProfileStoreOverride = scopedProfileStore
+        Task { @MainActor in
+            IsolatedInputHoldReleaser.shared.attachVirtualDisplayManager(virtualDisplayManager)
+        }
     }
     #else
     init(
@@ -188,6 +192,9 @@ actor CanonicalToolDispatcher {
         self.appAllowlistStore = appAllowlistStore
         self.guiPolicyStore = guiPolicyStore
         self.scopedProfileStoreOverride = scopedProfileStore
+        Task { @MainActor in
+            IsolatedInputHoldReleaser.shared.attachVirtualDisplayManager(virtualDisplayManager)
+        }
     }
     #endif
 
@@ -321,11 +328,25 @@ actor CanonicalToolDispatcher {
         case "file.list":
             response = await handleFileList(operationID: operationID, arguments: arguments, transport: transport)
         case "file.read":
-            response = await handleFileRead(operationID: operationID, arguments: arguments, transport: transport)
+            response = await handleFileReadWave2(operationID: operationID, arguments: arguments, transport: transport)
         case "file.write":
-            response = await handleFileWrite(operationID: operationID, arguments: arguments, transport: transport)
+            response = await handleFileWriteWave2(operationID: operationID, arguments: arguments, transport: transport)
         case "file.move_to_trash":
             response = await handleMoveToTrash(operationID: operationID, arguments: arguments, transport: transport)
+        case "file.stat":
+            response = await handleFileStat(operationID: operationID, arguments: arguments, transport: transport)
+        case "file.mkdir":
+            response = await handleFileMkdir(operationID: operationID, arguments: arguments, transport: transport)
+        case "file.copy":
+            response = await handleFileCopy(operationID: operationID, arguments: arguments, transport: transport)
+        case "file.rename":
+            response = await handleFileRename(operationID: operationID, arguments: arguments, transport: transport)
+        case "file.edit":
+            response = await handleFileEdit(operationID: operationID, arguments: arguments, transport: transport)
+        case "file.search":
+            response = await handleFileSearch(operationID: operationID, arguments: arguments, transport: transport)
+        case "file.grep":
+            response = await handleFileGrep(operationID: operationID, arguments: arguments, transport: transport)
         case "file.permanent_delete":
             await record(
                 transport: transport,
@@ -358,15 +379,85 @@ actor CanonicalToolDispatcher {
         case "run.complete":
             response = await handleRunComplete(arguments: arguments, transport: transport)
         case "bridge.push_to_target":
-            response = await handleBridgePushToTarget(operationID: operationID, arguments: arguments, transport: transport)
+            response = await handleBridgePushWave2(operationID: operationID, arguments: arguments, transport: transport)
         case "bridge.pull_from_target":
-            response = await handleBridgePullFromTarget(operationID: operationID, arguments: arguments, transport: transport)
+            response = await handleBridgePullWave2(operationID: operationID, arguments: arguments, transport: transport)
         case "session.wait":
             response = await handleSessionWait(arguments: arguments, transport: transport)
         case "target.list":
             response = await handleTargetList(store: store, scope: scope, transport: transport)
         case "target.select":
             response = await handleTargetSelect(arguments: arguments, store: store, scope: scope, transport: transport)
+        case "gui.inspect":
+            response = await handleGUIInspect(operationID: operationID, arguments: arguments, transport: transport)
+        case "gui.click_element":
+            response = await handleGUIClickElement(operationID: operationID, stepID: stepID, arguments: arguments, transport: transport)
+        case "gui.type_element":
+            response = await handleGUITypeElement(operationID: operationID, arguments: arguments, transport: transport)
+        case "screen.ocr":
+            response = await handleScreenOCR(operationID: operationID, arguments: arguments, transport: transport)
+        case "screen.wait_for":
+            response = await handleScreenWaitFor(operationID: operationID, arguments: arguments, transport: transport)
+        case "app.list":
+            response = await handleAppList(arguments: arguments, transport: transport)
+        case "app.quit":
+            response = await handleAppQuit(operationID: operationID, arguments: arguments, transport: transport)
+        case "window.list":
+            response = await handleWindowList(operationID: operationID, arguments: arguments, transport: transport)
+        case "window.focus":
+            response = await handleWindowFocus(operationID: operationID, arguments: arguments, transport: transport)
+        case "window.move":
+            response = await handleWindowMove(operationID: operationID, arguments: arguments, transport: transport)
+        case "window.resize":
+            response = await handleWindowResize(operationID: operationID, arguments: arguments, transport: transport)
+        case "window.minimize":
+            response = await handleWindowMinimize(operationID: operationID, arguments: arguments, transport: transport)
+        case "gui.move":
+            response = await handleGUIMove(operationID: operationID, stepID: stepID, arguments: arguments, transport: transport)
+        case "gui.mouse_down":
+            response = await handleGUIMouseTransition(operationID: operationID, arguments: arguments, isDown: true, transport: transport)
+        case "gui.mouse_up":
+            response = await handleGUIMouseTransition(operationID: operationID, arguments: arguments, isDown: false, transport: transport)
+        case "gui.key_down":
+            response = await handleGUIKeyTransition(operationID: operationID, arguments: arguments, isDown: true, transport: transport)
+        case "gui.key_up":
+            response = await handleGUIKeyTransition(operationID: operationID, arguments: arguments, isDown: false, transport: transport)
+        case "gui.cursor":
+            response = await handleGUICursor(operationID: operationID, arguments: arguments, transport: transport)
+        case "clipboard.read":
+            response = await handleClipboardRead(operationID: operationID, arguments: arguments, transport: transport)
+        case "clipboard.write":
+            response = await handleClipboardWrite(operationID: operationID, arguments: arguments, transport: transport)
+        case "browser.navigate":
+            response = await handleBrowserNavigate(operationID: operationID, arguments: arguments, transport: transport)
+        case "browser.read_dom":
+            response = await handleBrowserReadDOM(operationID: operationID, arguments: arguments, transport: transport)
+        case "browser.click":
+            response = await handleBrowserClick(operationID: operationID, arguments: arguments, transport: transport)
+        case "browser.fill":
+            response = await handleBrowserFill(operationID: operationID, arguments: arguments, transport: transport)
+        case "browser.eval_js":
+            response = await handleBrowserEvalJS(operationID: operationID, arguments: arguments, transport: transport)
+        case "terminal.spawn":
+            response = await handleTerminalSpawn(operationID: operationID, arguments: arguments, transport: transport)
+        case "terminal.stdin":
+            response = await handleTerminalStdin(operationID: operationID, arguments: arguments, transport: transport)
+        case "terminal.poll":
+            response = await handleTerminalPoll(arguments: arguments, transport: transport)
+        case "macos.applescript":
+            response = await handleMacOSApplescript(operationID: operationID, arguments: arguments, transport: transport)
+        case "windows.registry_read":
+            response = await handleWindowsRegistryRead(operationID: operationID, arguments: arguments, transport: transport)
+        case "session.record_start":
+            response = await handleSessionRecordStart(operationID: operationID, arguments: arguments, transport: transport)
+        case "session.record_stop":
+            response = await handleSessionRecordStop(arguments: arguments, transport: transport)
+        case "target.forward_port":
+            response = await handleTargetForwardPort(operationID: operationID, arguments: arguments, transport: transport)
+        case "target.list_forwards":
+            response = await handleTargetListForwards(arguments: arguments, transport: transport)
+        case "target.close_forward":
+            response = await handleTargetCloseForward(arguments: arguments, transport: transport)
         default:
             await record(
                 transport: transport,
@@ -495,11 +586,25 @@ actor CanonicalToolDispatcher {
 
     private static func sanitizedArgumentsJSON(for toolName: String, arguments: [String: Any]) -> String? {
         var sanitized = arguments
-        if toolName == "gui.type", let rawText = sanitized["text"] as? String {
+        if (toolName == "gui.type" || toolName == "gui.type_element" || toolName == "clipboard.write"),
+           let rawText = sanitized["text"] as? String {
             sanitized["text"] = "<redacted \(rawText.count) chars>"
         }
-        if toolName == "file.write", let rawContent = sanitized["content"] as? String, rawContent.count > 512 {
-            sanitized["content"] = String(rawContent.prefix(512)) + "\n… (\(rawContent.count) chars total)"
+        if toolName == "browser.fill", let rawVal = sanitized["value"] as? String {
+            sanitized["value"] = "<redacted \(rawVal.count) chars>"
+        }
+        if toolName == "terminal.stdin", let rawIn = sanitized["data"] as? String {
+            sanitized["data"] = "<redacted \(rawIn.count) chars>"
+        }
+        if toolName == "file.write", let rawContent = sanitized["content"] as? String {
+            sanitized["content"] = "<redacted \(rawContent.utf8.count) bytes>"
+        }
+        if toolName == "file.edit" {
+            for key in ["old_text", "new_text", "replacement"] {
+                if let val = sanitized[key] as? String {
+                    sanitized[key] = "<redacted \(val.utf8.count) bytes>"
+                }
+            }
         }
         guard !sanitized.isEmpty,
               let data = try? JSONSerialization.data(withJSONObject: sanitized, options: [.prettyPrinted, .sortedKeys]) else {
@@ -530,10 +635,26 @@ actor CanonicalToolDispatcher {
 
     private static func telemetryTargetSummary(for toolName: String, arguments: [String: Any]) -> String {
         switch toolName {
-        case "file.list", "file.read", "file.write", "file.move_to_trash":
+        case "file.list", "file.read", "file.write", "file.move_to_trash", "file.stat", "file.mkdir", "file.edit", "file.search", "file.grep":
             let root = (arguments["root_id"] as? String) ?? "home"
             let path = (arguments["path"] as? String) ?? "."
             return "\(root):/\(path)"
+        case "file.copy":
+            let sRoot = (arguments["source_root_id"] as? String) ?? "-"
+            let sPath = (arguments["source_path"] as? String) ?? "-"
+            return "\(sRoot):/\(sPath)"
+        case "file.rename":
+            let root = (arguments["root_id"] as? String) ?? "-"
+            let sPath = (arguments["source_path"] as? String) ?? "-"
+            return "\(root):/\(sPath)"
+        case "browser.navigate":
+            return (arguments["url"] as? String) ?? (arguments["action"] as? String) ?? "navigate"
+        case "browser.read_dom", "browser.click", "browser.fill", "browser.eval_js":
+            return (arguments["ref_id"] as? String) ?? (arguments["selector"] as? String) ?? (arguments["mode"] as? String) ?? toolName
+        case "terminal.spawn":
+            return String(((arguments["command"] as? String) ?? "").prefix(90))
+        case "terminal.stdin", "terminal.poll":
+            return (arguments["session_id"] as? String) ?? "-"
         case "app.open":
             return (arguments["bundle_identifier"] as? String) ?? "-"
         case "terminal.run":
@@ -543,17 +664,21 @@ actor CanonicalToolDispatcher {
         case "screen.capture":
             let width = (arguments["max_width"] as? Int) ?? 1280
             return "max_width=\(width)"
-        case "gui.click", "gui.scroll":
+        case "gui.click", "gui.scroll", "gui.move", "gui.mouse_down", "gui.mouse_up":
             if let x = arguments["x"], let y = arguments["y"] {
                 return "(\(x), \(y))"
             }
             return "-"
         case "gui.drag":
+            if let pts = arguments["points"] as? [[String: Any]], let first = pts.first, let last = pts.last,
+               let sx = first["x"], let sy = first["y"], let ex = last["x"], let ey = last["y"] {
+                return "(\(sx), \(sy)) -> (\(ex), \(ey)) [\(pts.count)pts]"
+            }
             if let sx = arguments["start_x"], let sy = arguments["start_y"], let ex = arguments["end_x"], let ey = arguments["end_y"] {
                 return "(\(sx), \(sy)) -> (\(ex), \(ey))"
             }
             return "-"
-        case "gui.type":
+        case "gui.type", "gui.type_element":
             let count = (arguments["text"] as? String)?.count ?? 0
             return "\(count) chars"
         case "gui.hotkey":
@@ -561,10 +686,43 @@ actor CanonicalToolDispatcher {
                 return keys.joined(separator: "+")
             }
             return "-"
+        case "gui.inspect", "gui.click_element":
+            return (arguments["app_bundle_id"] as? String) ?? (arguments["element_id"] as? String) ?? "active"
+        case "screen.ocr", "screen.wait_for":
+            return (arguments["condition"] as? String) ?? (arguments["query"] as? String) ?? "screen"
+        case "app.list":
+            return "running apps"
+        case "app.quit":
+            return (arguments["bundle_identifier"] as? String) ?? "-"
+        case "window.list", "window.focus", "window.move", "window.resize", "window.minimize":
+            if let id = arguments["window_id"] { return "window:\(id)" }
+            return (arguments["app_bundle_id"] as? String) ?? "windows"
+        case "gui.key_down", "gui.key_up":
+            return (arguments["key"] as? String) ?? "-"
+        case "clipboard.read", "clipboard.write":
+            return "scope=\((arguments["scope"] as? String) ?? "agent")"
         case "run.start":
             return String(((arguments["title"] as? String) ?? "run.start").prefix(80))
         case "run.complete":
             return String(((arguments["outcome"] as? String) ?? "run.complete").prefix(40))
+        case "macos.applescript":
+            return (arguments["target_bundle_id"] as? String) ?? (arguments["language"] as? String) ?? "AppleScript"
+        case "windows.registry_read":
+            let h = (arguments["hive"] as? String) ?? "HKLM"
+            let k = (arguments["subkey"] as? String) ?? ""
+            return "\(h)\\\(k)"
+        case "session.record_start":
+            return (arguments["include_audio"] as? Bool) == true ? "video+audio" : "video"
+        case "session.record_stop":
+            return "recording"
+        case "target.forward_port":
+            let rHost = (arguments["remote_host"] as? String) ?? "127.0.0.1"
+            let rPort = arguments["remote_port"].map { "\($0)" } ?? "?"
+            return "\(rHost):\(rPort)"
+        case "target.list_forwards":
+            return "forwards"
+        case "target.close_forward":
+            return (arguments["forward_id"] as? String) ?? (arguments["local_port"].map { ":\($0)" } ?? "-")
         default:
             return "-"
         }
@@ -759,6 +917,13 @@ actor CanonicalToolDispatcher {
                     }
                 }
             } else if selectedTarget.kind == .virtualDisplay {
+                let alreadyReady = await MainActor.run { virtualDisplayManager?.isReady ?? false }
+                if !alreadyReady, let vdm = virtualDisplayManager {
+                    let isInactive = await MainActor.run { vdm.state == .inactive }
+                    if isInactive {
+                        await vdm.startVirtualDisplay()
+                    }
+                }
                 targetReady = await MainActor.run { virtualDisplayManager?.isReady ?? false }
             } else if selectedTarget.kind == .agentVM {
                 #if arch(arm64)
@@ -806,7 +971,7 @@ actor CanonicalToolDispatcher {
         }
     }
 
-    private func enforceScopedFileAccess(
+    func enforceScopedFileAccess(
         rootID: String,
         path: String,
         writeAccess: Bool,
@@ -962,7 +1127,7 @@ actor CanonicalToolDispatcher {
 
     // MARK: - file.read
 
-    private func handleFileRead(
+    func handleFileRead(
         operationID: String,
         arguments: [String: Any],
         transport: ActivityTransport
@@ -1062,7 +1227,7 @@ actor CanonicalToolDispatcher {
 
     // MARK: - file.write
 
-    private func handleFileWrite(
+    func handleFileWrite(
         operationID: String,
         arguments: [String: Any],
         transport: ActivityTransport
@@ -1329,7 +1494,7 @@ actor CanonicalToolDispatcher {
 
     // MARK: - Granted External Folders (`folder:<id>`)
 
-    private struct ResolvedGrantedFolderTarget {
+    struct ResolvedGrantedFolderTarget {
         let rootURL: URL
         let store: ProjectWorkspaceStore
         let relativePath: String
@@ -1337,12 +1502,12 @@ actor CanonicalToolDispatcher {
         let writeAccess: Bool
     }
 
-    private enum GrantedFolderTargetResolution {
+    enum GrantedFolderTargetResolution {
         case resolved(ResolvedGrantedFolderTarget)
         case invalid(String)
     }
 
-    private func resolveGrantedFolderTarget(
+    func resolveGrantedFolderTarget(
         rootID: String,
         path: String,
         writeAccess: Bool,
@@ -1492,7 +1657,7 @@ actor CanonicalToolDispatcher {
 
     // MARK: - Sherman St Projects & Managed Workspace Helpers
 
-    private struct ResolvedWorkspaceTarget {
+    struct ResolvedWorkspaceTarget {
         let manager: ProjectWorkspaceManager
         let rootURL: URL
         let store: ProjectWorkspaceStore
@@ -1501,12 +1666,12 @@ actor CanonicalToolDispatcher {
         let resolvedProjectSlug: String?
     }
 
-    private enum WorkspaceTargetResolution {
+    enum WorkspaceTargetResolution {
         case resolved(ResolvedWorkspaceTarget)
         case invalid(String)
     }
 
-    private func resolveWorkspaceTarget(
+    func resolveWorkspaceTarget(
         rootID: String,
         path: String,
         allowRootDot: Bool
@@ -1560,7 +1725,7 @@ actor CanonicalToolDispatcher {
         ))
     }
 
-    private func authorizeSensitiveReadIfNeeded(
+    func authorizeSensitiveReadIfNeeded(
         data: Data,
         components: [String],
         canonicalRootID: String,
@@ -2280,7 +2445,7 @@ actor CanonicalToolDispatcher {
         return .ok(String(data: data, encoding: .utf8) ?? "{}")
     }
 
-    private func authorizeSupervisedTerminalCommand(
+    func authorizeSupervisedTerminalCommand(
         operationID: String,
         command: String,
         targetSummary: String,
@@ -2322,6 +2487,7 @@ actor CanonicalToolDispatcher {
             return message
 
         case let .commandBudgetExhausted(count, limit):
+            InteractivePTYSessionManager.shared.terminateAll(for: scopeID)
             let message = "Supervised Terminal Session auto-paused after reaching the command budget (\(count)/\(limit)). Click Resume or Stop in Sherman St to continue."
             await MainActor.run {
                 hudController?.syncWithAuthority(scopeID: scopeID)
@@ -2436,7 +2602,7 @@ actor CanonicalToolDispatcher {
         arguments: [String: Any],
         transport: ActivityTransport
     ) async -> ToolDispatchResponse {
-        guard Set(arguments.keys).isSubset(of: Set(["display_id", "max_width", "format", "label", "save_path"])) else {
+        guard Set(arguments.keys).isSubset(of: Set(["display_id", "max_width", "format", "label", "save_path", "region", "zoom", "grid_overlay"])) else {
             await record(transport: transport, operation: "screen.capture", target: "-", outcome: .blocked, detail: "Unexpected arguments for screen.capture.")
             return .error("Invalid screen.capture arguments.")
         }
@@ -2489,6 +2655,33 @@ actor CanonicalToolDispatcher {
             savePath = validated.joined(separator: "/")
         } else {
             savePath = nil
+        }
+        let region: ScreenRegion?
+        if let rawRegion = arguments["region"] {
+            guard let parsed = parseScreenRegion(rawRegion) else {
+                return .error("Invalid region for screen.capture (expected {x, y, width, height} with positive finite dimensions).")
+            }
+            region = parsed
+        } else {
+            region = nil
+        }
+        let zoom: Double?
+        if let rawZoom = arguments["zoom"] {
+            guard let parsed = doubleArgument(rawZoom, min: 1.0, max: 4.0) else {
+                return .error("Invalid zoom for screen.capture (must be 1.0...4.0).")
+            }
+            zoom = parsed
+        } else {
+            zoom = nil
+        }
+        let gridOverlay: Bool
+        if let rawGrid = arguments["grid_overlay"] {
+            guard let flag = booleanArgument(rawGrid) else {
+                return .error("Invalid grid_overlay flag for screen.capture.")
+            }
+            gridOverlay = flag
+        } else {
+            gridOverlay = false
         }
 
         let routing = await evaluateRouting(for: .screenCapture)
@@ -2547,9 +2740,21 @@ actor CanonicalToolDispatcher {
             guard let vdm = virtualDisplayManager else {
                 return .error("Virtual display manager is unavailable.")
             }
-            outcome = await vdm.captureSingleFrame(maxWidth: maxWidth, format: format)
+            outcome = await vdm.captureSingleFrame(
+                maxWidth: maxWidth,
+                format: format,
+                region: region,
+                zoom: zoom,
+                gridOverlay: gridOverlay
+            )
         } else if hasBoundLocalApp {
-            outcome = await BackgroundAppSessionManager.shared.captureBoundWindow(maxWidth: maxWidth, format: format)
+            outcome = await BackgroundAppSessionManager.shared.captureBoundWindow(
+                maxWidth: maxWidth,
+                format: format,
+                region: region,
+                zoom: zoom,
+                gridOverlay: gridOverlay
+            )
         } else {
             let scope = ScopedDispatchContext.current
             let sensitivePolicy: SupervisedGUISensitiveAppPolicy
@@ -2570,7 +2775,10 @@ actor CanonicalToolDispatcher {
                 format: format,
                 sensitivePolicy: sensitivePolicy,
                 allowedBundleIdentifiers: allowedIDs,
-                redactNonAllowlistedApps: redactNonAllowed
+                redactNonAllowlistedApps: redactNonAllowed,
+                region: region,
+                zoom: zoom,
+                gridOverlay: gridOverlay
             )
         }
         switch outcome {
@@ -2588,6 +2796,14 @@ actor CanonicalToolDispatcher {
                 imageHeight: capture.imageHeight,
                 logicalWidth: capture.logicalWidth,
                 logicalHeight: capture.logicalHeight,
+                displayGeneration: captureGen
+            )
+            let captureID = recordCapturedFrameMetadata(
+                displayID: capture.displayID,
+                logicalBounds: CGRect(x: 0, y: 0, width: capture.logicalWidth, height: capture.logicalHeight),
+                imageWidth: capture.imageWidth,
+                imageHeight: capture.imageHeight,
+                regionRect: capture.regionRect,
                 displayGeneration: captureGen
             )
             let sourceLabel = targetIsVirtualDisplay ? "VIRTUAL DISPLAY" : "LOCAL MAC"
@@ -2629,6 +2845,7 @@ actor CanonicalToolDispatcher {
             }
             let capturedAt = ISO8601DateFormatter().string(from: Date())
             var meta: [String: Any] = [
+                "capture_id": captureID,
                 "execution_target": targetIsVirtualDisplay ? "virtual_display" : "host_mac",
                 "display_id": capture.displayID,
                 "logical_width": capture.logicalWidth,
@@ -2639,9 +2856,19 @@ actor CanonicalToolDispatcher {
                 "mime_type": capture.mimeType,
                 "redacted_window_count": capture.redactedWindowCount,
                 "display_generation": captureGen,
+                "grid_overlay": gridOverlay,
                 "saved": (persistence.savedRel != nil || persistence.customSaved != nil),
                 "captured_at": capturedAt
             ]
+            if let rect = capture.regionRect {
+                meta["region"] = [
+                    "x": Double(rect.origin.x),
+                    "y": Double(rect.origin.y),
+                    "width": Double(rect.width),
+                    "height": Double(rect.height)
+                ]
+            }
+            if let zoom { meta["zoom"] = zoom }
             if let savedPath = persistence.savedRel { meta["saved_path"] = savedPath }
             if let customSaved = persistence.customSaved { meta["custom_saved_path"] = customSaved }
             if let projectSlug = persistence.projectSlug { meta["project_slug"] = projectSlug }
@@ -2699,7 +2926,7 @@ actor CanonicalToolDispatcher {
         arguments: [String: Any],
         transport: ActivityTransport
     ) async -> ToolDispatchResponse {
-        guard Set(arguments.keys).isSubset(of: Set(["x", "y", "button", "modifiers", "display_generation", "coordinate_space"])),
+        guard Set(arguments.keys).isSubset(of: Set(["x", "y", "button", "modifiers", "display_generation", "coordinate_space", "capture_id", "auto_click_through"])),
               let rawX = coordinateArgument(arguments["x"]),
               let rawY = coordinateArgument(arguments["y"]) else {
             await record(transport: transport, operation: "gui.click", target: "-", outcome: .blocked, detail: "Invalid gui.click coordinates.")
@@ -2715,7 +2942,26 @@ actor CanonicalToolDispatcher {
         } else {
             coordinateSpace = "logical"
         }
-        let (x, y) = resolveLogicalCoordinates(rawX: rawX, rawY: rawY, coordinateSpace: coordinateSpace)
+        let captureID: String?
+        if let rawCap = arguments["capture_id"] {
+            guard let value = boundedString(rawCap, max: 64) else {
+                return .error("Invalid capture_id for gui.click.")
+            }
+            captureID = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            captureID = nil
+        }
+        let x: Double
+        let y: Double
+        let pinnedCapGen: UInt64?
+        let coordinateWarning: String?
+        switch resolveCoordinatesWithCapture(rawX: rawX, rawY: rawY, coordinateSpace: coordinateSpace, captureID: captureID) {
+        case let .resolved(rx, ry, pGen, warn):
+            x = rx; y = ry; pinnedCapGen = pGen; coordinateWarning = warn
+        case let .invalidCaptureID(errMsg):
+            await record(transport: transport, operation: "gui.click", target: "-", outcome: .blocked, detail: errMsg)
+            return .error(errMsg)
+        }
         let suppliedDisplayGen: UInt64?
         if let rawGen = arguments["display_generation"] {
             guard let parsed = integerArgument(rawGen, min: 1, max: Int.max) else {
@@ -2725,7 +2971,7 @@ actor CanonicalToolDispatcher {
         } else {
             suppliedDisplayGen = nil
         }
-        let expectedDisplayGen = suppliedDisplayGen ?? lastScreenCaptureDimensions?.displayGeneration
+        let expectedDisplayGen = suppliedDisplayGen ?? pinnedCapGen ?? lastScreenCaptureDimensions?.displayGeneration
         if case let .failClosed(_, _, _, reason) = authority.validateDisplayCoordinates(
             x: x,
             y: y,
@@ -2736,12 +2982,22 @@ actor CanonicalToolDispatcher {
         }
         let button: String
         if let rawButton = arguments["button"] {
-            guard let value = rawButton as? String, value == "left" || value == "right" || value == "double" else {
-                return .error("Invalid button for gui.click (expected 'left', 'right', or 'double').")
+            guard let value = rawButton as? String,
+                  ["left", "right", "middle", "double", "triple"].contains(value) else {
+                return .error("Invalid button for gui.click (expected 'left', 'right', 'middle', 'double', or 'triple').")
             }
             button = value
         } else {
             button = "left"
+        }
+        let autoClickThrough: Bool
+        if let rawAuto = arguments["auto_click_through"] {
+            guard let flag = booleanArgument(rawAuto) else {
+                return .error("Invalid auto_click_through flag for gui.click.")
+            }
+            autoClickThrough = flag
+        } else {
+            autoClickThrough = false
         }
         let modifiers: [String]
         if let rawMods = arguments["modifiers"] {
@@ -2859,6 +3115,21 @@ actor CanonicalToolDispatcher {
             return response
         }
 
+        let priorFrontPID = await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+        let patchDisplayID: CGDirectDisplayID? = targetIsVirtualDisplay
+            ? await MainActor.run { virtualDisplayManager?.virtualDisplayID }
+            : CGMainDisplayID()
+        let boundWinID = await MainActor.run { BackgroundAppSessionManager.shared.boundApp?.windowID }
+        let beforePatch = await DarwinScreenAndGUIDriver.captureActionPatch(
+            displayID: patchDisplayID,
+            logicalLocalPoint: localPoint,
+            boundWindowID: boundWinID
+        )
+
+        var clickExtra: [String: Any] = ["button": button, "modifiers": modifiers]
+        if let coordinateWarning { clickExtra["coordinate_warning"] = coordinateWarning }
+        if let captureID { clickExtra["capture_id"] = captureID }
+
         if targetIsVirtualDisplay {
             let failure = await MainActor.run {
                 virtualDisplayManager?.performClickWithCursorSnapBack(localX: x, localY: y, button: button, modifiers: modifiers)
@@ -2874,21 +3145,26 @@ actor CanonicalToolDispatcher {
                     virtualDisplayManager?.virtualDisplayID ?? CGMainDisplayID()
                 )
             }
-            let focusedLabel = await sanitizedFocusedAppLabel(at: authPoint, fallback: nil)
-            await recordReticleAndFlightFrame(
-                localPoint: localPoint,
-                logicalSize: vBounds.size,
-                sourceLabel: "VIRTUAL DISPLAY",
-                actionLabel: summary,
-                stepID: stepID,
-                snapshotImage: liveImg
+            let afterPID = await MainActor.run {
+                virtualDisplayManager?.frontmostWindowOnVirtualDisplay()?.pid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+            }
+            let afterPatch = await DarwinScreenAndGUIDriver.captureActionPatch(displayID: vDisplayID, logicalLocalPoint: localPoint, boundWindowID: nil)
+            let feedback = await buildGUIActionFeedback(
+                targetPID: afterPID,
+                windowActivated: (afterPID != nil && afterPID != priorFrontPID),
+                beforePatch: beforePatch,
+                afterPatch: afterPatch,
+                isTyping: false
             )
+            feedback.mergeInto(&clickExtra)
+            let focusedLabel = await sanitizedFocusedAppLabel(at: authPoint, fallback: nil)
+            await recordReticleAndFlightFrame(localPoint: localPoint, logicalSize: vBounds.size, sourceLabel: "VIRTUAL DISPLAY", actionLabel: summary, stepID: stepID, snapshotImage: liveImg)
             await record(transport: transport, operation: "gui.click", target: "VirtualDisplay (\(Int(x)), \(Int(y)))", outcome: .succeeded, detail: "Performed zero-interruption \(button) click on Virtual Display\(modSuffix).")
             return .ok(structuredGUIActionJSON(
                 action: "gui.click",
                 x: x,
                 y: y,
-                extra: ["button": button, "modifiers": modifiers],
+                extra: clickExtra,
                 executionTarget: "virtual_display",
                 displayID: Int(vDisplayID),
                 logicalWidth: Int(vBounds.width),
@@ -2913,20 +3189,22 @@ actor CanonicalToolDispatcher {
             let (boundImg, boundSize) = await MainActor.run {
                 (BackgroundAppSessionManager.shared.liveBoundWindowImage, BackgroundAppSessionManager.shared.liveBoundWindowSize)
             }
-            await recordReticleAndFlightFrame(
-                localPoint: localPoint,
-                logicalSize: boundSize,
-                sourceLabel: "BACKGROUND · \(boundTarget.displayName.uppercased())",
-                actionLabel: summary,
-                stepID: stepID,
-                snapshotImage: boundImg
+            let afterPatch = await DarwinScreenAndGUIDriver.captureActionPatch(displayID: nil, logicalLocalPoint: localPoint, boundWindowID: boundTarget.windowID)
+            let feedback = await buildGUIActionFeedback(
+                targetPID: boundTarget.pid,
+                windowActivated: false,
+                beforePatch: beforePatch,
+                afterPatch: afterPatch,
+                isTyping: false
             )
+            feedback.mergeInto(&clickExtra)
+            await recordReticleAndFlightFrame(localPoint: localPoint, logicalSize: boundSize, sourceLabel: "BACKGROUND · \(boundTarget.displayName.uppercased())", actionLabel: summary, stepID: stepID, snapshotImage: boundImg)
             await record(transport: transport, operation: "gui.click", target: "\(boundTarget.displayName) (\(Int(x)), \(Int(y)))", outcome: .succeeded, detail: "Performed zero-interruption background \(button) click in \(boundTarget.displayName)\(modSuffix).")
             return .ok(structuredGUIActionJSON(
                 action: "gui.click",
                 x: x,
                 y: y,
-                extra: ["button": button, "modifiers": modifiers],
+                extra: clickExtra,
                 executionTarget: "local_background_app",
                 displayID: Int(CGMainDisplayID()),
                 logicalWidth: Int(boundSize.width),
@@ -2939,6 +3217,24 @@ actor CanonicalToolDispatcher {
             await record(transport: transport, operation: "gui.click", target: "(\(Int(x)), \(Int(y)))", outcome: .failed, detail: failure)
             return .error(failure)
         }
+        var midFrontPID = await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+        var windowActivated = (midFrontPID != nil && midFrontPID != priorFrontPID && midFrontPID != ProcessInfo.processInfo.processIdentifier)
+        if autoClickThrough && windowActivated {
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            _ = DarwinScreenAndGUIDriver.performClick(x: x, y: y, button: button, modifiers: modifiers)
+            midFrontPID = await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+            windowActivated = true
+        }
+        let afterPatch = await DarwinScreenAndGUIDriver.captureActionPatch(displayID: CGMainDisplayID(), logicalLocalPoint: localPoint, boundWindowID: nil)
+        let feedback = await buildGUIActionFeedback(
+            targetPID: midFrontPID,
+            windowActivated: windowActivated,
+            beforePatch: beforePatch,
+            afterPatch: afterPatch,
+            isTyping: false
+        )
+        feedback.mergeInto(&clickExtra)
+
         let (hostSize, hostDisplayID) = await MainActor.run {
             (NSScreen.main?.frame.size ?? CGSize(width: 1920, height: 1080), CGMainDisplayID())
         }
@@ -2946,20 +3242,13 @@ actor CanonicalToolDispatcher {
         await MainActor.run {
             hudController?.showActionIndicator(at: authPoint, summary: summary)
         }
-        await recordReticleAndFlightFrame(
-            localPoint: localPoint,
-            logicalSize: hostSize,
-            sourceLabel: "LOCAL MAC",
-            actionLabel: summary,
-            stepID: stepID,
-            snapshotImage: nil
-        )
+        await recordReticleAndFlightFrame(localPoint: localPoint, logicalSize: hostSize, sourceLabel: "LOCAL MAC", actionLabel: summary, stepID: stepID, snapshotImage: nil)
         await record(transport: transport, operation: "gui.click", target: "(\(Int(x)), \(Int(y)))", outcome: .succeeded, detail: "Performed \(button) click\(modSuffix).")
         return .ok(structuredGUIActionJSON(
             action: "gui.click",
             x: x,
             y: y,
-            extra: ["button": button, "modifiers": modifiers],
+            extra: clickExtra,
             executionTarget: "host_mac",
             displayID: Int(hostDisplayID),
             logicalWidth: Int(hostSize.width),
@@ -2974,9 +3263,9 @@ actor CanonicalToolDispatcher {
         transport: ActivityTransport
     ) async -> ToolDispatchResponse {
         guard Set(arguments.keys).isSubset(of: Set(["text", "press_enter"])),
-              let text = boundedString(arguments["text"], max: 4_096) else {
+              let text = boundedString(arguments["text"], max: CanonicalMCPRequestAdmission.maximumGUITypeLength) else {
             await record(transport: transport, operation: "gui.type", target: "-", outcome: .blocked, detail: "Invalid gui.type text.")
-            return .error("Invalid gui.type arguments: non-empty text (max 4,096 chars) is required.")
+            return .error("Invalid gui.type arguments: non-empty text (max 65,536 chars) is required.")
         }
         let pressEnter: Bool
         if let rawEnter = arguments["press_enter"] {
@@ -3043,6 +3332,7 @@ actor CanonicalToolDispatcher {
             )
         }
 
+        var extra: [String: Any] = ["typed_chars": text.count, "press_enter": pressEnter]
         if targetIsVirtualDisplay {
             let failure = await MainActor.run {
                 virtualDisplayManager?.performBackgroundTypeOnVirtualDisplay(text: text, pressEnter: pressEnter)
@@ -3051,8 +3341,14 @@ actor CanonicalToolDispatcher {
                 await record(transport: transport, operation: "gui.type", target: "VirtualDisplay", outcome: .failed, detail: failure)
                 return .error(failure)
             }
+            let targetPID = await MainActor.run { virtualDisplayManager?.frontmostWindowOnVirtualDisplay()?.pid }
+            let feedback = await buildGUIActionFeedback(targetPID: targetPID, windowActivated: false, beforePatch: nil, afterPatch: nil, isTyping: true)
+            feedback.mergeInto(&extra)
+            let (vBounds, vDisplayID) = await MainActor.run {
+                (virtualDisplayManager?.virtualBounds ?? CGRect(x: 0, y: 0, width: 1920, height: 1080), virtualDisplayManager?.virtualDisplayID ?? CGMainDisplayID())
+            }
             await record(transport: transport, operation: "gui.type", target: "VirtualDisplay", outcome: .succeeded, detail: "Typed \(text.count) character(s) in background on Virtual Display.")
-            return .ok("Typed \(text.count) character(s) on Virtual Display.")
+            return .ok(structuredGUIActionJSON(action: "gui.type", x: 0, y: 0, extra: extra, executionTarget: "virtual_display", displayID: Int(vDisplayID), logicalWidth: Int(vBounds.width), logicalHeight: Int(vBounds.height), focusedApp: "virtual_display"))
         }
 
         if let boundTarget = await MainActor.run(body: { BackgroundAppSessionManager.shared.boundApp }) {
@@ -3063,20 +3359,28 @@ actor CanonicalToolDispatcher {
                 await record(transport: transport, operation: "gui.type", target: boundTarget.displayName, outcome: .failed, detail: failure)
                 return .error(failure)
             }
+            let boundSize = await MainActor.run { BackgroundAppSessionManager.shared.liveBoundWindowSize }
+            let feedback = await buildGUIActionFeedback(targetPID: boundTarget.pid, windowActivated: false, beforePatch: nil, afterPatch: nil, isTyping: true)
+            feedback.mergeInto(&extra)
             await record(transport: transport, operation: "gui.type", target: boundTarget.displayName, outcome: .succeeded, detail: "Typed \(text.count) character(s) in background in \(boundTarget.displayName).")
-            return .ok("Typed \(text.count) character(s) in \(boundTarget.displayName).")
+            return .ok(structuredGUIActionJSON(action: "gui.type", x: 0, y: 0, extra: extra, executionTarget: "local_background_app", displayID: Int(CGMainDisplayID()), logicalWidth: Int(boundSize.width), logicalHeight: Int(boundSize.height), focusedApp: boundTarget.displayName))
         }
 
-        if let failure = DarwinScreenAndGUIDriver.performType(text: text, pressEnter: pressEnter) {
+        if let failure = await MainActor.run(body: { DarwinScreenAndGUIDriver.performType(text: text, pressEnter: pressEnter) }) {
             await record(transport: transport, operation: "gui.type", target: "frontmost app", outcome: .failed, detail: failure)
             return .error(failure)
         }
-        await MainActor.run {
+        let frontPID = await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+        let feedback = await buildGUIActionFeedback(targetPID: frontPID, windowActivated: false, beforePatch: nil, afterPatch: nil, isTyping: true)
+        feedback.mergeInto(&extra)
+        let (hostSize, hostDisplayID) = await MainActor.run {
             hudController?.showActionIndicator(at: nil, summary: summary)
+            return (NSScreen.main?.frame.size ?? CGSize(width: 1920, height: 1080), CGMainDisplayID())
         }
+        let hostFocused = await sanitizedFocusedAppLabel(at: nil, fallback: nil)
         // Never log typed text contents in LocalActivityLog.
         await record(transport: transport, operation: "gui.type", target: "frontmost app", outcome: .succeeded, detail: "Typed \(text.count) characters\(pressEnter ? " + Return" : "").")
-        return .ok("Typed \(text.count) character(s).")
+        return .ok(structuredGUIActionJSON(action: "gui.type", x: 0, y: 0, extra: extra, executionTarget: "host_mac", displayID: Int(hostDisplayID), logicalWidth: Int(hostSize.width), logicalHeight: Int(hostSize.height), focusedApp: hostFocused))
     }
 
     private func handleGUIHotkey(
@@ -3148,6 +3452,7 @@ actor CanonicalToolDispatcher {
             )
         }
 
+        var hotkeyExtra: [String: Any] = ["keys": normalizedCombo]
         if targetIsVirtualDisplay {
             let failure = await MainActor.run {
                 virtualDisplayManager?.performBackgroundHotkeyOnVirtualDisplay(keys: keys)
@@ -3156,8 +3461,14 @@ actor CanonicalToolDispatcher {
                 await record(transport: transport, operation: "gui.hotkey", target: "VirtualDisplay [\(normalizedCombo)]", outcome: .failed, detail: failure)
                 return .error(failure)
             }
+            let targetPID = await MainActor.run { virtualDisplayManager?.frontmostWindowOnVirtualDisplay()?.pid }
+            let feedback = await buildGUIActionFeedback(targetPID: targetPID, windowActivated: false, beforePatch: nil, afterPatch: nil, isTyping: false)
+            feedback.mergeInto(&hotkeyExtra)
+            let (vBounds, vDisplayID) = await MainActor.run {
+                (virtualDisplayManager?.virtualBounds ?? CGRect(x: 0, y: 0, width: 1920, height: 1080), virtualDisplayManager?.virtualDisplayID ?? CGMainDisplayID())
+            }
             await record(transport: transport, operation: "gui.hotkey", target: "VirtualDisplay [\(normalizedCombo)]", outcome: .succeeded, detail: "Sent background hotkey [\(normalizedCombo)] on Virtual Display.")
-            return .ok("Pressed hotkey [\(normalizedCombo)] on Virtual Display.")
+            return .ok(structuredGUIActionJSON(action: "gui.hotkey", x: 0, y: 0, extra: hotkeyExtra, executionTarget: "virtual_display", displayID: Int(vDisplayID), logicalWidth: Int(vBounds.width), logicalHeight: Int(vBounds.height), focusedApp: "virtual_display"))
         }
 
         if let boundTarget = await MainActor.run(body: { BackgroundAppSessionManager.shared.boundApp }) {
@@ -3168,19 +3479,27 @@ actor CanonicalToolDispatcher {
                 await record(transport: transport, operation: "gui.hotkey", target: "\(boundTarget.displayName) [\(normalizedCombo)]", outcome: .failed, detail: failure)
                 return .error(failure)
             }
+            let boundSize = await MainActor.run { BackgroundAppSessionManager.shared.liveBoundWindowSize }
+            let feedback = await buildGUIActionFeedback(targetPID: boundTarget.pid, windowActivated: false, beforePatch: nil, afterPatch: nil, isTyping: false)
+            feedback.mergeInto(&hotkeyExtra)
             await record(transport: transport, operation: "gui.hotkey", target: "\(boundTarget.displayName) [\(normalizedCombo)]", outcome: .succeeded, detail: "Sent background hotkey [\(normalizedCombo)] in \(boundTarget.displayName).")
-            return .ok("Pressed hotkey [\(normalizedCombo)] in \(boundTarget.displayName).")
+            return .ok(structuredGUIActionJSON(action: "gui.hotkey", x: 0, y: 0, extra: hotkeyExtra, executionTarget: "local_background_app", displayID: Int(CGMainDisplayID()), logicalWidth: Int(boundSize.width), logicalHeight: Int(boundSize.height), focusedApp: boundTarget.displayName))
         }
 
         if let failure = DarwinScreenAndGUIDriver.performHotkey(keys: keys) {
             await record(transport: transport, operation: "gui.hotkey", target: normalizedCombo, outcome: .failed, detail: failure)
             return .error(failure)
         }
-        await MainActor.run {
+        let frontPID = await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+        let feedback = await buildGUIActionFeedback(targetPID: frontPID, windowActivated: false, beforePatch: nil, afterPatch: nil, isTyping: false)
+        feedback.mergeInto(&hotkeyExtra)
+        let (hostSize, hostDisplayID) = await MainActor.run {
             hudController?.showActionIndicator(at: nil, summary: summary)
+            return (NSScreen.main?.frame.size ?? CGSize(width: 1920, height: 1080), CGMainDisplayID())
         }
+        let hostFocused = await sanitizedFocusedAppLabel(at: nil, fallback: nil)
         await record(transport: transport, operation: "gui.hotkey", target: normalizedCombo, outcome: .succeeded, detail: "Sent hotkey [\(normalizedCombo)].")
-        return .ok("Pressed hotkey [\(normalizedCombo)].")
+        return .ok(structuredGUIActionJSON(action: "gui.hotkey", x: 0, y: 0, extra: hotkeyExtra, executionTarget: "host_mac", displayID: Int(hostDisplayID), logicalWidth: Int(hostSize.width), logicalHeight: Int(hostSize.height), focusedApp: hostFocused))
     }
 
     private func handleGUIDrag(
@@ -3189,14 +3508,45 @@ actor CanonicalToolDispatcher {
         arguments: [String: Any],
         transport: ActivityTransport
     ) async -> ToolDispatchResponse {
-        guard Set(arguments.keys).isSubset(of: Set(["start_x", "start_y", "end_x", "end_y", "button", "duration_ms", "display_generation", "coordinate_space"])),
-              let rawStartX = coordinateArgument(arguments["start_x"]),
-              let rawStartY = coordinateArgument(arguments["start_y"]),
-              let rawEndX = coordinateArgument(arguments["end_x"]),
-              let rawEndY = coordinateArgument(arguments["end_y"]) else {
-            await record(transport: transport, operation: "gui.drag", target: "-", outcome: .blocked, detail: "Invalid gui.drag coordinates.")
-            return .error("Invalid gui.drag arguments: finite start_x, start_y, end_x, and end_y are required.")
+        guard Set(arguments.keys).isSubset(of: Set(["start_x", "start_y", "end_x", "end_y", "points", "interpolation", "button", "duration_ms", "display_generation", "coordinate_space", "capture_id"])) else {
+            await record(transport: transport, operation: "gui.drag", target: "-", outcome: .blocked, detail: "Unexpected gui.drag arguments.")
+            return .error("Invalid gui.drag arguments.")
         }
+        let rawWaypoints: [GUIWaypoint]
+        if let rawPoints = arguments["points"] {
+            guard let list = rawPoints as? [[String: Any]], list.count >= 2, list.count <= 64 else {
+                return .error("Invalid points array for gui.drag (expected 2...64 {x, y} objects).")
+            }
+            var parsed: [GUIWaypoint] = []
+            for item in list {
+                guard Set(item.keys) == Set(["x", "y"]),
+                      let px = coordinateArgument(item["x"]),
+                      let py = coordinateArgument(item["y"]) else {
+                    return .error("Invalid waypoint in gui.drag points array.")
+                }
+                parsed.append(GUIWaypoint(x: px, y: py))
+            }
+            rawWaypoints = parsed
+        } else if let rawStartX = coordinateArgument(arguments["start_x"]),
+                  let rawStartY = coordinateArgument(arguments["start_y"]),
+                  let rawEndX = coordinateArgument(arguments["end_x"]),
+                  let rawEndY = coordinateArgument(arguments["end_y"]) {
+            rawWaypoints = [GUIWaypoint(x: rawStartX, y: rawStartY), GUIWaypoint(x: rawEndX, y: rawEndY)]
+        } else {
+            await record(transport: transport, operation: "gui.drag", target: "-", outcome: .blocked, detail: "Invalid gui.drag coordinates.")
+            return .error("Invalid gui.drag arguments: either points ([{x, y}]) or start_x/start_y/end_x/end_y are required.")
+        }
+
+        let interpolation: String
+        if let rawInterp = arguments["interpolation"] {
+            guard let value = rawInterp as? String, value == "linear" || value == "smooth" else {
+                return .error("Invalid interpolation for gui.drag (expected 'linear' or 'smooth').")
+            }
+            interpolation = value
+        } else {
+            interpolation = "linear"
+        }
+
         let coordinateSpace: String
         if let rawSpace = arguments["coordinate_space"] {
             guard let space = rawSpace as? String,
@@ -3207,8 +3557,35 @@ actor CanonicalToolDispatcher {
         } else {
             coordinateSpace = "logical"
         }
-        let (sx, sy) = resolveLogicalCoordinates(rawX: rawStartX, rawY: rawStartY, coordinateSpace: coordinateSpace)
-        let (ex, ey) = resolveLogicalCoordinates(rawX: rawEndX, rawY: rawEndY, coordinateSpace: coordinateSpace)
+        let captureID: String?
+        if let rawCap = arguments["capture_id"] {
+            guard let value = boundedString(rawCap, max: 64) else {
+                return .error("Invalid capture_id for gui.drag.")
+            }
+            captureID = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            captureID = nil
+        }
+
+        var resolvedWaypoints: [GUIWaypoint] = []
+        var pinnedCapGen: UInt64?
+        var coordinateWarning: String?
+        for rawWp in rawWaypoints {
+            switch resolveCoordinatesWithCapture(rawX: rawWp.x, rawY: rawWp.y, coordinateSpace: coordinateSpace, captureID: captureID) {
+            case let .resolved(rx, ry, pGen, warn):
+                resolvedWaypoints.append(GUIWaypoint(x: rx, y: ry))
+                if pinnedCapGen == nil { pinnedCapGen = pGen }
+                if coordinateWarning == nil { coordinateWarning = warn }
+            case let .invalidCaptureID(errMsg):
+                await record(transport: transport, operation: "gui.drag", target: "-", outcome: .blocked, detail: errMsg)
+                return .error(errMsg)
+            }
+        }
+        let sx = resolvedWaypoints[0].x
+        let sy = resolvedWaypoints[0].y
+        let ex = resolvedWaypoints[resolvedWaypoints.count - 1].x
+        let ey = resolvedWaypoints[resolvedWaypoints.count - 1].y
+
         let suppliedDisplayGen: UInt64?
         if let rawGen = arguments["display_generation"] {
             guard let parsed = integerArgument(rawGen, min: 1, max: Int.max) else {
@@ -3218,14 +3595,14 @@ actor CanonicalToolDispatcher {
         } else {
             suppliedDisplayGen = nil
         }
-        let expectedDisplayGen = suppliedDisplayGen ?? lastScreenCaptureDimensions?.displayGeneration
-        for (px, py) in [(sx, sy), (ex, ey)] {
+        let expectedDisplayGen = suppliedDisplayGen ?? pinnedCapGen ?? lastScreenCaptureDimensions?.displayGeneration
+        for wp in resolvedWaypoints {
             if case let .failClosed(_, _, _, reason) = authority.validateDisplayCoordinates(
-                x: px,
-                y: py,
+                x: wp.x,
+                y: wp.y,
                 expectedDisplayGeneration: expectedDisplayGen
             ) {
-                await record(transport: transport, operation: "gui.drag", target: "(\(Int(px)), \(Int(py)))", outcome: .blocked, detail: reason)
+                await record(transport: transport, operation: "gui.drag", target: "(\(Int(wp.x)), \(Int(wp.y)))", outcome: .blocked, detail: reason)
                 return .error(reason)
             }
         }
@@ -3257,38 +3634,40 @@ actor CanonicalToolDispatcher {
         let targetIsRemoteSSH = (routing == .dispatchToRemoteSSH)
         let targetIsVirtualDisplay = (routing == .dispatchToVirtualDisplay)
 
-        let authStartPoint: CGPoint
-        let authEndPoint: CGPoint
+        var authWaypoints: [CGPoint] = []
         if targetIsVirtualDisplay {
-            let mapped = await MainActor.run { () -> (CGPoint, CGPoint)? in
-                guard let vdm = virtualDisplayManager,
-                      vdm.isLocalPointWithinVirtualBounds(x: sx, y: sy),
-                      vdm.isLocalPointWithinVirtualBounds(x: ex, y: ey),
-                      let s = vdm.globalQuartzPoint(localX: sx, localY: sy),
-                      let e = vdm.globalQuartzPoint(localX: ex, localY: ey) else {
-                    return nil
+            let mappedList = await MainActor.run { () -> [CGPoint]? in
+                guard let vdm = virtualDisplayManager else { return nil }
+                var pts: [CGPoint] = []
+                for wp in resolvedWaypoints {
+                    guard vdm.isLocalPointWithinVirtualBounds(x: wp.x, y: wp.y),
+                          let g = vdm.globalQuartzPoint(localX: wp.x, localY: wp.y) else {
+                        return nil
+                    }
+                    pts.append(g)
                 }
-                return (s, e)
+                return pts
             }
-            guard let mapped else {
+            guard let mappedList else {
                 await record(transport: transport, operation: "gui.drag", target: "(\(Int(sx)), \(Int(sy))) -> (\(Int(ex)), \(Int(ey)))", outcome: .blocked, detail: "Drag coordinates outside virtual display bounds.")
                 return .error("\(RemoteTargetErrorCode.coordinatesOutOfBounds.rawValue): Target drag coordinates are outside virtual display bounds.")
             }
-            authStartPoint = mapped.0
-            authEndPoint = mapped.1
+            authWaypoints = mappedList
         } else {
             if !targetIsAgentVM && !targetIsRemoteSSH {
-                guard DarwinScreenAndGUIDriver.isPointWithinDisplayBounds(x: sx, y: sy),
-                      DarwinScreenAndGUIDriver.isPointWithinDisplayBounds(x: ex, y: ey) else {
-                    await record(transport: transport, operation: "gui.drag", target: "(\(Int(sx)), \(Int(sy))) -> (\(Int(ex)), \(Int(ey)))", outcome: .blocked, detail: "Drag coordinates outside active display bounds.")
-                    return .error("\(RemoteTargetErrorCode.coordinatesOutOfBounds.rawValue): Target drag coordinates are outside active display bounds.")
+                for wp in resolvedWaypoints {
+                    guard DarwinScreenAndGUIDriver.isPointWithinDisplayBounds(x: wp.x, y: wp.y) else {
+                        await record(transport: transport, operation: "gui.drag", target: "(\(Int(wp.x)), \(Int(wp.y)))", outcome: .blocked, detail: "Drag coordinates outside active display bounds.")
+                        return .error("\(RemoteTargetErrorCode.coordinatesOutOfBounds.rawValue): Target drag coordinates are outside active display bounds.")
+                    }
                 }
             }
-            authStartPoint = CGPoint(x: sx, y: sy)
-            authEndPoint = CGPoint(x: ex, y: ey)
+            authWaypoints = resolvedWaypoints.map(\.cgPoint)
         }
+        let authStartPoint = authWaypoints[0]
+        let authEndPoint = authWaypoints[authWaypoints.count - 1]
 
-        let summary = "gui.drag \(button) (\(Int(sx)), \(Int(sy))) -> (\(Int(ex)), \(Int(ey)))"
+        let summary = "gui.drag \(button) (\(Int(sx)), \(Int(sy))) -> (\(Int(ex)), \(Int(ey))) [\(resolvedWaypoints.count)pts, \(interpolation)]"
         if let denial = await authorizeGUIAction(
             operationID: operationID,
             operationName: "gui.drag",
@@ -3312,9 +3691,13 @@ actor CanonicalToolDispatcher {
         }
 
         let localEndPoint = CGPoint(x: ex, y: ey)
+        let vmPointsValue: AgentVMJSONValue = .array(resolvedWaypoints.map {
+            .object(["x": .double($0.x), "y": .double($0.y)])
+        })
         if targetIsRemoteSSH {
             return await dispatchGUIDragToRemoteSSH(
                 startX: sx, startY: sy, endX: ex, endY: ey,
+                points: resolvedWaypoints, interpolation: interpolation,
                 button: button, durationMs: durationMs,
                 summary: summary, stepID: stepID, transport: transport
             )
@@ -3330,6 +3713,8 @@ actor CanonicalToolDispatcher {
                     "start_y": .double(sy),
                     "end_x": .double(ex),
                     "end_y": .double(ey),
+                    "points": vmPointsValue,
+                    "interpolation": .string(interpolation),
                     "button": .string(button),
                     "duration_ms": .int(durationMs)
                 ],
@@ -3344,7 +3729,7 @@ actor CanonicalToolDispatcher {
                     action: "gui.drag",
                     x: ex,
                     y: ey,
-                    extra: ["start_x": sx, "start_y": sy, "end_x": ex, "end_y": ey, "button": button, "duration_ms": durationMs],
+                    extra: ["start_x": sx, "start_y": sy, "end_x": ex, "end_y": ey, "waypoint_count": resolvedWaypoints.count, "interpolation": interpolation, "button": button, "duration_ms": durationMs],
                     executionTarget: "agent_vm",
                     displayID: 1,
                     logicalWidth: Int(vmSize.width),
@@ -3355,11 +3740,28 @@ actor CanonicalToolDispatcher {
             return response
         }
 
+        let priorFrontPID = await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+        let patchDisplayID: CGDirectDisplayID? = targetIsVirtualDisplay
+            ? await MainActor.run { virtualDisplayManager?.virtualDisplayID }
+            : CGMainDisplayID()
+        let boundWinID = await MainActor.run { BackgroundAppSessionManager.shared.boundApp?.windowID }
+        let beforePatch = await DarwinScreenAndGUIDriver.captureActionPatch(displayID: patchDisplayID, logicalLocalPoint: localEndPoint, boundWindowID: boundWinID)
+
+        var dragExtra: [String: Any] = [
+            "start_x": sx, "start_y": sy, "end_x": ex, "end_y": ey,
+            "waypoint_count": resolvedWaypoints.count, "interpolation": interpolation,
+            "button": button, "duration_ms": durationMs
+        ]
+        if let coordinateWarning { dragExtra["coordinate_warning"] = coordinateWarning }
+        if let captureID { dragExtra["capture_id"] = captureID }
+
         if targetIsVirtualDisplay {
             let failure = await MainActor.run {
-                virtualDisplayManager?.performDragWithCursorSnapBack(
-                    localStartX: sx, localStartY: sy, localEndX: ex, localEndY: ey,
-                    button: button, durationMs: durationMs
+                virtualDisplayManager?.performDragPolylineWithCursorSnapBack(
+                    localPoints: resolvedWaypoints,
+                    button: button,
+                    durationMs: durationMs,
+                    interpolation: interpolation
                 )
             }
             if let failure {
@@ -3373,6 +3775,10 @@ actor CanonicalToolDispatcher {
                     virtualDisplayManager?.virtualDisplayID ?? CGMainDisplayID()
                 )
             }
+            let afterPID = await MainActor.run { virtualDisplayManager?.frontmostWindowOnVirtualDisplay()?.pid }
+            let afterPatch = await DarwinScreenAndGUIDriver.captureActionPatch(displayID: vDisplayID, logicalLocalPoint: localEndPoint, boundWindowID: nil)
+            let feedback = await buildGUIActionFeedback(targetPID: afterPID, windowActivated: (afterPID != nil && afterPID != priorFrontPID), beforePatch: beforePatch, afterPatch: afterPatch, isTyping: false)
+            feedback.mergeInto(&dragExtra)
             let focusedLabel = await sanitizedFocusedAppLabel(at: authStartPoint, fallback: nil)
             await recordReticleAndFlightFrame(localPoint: localEndPoint, logicalSize: vBounds.size, sourceLabel: "VIRTUAL DISPLAY", actionLabel: summary, stepID: stepID, snapshotImage: liveImg)
             await record(transport: transport, operation: "gui.drag", target: "VirtualDisplay (\(Int(sx)), \(Int(sy))) -> (\(Int(ex)), \(Int(ey)))", outcome: .succeeded, detail: "Dragged in background on Virtual Display.")
@@ -3380,7 +3786,7 @@ actor CanonicalToolDispatcher {
                 action: "gui.drag",
                 x: ex,
                 y: ey,
-                extra: ["start_x": sx, "start_y": sy, "end_x": ex, "end_y": ey, "button": button, "duration_ms": durationMs],
+                extra: dragExtra,
                 executionTarget: "virtual_display",
                 displayID: Int(vDisplayID),
                 logicalWidth: Int(vBounds.width),
@@ -3391,10 +3797,11 @@ actor CanonicalToolDispatcher {
 
         if let boundTarget = await MainActor.run(body: { BackgroundAppSessionManager.shared.boundApp }) {
             let failure = await MainActor.run {
-                BackgroundAppSessionManager.shared.performBoundDrag(
-                    windowLocalStartX: sx, windowLocalStartY: sy,
-                    windowLocalEndX: ex, windowLocalEndY: ey,
-                    button: button, durationMs: durationMs
+                BackgroundAppSessionManager.shared.performBoundDragPolyline(
+                    windowLocalPoints: resolvedWaypoints,
+                    button: button,
+                    durationMs: durationMs,
+                    interpolation: interpolation
                 )
             }
             if let failure {
@@ -3404,13 +3811,16 @@ actor CanonicalToolDispatcher {
             let (boundImg, boundSize) = await MainActor.run {
                 (BackgroundAppSessionManager.shared.liveBoundWindowImage, BackgroundAppSessionManager.shared.liveBoundWindowSize)
             }
+            let afterPatch = await DarwinScreenAndGUIDriver.captureActionPatch(displayID: nil, logicalLocalPoint: localEndPoint, boundWindowID: boundTarget.windowID)
+            let feedback = await buildGUIActionFeedback(targetPID: boundTarget.pid, windowActivated: false, beforePatch: beforePatch, afterPatch: afterPatch, isTyping: false)
+            feedback.mergeInto(&dragExtra)
             await recordReticleAndFlightFrame(localPoint: localEndPoint, logicalSize: boundSize, sourceLabel: "BACKGROUND · \(boundTarget.displayName.uppercased())", actionLabel: summary, stepID: stepID, snapshotImage: boundImg)
             await record(transport: transport, operation: "gui.drag", target: "\(boundTarget.displayName)", outcome: .succeeded, detail: "Dragged in background in \(boundTarget.displayName).")
             return .ok(structuredGUIActionJSON(
                 action: "gui.drag",
                 x: ex,
                 y: ey,
-                extra: ["start_x": sx, "start_y": sy, "end_x": ex, "end_y": ey, "button": button, "duration_ms": durationMs],
+                extra: dragExtra,
                 executionTarget: "local_background_app",
                 displayID: Int(CGMainDisplayID()),
                 logicalWidth: Int(boundSize.width),
@@ -3419,10 +3829,19 @@ actor CanonicalToolDispatcher {
             ))
         }
 
-        if let failure = DarwinScreenAndGUIDriver.performDrag(startX: sx, startY: sy, endX: ex, endY: ey, button: button, durationMs: durationMs) {
+        if let failure = DarwinScreenAndGUIDriver.performDragPolyline(
+            waypoints: resolvedWaypoints,
+            button: button,
+            durationMs: durationMs,
+            interpolation: interpolation
+        ) {
             await record(transport: transport, operation: "gui.drag", target: "(\(Int(sx)), \(Int(sy))) -> (\(Int(ex)), \(Int(ey)))", outcome: .failed, detail: failure)
             return .error(failure)
         }
+        let afterPID = await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+        let afterPatch = await DarwinScreenAndGUIDriver.captureActionPatch(displayID: CGMainDisplayID(), logicalLocalPoint: localEndPoint, boundWindowID: nil)
+        let feedback = await buildGUIActionFeedback(targetPID: afterPID, windowActivated: (afterPID != nil && afterPID != priorFrontPID), beforePatch: beforePatch, afterPatch: afterPatch, isTyping: false)
+        feedback.mergeInto(&dragExtra)
         let (hostSize, hostDisplayID) = await MainActor.run {
             (NSScreen.main?.frame.size ?? CGSize(width: 1920, height: 1080), CGMainDisplayID())
         }
@@ -3436,7 +3855,7 @@ actor CanonicalToolDispatcher {
             action: "gui.drag",
             x: ex,
             y: ey,
-            extra: ["start_x": sx, "start_y": sy, "end_x": ex, "end_y": ey, "button": button, "duration_ms": durationMs],
+            extra: dragExtra,
             executionTarget: "host_mac",
             displayID: Int(hostDisplayID),
             logicalWidth: Int(hostSize.width),
@@ -3451,13 +3870,54 @@ actor CanonicalToolDispatcher {
         arguments: [String: Any],
         transport: ActivityTransport
     ) async -> ToolDispatchResponse {
-        guard Set(arguments.keys).isSubset(of: Set(["x", "y", "delta_x", "delta_y", "display_generation", "coordinate_space"])),
+        guard Set(arguments.keys).isSubset(of: Set(["x", "y", "delta_x", "delta_y", "direction", "amount", "display_generation", "coordinate_space", "capture_id"])),
               let rawX = coordinateArgument(arguments["x"]),
-              let rawY = coordinateArgument(arguments["y"]),
-              let deltaY = integerArgument(arguments["delta_y"], min: -1_000, max: 1_000) else {
+              let rawY = coordinateArgument(arguments["y"]) else {
             await record(transport: transport, operation: "gui.scroll", target: "-", outcome: .blocked, detail: "Invalid gui.scroll arguments.")
-            return .error("Invalid gui.scroll arguments: finite x, y, and integer delta_y (-1000...1000) are required.")
+            return .error("Invalid gui.scroll arguments: finite x, y and either delta_y or direction are required.")
         }
+        let direction: String?
+        if let rawDir = arguments["direction"] {
+            guard let value = rawDir as? String, ["up", "down", "left", "right"].contains(value) else {
+                return .error("Invalid direction for gui.scroll (expected 'up', 'down', 'left', or 'right').")
+            }
+            direction = value
+        } else {
+            direction = nil
+        }
+        let amount: Int?
+        if let rawAmt = arguments["amount"] {
+            guard let parsed = integerArgument(rawAmt, min: 1, max: 100) else {
+                return .error("Invalid amount for gui.scroll (1...100).")
+            }
+            amount = parsed
+        } else {
+            amount = nil
+        }
+        let rawDeltaX: Int?
+        if let rawDX = arguments["delta_x"] {
+            guard let parsed = integerArgument(rawDX, min: -1_000, max: 1_000) else {
+                return .error("Invalid delta_x for gui.scroll.")
+            }
+            rawDeltaX = parsed
+        } else {
+            rawDeltaX = nil
+        }
+        let rawDeltaY: Int?
+        if let rawDY = arguments["delta_y"] {
+            guard let parsed = integerArgument(rawDY, min: -1_000, max: 1_000) else {
+                return .error("Invalid delta_y for gui.scroll.")
+            }
+            rawDeltaY = parsed
+        } else {
+            rawDeltaY = nil
+        }
+        guard let resolvedScroll = GUIScrollTranslator.resolve(direction: direction, amount: amount, deltaX: rawDeltaX, deltaY: rawDeltaY) else {
+            return .error("Invalid gui.scroll arguments: provide delta_y (-1000...1000) or direction ('up'|'down'|'left'|'right').")
+        }
+        let deltaX = resolvedScroll.deltaX
+        let deltaY = resolvedScroll.deltaY
+
         let coordinateSpace: String
         if let rawSpace = arguments["coordinate_space"] {
             guard let space = rawSpace as? String,
@@ -3468,7 +3928,26 @@ actor CanonicalToolDispatcher {
         } else {
             coordinateSpace = "logical"
         }
-        let (x, y) = resolveLogicalCoordinates(rawX: rawX, rawY: rawY, coordinateSpace: coordinateSpace)
+        let captureID: String?
+        if let rawCap = arguments["capture_id"] {
+            guard let value = boundedString(rawCap, max: 64) else {
+                return .error("Invalid capture_id for gui.scroll.")
+            }
+            captureID = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            captureID = nil
+        }
+        let x: Double
+        let y: Double
+        let pinnedCapGen: UInt64?
+        let coordinateWarning: String?
+        switch resolveCoordinatesWithCapture(rawX: rawX, rawY: rawY, coordinateSpace: coordinateSpace, captureID: captureID) {
+        case let .resolved(rx, ry, pGen, warn):
+            x = rx; y = ry; pinnedCapGen = pGen; coordinateWarning = warn
+        case let .invalidCaptureID(errMsg):
+            await record(transport: transport, operation: "gui.scroll", target: "-", outcome: .blocked, detail: errMsg)
+            return .error(errMsg)
+        }
         let suppliedDisplayGen: UInt64?
         if let rawGen = arguments["display_generation"] {
             guard let parsed = integerArgument(rawGen, min: 1, max: Int.max) else {
@@ -3478,7 +3957,7 @@ actor CanonicalToolDispatcher {
         } else {
             suppliedDisplayGen = nil
         }
-        let expectedDisplayGen = suppliedDisplayGen ?? lastScreenCaptureDimensions?.displayGeneration
+        let expectedDisplayGen = suppliedDisplayGen ?? pinnedCapGen ?? lastScreenCaptureDimensions?.displayGeneration
         if case let .failClosed(_, _, _, reason) = authority.validateDisplayCoordinates(
             x: x,
             y: y,
@@ -3486,15 +3965,6 @@ actor CanonicalToolDispatcher {
         ) {
             await record(transport: transport, operation: "gui.scroll", target: "(\(Int(x)), \(Int(y)))", outcome: .blocked, detail: reason)
             return .error(reason)
-        }
-        let deltaX: Int
-        if let rawDeltaX = arguments["delta_x"] {
-            guard let parsed = integerArgument(rawDeltaX, min: -1_000, max: 1_000) else {
-                return .error("Invalid delta_x for gui.scroll.")
-            }
-            deltaX = parsed
-        } else {
-            deltaX = 0
         }
 
         let routing = await evaluateRouting(for: .guiScroll)
@@ -3615,6 +4085,12 @@ actor CanonicalToolDispatcher {
                 )
             }
             let focusedLabel = await sanitizedFocusedAppLabel(at: authPoint, fallback: nil)
+            var scrollExtra: [String: Any] = ["delta_x": deltaX, "delta_y": deltaY]
+            if let coordinateWarning { scrollExtra["coordinate_warning"] = coordinateWarning }
+            if let captureID { scrollExtra["capture_id"] = captureID }
+            let afterPID = await MainActor.run { virtualDisplayManager?.frontmostWindowOnVirtualDisplay()?.pid }
+            let feedback = await buildGUIActionFeedback(targetPID: afterPID, windowActivated: false, beforePatch: nil, afterPatch: nil, isTyping: false)
+            feedback.mergeInto(&scrollExtra)
             await recordReticleAndFlightFrame(
                 localPoint: localPoint,
                 logicalSize: vBounds.size,
@@ -3628,7 +4104,7 @@ actor CanonicalToolDispatcher {
                 action: "gui.scroll",
                 x: x,
                 y: y,
-                extra: ["delta_x": deltaX, "delta_y": deltaY],
+                extra: scrollExtra,
                 executionTarget: "virtual_display",
                 displayID: Int(vDisplayID),
                 logicalWidth: Int(vBounds.width),
@@ -3653,6 +4129,11 @@ actor CanonicalToolDispatcher {
             let (boundImg, boundSize) = await MainActor.run {
                 (BackgroundAppSessionManager.shared.liveBoundWindowImage, BackgroundAppSessionManager.shared.liveBoundWindowSize)
             }
+            var scrollExtra: [String: Any] = ["delta_x": deltaX, "delta_y": deltaY]
+            if let coordinateWarning { scrollExtra["coordinate_warning"] = coordinateWarning }
+            if let captureID { scrollExtra["capture_id"] = captureID }
+            let feedback = await buildGUIActionFeedback(targetPID: boundTarget.pid, windowActivated: false, beforePatch: nil, afterPatch: nil, isTyping: false)
+            feedback.mergeInto(&scrollExtra)
             await recordReticleAndFlightFrame(
                 localPoint: localPoint,
                 logicalSize: boundSize,
@@ -3666,7 +4147,7 @@ actor CanonicalToolDispatcher {
                 action: "gui.scroll",
                 x: x,
                 y: y,
-                extra: ["delta_x": deltaX, "delta_y": deltaY],
+                extra: scrollExtra,
                 executionTarget: "local_background_app",
                 displayID: Int(CGMainDisplayID()),
                 logicalWidth: Int(boundSize.width),
@@ -3683,6 +4164,12 @@ actor CanonicalToolDispatcher {
             (NSScreen.main?.frame.size ?? CGSize(width: 1920, height: 1080), CGMainDisplayID())
         }
         let hostFocused = await sanitizedFocusedAppLabel(at: authPoint, fallback: nil)
+        var scrollExtra: [String: Any] = ["delta_x": deltaX, "delta_y": deltaY]
+        if let coordinateWarning { scrollExtra["coordinate_warning"] = coordinateWarning }
+        if let captureID { scrollExtra["capture_id"] = captureID }
+        let frontPID = await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+        let feedback = await buildGUIActionFeedback(targetPID: frontPID, windowActivated: false, beforePatch: nil, afterPatch: nil, isTyping: false)
+        feedback.mergeInto(&scrollExtra)
         await MainActor.run {
             hudController?.showActionIndicator(at: authPoint, summary: summary)
         }
@@ -3699,7 +4186,7 @@ actor CanonicalToolDispatcher {
             action: "gui.scroll",
             x: x,
             y: y,
-            extra: ["delta_x": deltaX, "delta_y": deltaY],
+            extra: scrollExtra,
             executionTarget: "host_mac",
             displayID: Int(hostDisplayID),
             logicalWidth: Int(hostSize.width),
@@ -3708,7 +4195,7 @@ actor CanonicalToolDispatcher {
         ))
     }
 
-    private func sanitizedFocusedAppLabel(at point: CGPoint?, fallback: String?) async -> String {
+    func sanitizedFocusedAppLabel(at point: CGPoint?, fallback: String?) async -> String {
         let sensitivePolicy = guiPolicyStore.currentSensitivePolicy()
         let inspection = await inspectTargetWindow(point: point, sensitivePolicy: sensitivePolicy)
         if inspection.sensitiveAppReason != nil || inspection.antiSelfApprovalBlockReason != nil {
@@ -3723,7 +4210,7 @@ actor CanonicalToolDispatcher {
         return fallback ?? "unknown"
     }
 
-    private func structuredGUIActionJSON(
+    func structuredGUIActionJSON(
         action: String,
         x: Double,
         y: Double,
@@ -3757,7 +4244,7 @@ actor CanonicalToolDispatcher {
         return String(data: data, encoding: .utf8) ?? "{}"
     }
 
-    private func recordReticleAndFlightFrame(
+    func recordReticleAndFlightFrame(
         localPoint: CGPoint,
         logicalSize: CGSize,
         sourceLabel: String,
@@ -3785,7 +4272,7 @@ actor CanonicalToolDispatcher {
         }
     }
 
-    private func authorizeGUIAction(
+    func authorizeGUIAction(
         operationID: String,
         operationName: String,
         actionSummary: String,
@@ -3995,6 +4482,7 @@ actor CanonicalToolDispatcher {
         case let .actionBudgetExhausted(count, limit):
             let message = "Supervised GUI session auto-paused after reaching the consecutive action budget (\(count)/\(limit)). Click Resume or Stop in Sherman St to continue."
             await MainActor.run {
+                IsolatedInputHoldReleaser.shared.releaseAllHolds(for: scopeID)
                 hudController?.syncWithAuthority(scopeID: scopeID, actionSummary: "Action budget reached (\(count)/\(limit))")
                 NSApp.requestUserAttention(.criticalRequest)
             }
@@ -4093,7 +4581,7 @@ actor CanonicalToolDispatcher {
         }
     }
 
-    private func inspectTargetWindow(
+    func inspectTargetWindow(
         point: CGPoint?,
         sensitivePolicy: SupervisedGUISensitiveAppPolicy,
         isVirtualDisplay: Bool = false
@@ -4193,7 +4681,7 @@ actor CanonicalToolDispatcher {
 
     // MARK: - Helpers
 
-    private func requestAndAwaitApproval(
+    func requestAndAwaitApproval(
         requestID: String,
         requirement: ApprovalRequirement,
         binding: ApprovalBinding,
@@ -4506,7 +4994,7 @@ actor CanonicalToolDispatcher {
         var isStopped: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
     }
 
-    private func integerArgument(_ value: Any?, min: Int, max: Int) -> Int? {
+    func integerArgument(_ value: Any?, min: Int, max: Int) -> Int? {
         guard let number = value as? NSNumber,
               CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
         let type = String(cString: number.objCType)
@@ -4518,7 +5006,7 @@ actor CanonicalToolDispatcher {
         return number.intValue
     }
 
-    private func coordinateArgument(_ value: Any?) -> Double? {
+    func coordinateArgument(_ value: Any?) -> Double? {
         guard let number = value as? NSNumber,
               CFGetTypeID(number) != CFBooleanGetTypeID(),
               number.doubleValue.isFinite,
@@ -4526,7 +5014,7 @@ actor CanonicalToolDispatcher {
         return number.doubleValue
     }
 
-    private func booleanArgument(_ value: Any?) -> Bool? {
+    func booleanArgument(_ value: Any?) -> Bool? {
         guard let number = value as? NSNumber,
               CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
         return number.boolValue
@@ -4565,7 +5053,7 @@ actor CanonicalToolDispatcher {
         }
     }
 
-    private func boundedString(_ value: Any?, max: Int) -> String? {
+    func boundedString(_ value: Any?, max: Int) -> String? {
         guard let string = value as? String,
               !string.isEmpty,
               string.count <= max,
@@ -4573,17 +5061,17 @@ actor CanonicalToolDispatcher {
         return string
     }
 
-    private func sha256Hex(_ string: String) -> String {
+    func sha256Hex(_ string: String) -> String {
         sha256Hex(Data(string.utf8))
     }
 
-    private func sha256Hex(_ data: Data) -> String {
+    func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     // MARK: - Agent VM Routing & vsock Dispatch
 
-    private func evaluateRouting(for operation: RemoteOperation) async -> AgentVMRoutingDecision {
+    func evaluateRouting(for operation: RemoteOperation) async -> AgentVMRoutingDecision {
         let activeScope = ScopedDispatchContext.current
         let mode: ExecutionTargetMode
         let targetScopedFiles: Bool
@@ -4612,6 +5100,16 @@ actor CanonicalToolDispatcher {
         let isRunning = false
         let isConnected = false
         #endif
+        let isStartingVirtual = await MainActor.run {
+            mode == .virtualDisplay && virtualDisplayManager?.state == .starting
+        }
+        if isStartingVirtual {
+            for _ in 0..<30 {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                let settled = await MainActor.run { virtualDisplayManager?.state != .starting }
+                if settled { break }
+            }
+        }
         let (isVirtualDisplayReady, isSSHConnected) = await MainActor.run { () -> (Bool, Bool) in
             let vReady = virtualDisplayManager?.isReady ?? false
             let sshReady: Bool
@@ -4876,9 +5374,19 @@ actor CanonicalToolDispatcher {
                 logicalHeight: logicalHeight,
                 displayGeneration: captureGen
             )
+            let vmDisplayID = UInt32(response.metadata?["display_id"]?.intValue ?? 1)
+            let captureID = recordCapturedFrameMetadata(
+                displayID: vmDisplayID,
+                logicalBounds: CGRect(x: 0, y: 0, width: logicalWidth, height: logicalHeight),
+                imageWidth: imageWidth,
+                imageHeight: imageHeight,
+                regionRect: nil,
+                displayGeneration: captureGen
+            )
             var meta: [String: Any] = [
+                "capture_id": captureID,
                 "execution_target": "agent_vm",
-                "display_id": response.metadata?["display_id"]?.intValue ?? 1,
+                "display_id": Int(vmDisplayID),
                 "logical_width": logicalWidth,
                 "logical_height": logicalHeight,
                 "scale_factor": scaleFactor,
@@ -5057,7 +5565,7 @@ actor CanonicalToolDispatcher {
         return .ok(text)
     }
 
-    private func dispatchSimpleGUIActionToAgentVM(
+    func dispatchSimpleGUIActionToAgentVM(
         method: String,
         operation: String,
         targetSummary: String,
@@ -5262,7 +5770,7 @@ actor CanonicalToolDispatcher {
         return response
     }
 
-    private func dispatchTargetRPC(
+    func dispatchTargetRPC(
         method: String,
         arguments: [String: AgentVMJSONValue],
         isRemoteSSH: Bool,
@@ -5318,7 +5826,7 @@ actor CanonicalToolDispatcher {
         }
     }
 
-    private func validatedTargetRelativePath(_ path: String, allowDot: Bool) -> String? {
+    func validatedTargetRelativePath(_ path: String, allowDot: Bool) -> String? {
         guard let components = ProjectWorkspaceSecurity.validatedRelativeComponents(path) else {
             return nil
         }
@@ -5826,9 +6334,19 @@ actor CanonicalToolDispatcher {
                 logicalHeight: logicalHeight,
                 displayGeneration: captureGen
             )
+            let sshDisplayID = UInt32(response.metadata?["display_id"]?.intValue ?? 1)
+            let captureID = recordCapturedFrameMetadata(
+                displayID: sshDisplayID,
+                logicalBounds: CGRect(x: 0, y: 0, width: logicalWidth, height: logicalHeight),
+                imageWidth: imageWidth,
+                imageHeight: imageHeight,
+                regionRect: nil,
+                displayGeneration: captureGen
+            )
             var meta: [String: Any] = [
+                "capture_id": captureID,
                 "execution_target": "remote_ssh",
-                "display_id": response.metadata?["display_id"]?.intValue ?? 1,
+                "display_id": Int(sshDisplayID),
                 "logical_width": logicalWidth,
                 "logical_height": logicalHeight,
                 "scale_factor": scaleFactor,
@@ -5964,24 +6482,31 @@ actor CanonicalToolDispatcher {
         startY: Double,
         endX: Double,
         endY: Double,
+        points: [GUIWaypoint] = [],
+        interpolation: String = "linear",
         button: String,
         durationMs: Int,
         summary: String,
         stepID: UUID?,
         transport: ActivityTransport
     ) async -> ToolDispatchResponse {
+        var rpcArgs: [String: AgentVMJSONValue] = [
+            "start_x": .double(startX),
+            "start_y": .double(startY),
+            "end_x": .double(endX),
+            "end_y": .double(endY),
+            "interpolation": .string(interpolation),
+            "button": .string(button),
+            "duration_ms": .int(durationMs)
+        ]
+        if points.count >= 2 {
+            rpcArgs["points"] = .array(points.map { .object(["x": .double($0.x), "y": .double($0.y)]) })
+        }
         let response = await dispatchSimpleGUIActionToRemoteSSH(
             method: "gui.drag",
             operation: "gui.drag",
             targetSummary: "Remote SSH (\(Int(startX)), \(Int(startY))) -> (\(Int(endX)), \(Int(endY)))",
-            arguments: [
-                "start_x": .double(startX),
-                "start_y": .double(startY),
-                "end_x": .double(endX),
-                "end_y": .double(endY),
-                "button": .string(button),
-                "duration_ms": .int(durationMs)
-            ],
+            arguments: rpcArgs,
             successText: "Dragged (\(Int(startX)), \(Int(startY))) -> (\(Int(endX)), \(Int(endY))) [\(button)] on Remote SSH target.",
             summary: "SSH \(summary)",
             transport: transport
@@ -6011,7 +6536,7 @@ actor CanonicalToolDispatcher {
         return response
     }
 
-    private func dispatchSimpleGUIActionToRemoteSSH(
+    func dispatchSimpleGUIActionToRemoteSSH(
         method: String,
         operation: String,
         targetSummary: String,
@@ -6125,7 +6650,7 @@ actor CanonicalToolDispatcher {
         return false
     }
 
-    private func handleBridgePushToTarget(
+    func handleBridgePushToTarget(
         operationID: String,
         arguments: [String: Any],
         transport: ActivityTransport
@@ -6355,7 +6880,7 @@ actor CanonicalToolDispatcher {
         }
     }
 
-    private func handleBridgePullFromTarget(
+    func handleBridgePullFromTarget(
         operationID: String,
         arguments: [String: Any],
         transport: ActivityTransport
@@ -6557,7 +7082,7 @@ actor CanonicalToolDispatcher {
         return .ok(String(data: data, encoding: .utf8) ?? "{}")
     }
 
-    private func record(
+    func record(
         transport: ActivityTransport,
         operation: String,
         target: String,

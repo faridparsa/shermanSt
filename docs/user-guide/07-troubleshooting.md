@@ -17,7 +17,7 @@ xattr -dr com.apple.quarantine "/Applications/Sherman St.app"
 ---
 
 ## Screen Recording Shows Active Capture Missing
-- macOS requires a full **Quit (`⌘Q`) & Reopen** after you toggle **Screen Recording** ON for Sherman St in System Settings.
+- macOS requires a full **Quit & Reopen** after you toggle **Screen Recording** ON for Sherman St in System Settings.
 - Use **Help → Quick Setup Guide** (or **System Readiness Checklist**) to verify live `GRANTED` status.
 
 ---

@@ -5,6 +5,7 @@ import Darwin
 import Foundation
 import ImageIO
 import ScreenCaptureKit
+import ShermanStCore
 import UniformTypeIdentifiers
 
 /// Dynamic `dlopen`/`dlsym` bridge to private macOS SkyLight, ProcessManager, and Accessibility
@@ -297,11 +298,15 @@ final class SkyLightSPI: @unchecked Sendable {
         }
 
         let lowerButton = button.lowercased()
-        let isRight = lowerButton == "right"
-        let isDouble = lowerButton == "double"
-        let downType: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
-        let upType: CGEventType = isRight ? .rightMouseUp : .leftMouseUp
-        let mouseButton: CGMouseButton = isRight ? .right : .left
+        let (downType, upType, mouseButton, clicks, buttonNumber): (CGEventType, CGEventType, CGMouseButton, Int, Int64?) = {
+            switch lowerButton {
+            case "right": return (.rightMouseDown, .rightMouseUp, .right, 1, nil)
+            case "middle": return (.otherMouseDown, .otherMouseUp, .center, 1, 2)
+            case "double": return (.leftMouseDown, .leftMouseUp, .left, 2, nil)
+            case "triple": return (.leftMouseDown, .leftMouseUp, .left, 3, nil)
+            default: return (.leftMouseDown, .leftMouseUp, .left, 1, nil)
+            }
+        }()
         let flags = Self.eventFlags(for: modifiers)
 
         let stampWindow: (CGEvent) -> Void = { event in
@@ -332,7 +337,6 @@ final class SkyLightSPI: @unchecked Sendable {
                 move.postToPid(pid)
             }
 
-            let clicks = isDouble ? 2 : 1
             for clickIndex in 1...clicks {
                 guard let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: globalPoint, mouseButton: mouseButton),
                       let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: globalPoint, mouseButton: mouseButton) else {
@@ -341,6 +345,10 @@ final class SkyLightSPI: @unchecked Sendable {
                 let eventNum = nextMouseEventNumber()
                 down.flags = flags
                 up.flags = flags
+                if let buttonNumber {
+                    down.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+                    up.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+                }
                 down.setIntegerValueField(.mouseEventNumber, value: eventNum)
                 up.setIntegerValueField(.mouseEventNumber, value: eventNum)
                 down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
@@ -354,6 +362,194 @@ final class SkyLightSPI: @unchecked Sendable {
                     usleep(40_000)
                 }
             }
+            return nil
+        }
+    }
+
+    func postBackgroundMove(
+        pid: pid_t,
+        windowID: CGWindowID,
+        globalPoint: CGPoint,
+        dwellMs: Int
+    ) -> String? {
+        guard AXIsProcessTrusted() else {
+            return "Accessibility permission is not granted to Sherman St."
+        }
+        guard isBackgroundInputAvailable else {
+            return "BACKGROUND_INPUT_UNAVAILABLE: SkyLight background event dispatch is unavailable on this macOS version."
+        }
+        return withSyntheticKeyWindow(pid: pid, windowID: windowID, settleMicroseconds: 4_000) {
+            let source = CGEventSource(stateID: .privateState)
+            guard let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: globalPoint, mouseButton: .left) else {
+                return "Unable to construct background move event."
+            }
+            if windowID != 0 {
+                move.setIntegerValueField(Self.scrollTargetWindowField, value: Int64(windowID))
+                move.setIntegerValueField(Self.mouseWindowUnderPointerField, value: Int64(windowID))
+                move.setIntegerValueField(Self.mouseWindowUnderPointerThatCanHandleField, value: Int64(windowID))
+            }
+            move.postToPid(pid)
+            if dwellMs > 0 {
+                usleep(useconds_t(min(dwellMs, 3_000) * 1_000))
+            }
+            return nil
+        }
+    }
+
+    func postBackgroundMouseTransition(
+        pid: pid_t,
+        windowID: CGWindowID,
+        globalPoint: CGPoint,
+        button: String,
+        modifiers: [String],
+        isDown: Bool
+    ) -> String? {
+        guard AXIsProcessTrusted() else {
+            return "Accessibility permission is not granted to Sherman St."
+        }
+        guard isBackgroundInputAvailable else {
+            return "BACKGROUND_INPUT_UNAVAILABLE: SkyLight background event dispatch is unavailable on this macOS version."
+        }
+        let lower = button.lowercased()
+        let (evType, mouseButton, buttonNumber): (CGEventType, CGMouseButton, Int64?) = {
+            switch lower {
+            case "right": return (isDown ? .rightMouseDown : .rightMouseUp, .right, nil)
+            case "middle": return (isDown ? .otherMouseDown : .otherMouseUp, .center, 2)
+            default: return (isDown ? .leftMouseDown : .leftMouseUp, .left, nil)
+            }
+        }()
+        let flags = Self.eventFlags(for: modifiers)
+        return withSyntheticKeyWindow(pid: pid, windowID: windowID, settleMicroseconds: 6_000) {
+            let source = CGEventSource(stateID: .privateState)
+            guard let ev = CGEvent(mouseEventSource: source, mouseType: evType, mouseCursorPosition: globalPoint, mouseButton: mouseButton) else {
+                return "Unable to construct background mouse transition event."
+            }
+            ev.flags = flags
+            if let buttonNumber {
+                ev.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+            }
+            if windowID != 0 {
+                ev.setIntegerValueField(Self.scrollTargetWindowField, value: Int64(windowID))
+                ev.setIntegerValueField(Self.mouseWindowUnderPointerField, value: Int64(windowID))
+                ev.setIntegerValueField(Self.mouseWindowUnderPointerThatCanHandleField, value: Int64(windowID))
+            }
+            ev.postToPid(pid)
+            return nil
+        }
+    }
+
+    func postBackgroundKeyTransition(
+        pid: pid_t,
+        windowID: CGWindowID,
+        key: String,
+        isDown: Bool
+    ) -> String? {
+        guard AXIsProcessTrusted() else {
+            return "Accessibility permission is not granted to Sherman St."
+        }
+        guard isBackgroundInputAvailable else {
+            return "BACKGROUND_INPUT_UNAVAILABLE: SkyLight background event dispatch is unavailable on this macOS version."
+        }
+        let norm = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let modInfo: (CGKeyCode, CGEventFlags)? = {
+            switch norm {
+            case "cmd", "command", "⌘": return (55, .maskCommand)
+            case "shift", "⇧": return (56, .maskShift)
+            case "alt", "opt", "option", "⌥": return (58, .maskAlternate)
+            case "ctrl", "control", "⌃": return (59, .maskControl)
+            case "fn": return (63, .maskSecondaryFn)
+            default: return nil
+            }
+        }()
+        return withSyntheticKeyWindow(pid: pid, windowID: windowID, settleMicroseconds: 6_000) {
+            let source = CGEventSource(stateID: .privateState)
+            if let (modCode, modFlag) = modInfo {
+                guard let ev = CGEvent(keyboardEventSource: source, virtualKey: modCode, keyDown: isDown) else {
+                    return "Unable to construct background modifier event."
+                }
+                ev.type = .flagsChanged
+                ev.flags = isDown ? modFlag : []
+                ev.postToPid(pid)
+                return nil
+            }
+            guard let keyCode = Self.virtualKeyCode(for: norm),
+                  let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: isDown) else {
+                return "Unsupported key '\(key)'."
+            }
+            ev.postToPid(pid)
+            return nil
+        }
+    }
+
+    func postBackgroundDragPolyline(
+        pid: pid_t,
+        windowID: CGWindowID,
+        globalPoints: [CGPoint],
+        button: String,
+        durationMs: Int,
+        interpolation: String
+    ) -> String? {
+        guard AXIsProcessTrusted() else {
+            return "Accessibility permission is not granted to Sherman St."
+        }
+        guard isBackgroundInputAvailable else {
+            return "BACKGROUND_INPUT_UNAVAILABLE: SkyLight background event dispatch is unavailable on this macOS version."
+        }
+        guard globalPoints.count >= 2 else {
+            return "gui.drag requires at least 2 points."
+        }
+        let waypoints = globalPoints.map { GUIWaypoint(x: Double($0.x), y: Double($0.y)) }
+        let sampled = GUIDragSplineInterpolator.interpolate(
+            waypoints: waypoints,
+            interpolation: interpolation,
+            durationMs: durationMs
+        )
+        let isRight = button.lowercased() == "right"
+        let downType: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
+        let dragType: CGEventType = isRight ? .rightMouseDragged : .leftMouseDragged
+        let upType: CGEventType = isRight ? .rightMouseUp : .leftMouseUp
+        let mouseButton: CGMouseButton = isRight ? .right : .left
+        let startGlobalPoint = globalPoints[0]
+        let endGlobalPoint = (sampled.last.map(\.cgPoint)) ?? globalPoints[globalPoints.count - 1]
+
+        let stampWindow: (CGEvent) -> Void = { event in
+            guard windowID != 0 else { return }
+            event.setIntegerValueField(Self.scrollTargetWindowField, value: Int64(windowID))
+            event.setIntegerValueField(Self.mouseWindowUnderPointerField, value: Int64(windowID))
+            event.setIntegerValueField(Self.mouseWindowUnderPointerThatCanHandleField, value: Int64(windowID))
+        }
+
+        return withSyntheticKeyWindow(pid: pid, windowID: windowID, settleMicroseconds: 10_000) {
+            let source = CGEventSource(stateID: .privateState)
+            let eventNum = nextMouseEventNumber()
+            if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: startGlobalPoint, mouseButton: mouseButton) {
+                stampWindow(move)
+                move.postToPid(pid)
+            }
+            guard let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: startGlobalPoint, mouseButton: mouseButton) else {
+                return "Unable to construct background drag start event."
+            }
+            down.setIntegerValueField(.mouseEventNumber, value: eventNum)
+            stampWindow(down)
+            down.postToPid(pid)
+            usleep(12_000)
+            let steps = max(GUIDragSplineInterpolator.minimumSteps, sampled.count)
+            let stepMicros = useconds_t(max(4_000, (durationMs * 1_000) / steps))
+            for wp in sampled {
+                if let drag = CGEvent(mouseEventSource: source, mouseType: dragType, mouseCursorPosition: wp.cgPoint, mouseButton: mouseButton) {
+                    drag.setIntegerValueField(.mouseEventNumber, value: eventNum)
+                    stampWindow(drag)
+                    drag.postToPid(pid)
+                }
+                usleep(stepMicros)
+            }
+            usleep(15_000)
+            guard let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: endGlobalPoint, mouseButton: mouseButton) else {
+                return "Unable to construct background drag end event."
+            }
+            up.setIntegerValueField(.mouseEventNumber, value: eventNum)
+            stampWindow(up)
+            up.postToPid(pid)
             return nil
         }
     }

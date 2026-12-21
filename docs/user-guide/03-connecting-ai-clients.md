@@ -2,7 +2,7 @@
 
 > **Category:** Connections
 
-Connect local desktop AI apps, terminal coding agents, custom Python/TypeScript SDKs, or ChatGPT Web in one place via **Settings (`⌘,`) → Connections & Tunnel**, and control exactly which target machines each connection can reach.
+Connect local desktop AI apps, terminal coding agents, custom Python/TypeScript SDKs, or ChatGPT Web in one place via **Settings → Connections & Tunnel**, and control exactly which target machines each connection can reach.
 
 ---
 
@@ -78,6 +78,6 @@ curl -sS -H "Authorization: Bearer <YOUR_BEARER_TOKEN>" http://127.0.0.1:48765/h
 
 To connect **ChatGPT on the Web** over an outbound encrypted tunnel:
 1. Obtain a `tunnel_...` ID and runtime API key from your OpenAI Secure MCP Tunnel setup.
-2. Open **Settings (`⌘,`) → Connections & Tunnel → ChatGPT Web (OpenAI Secure MCP Tunnel)**.
+2. Open **Settings → Connections & Tunnel → ChatGPT Web (OpenAI Secure MCP Tunnel)**.
 3. Save the **Tunnel ID** and paste your **Runtime API key** (stored in macOS Data Protection Keychain; ad-hoc unsigned local builds can opt into the *Local-dev login Keychain fallback* toggle).
 4. Click **Connect Tunnel**. All approvals still remain **strictly local** on your Mac.

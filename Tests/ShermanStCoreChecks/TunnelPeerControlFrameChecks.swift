@@ -52,11 +52,11 @@ func runTunnelPeerControlFrameChecks() -> Int {
     trailing.append(0)
     check(TunnelPeerControlFrameCodec.decode(trailing) == .failure(.trailingBytes), "decoder rejects trailing bytes")
     var excessiveLength = encoded
-    excessiveLength[10] = 0
-    excessiveLength[11] = 0x10
-    excessiveLength[12] = 0
-    excessiveLength[13] = 1
-    check(TunnelPeerControlFrameCodec.decode(excessiveLength) == .failure(.invalidPayloadLength), "decoder rejects declared payload length above one MiB")
+    var overMaxBE = UInt32(TunnelPeerControlFrame.maximumPayloadBytes + 1).bigEndian
+    withUnsafeBytes(of: &overMaxBE) { raw in
+        for i in 0..<4 { excessiveLength[10 + i] = raw[i] }
+    }
+    check(TunnelPeerControlFrameCodec.decode(excessiveLength) == .failure(.invalidPayloadLength), "decoder rejects declared payload length above max")
 
     let maximumFrame = TunnelPeerControlFrame(
         kind: .request,

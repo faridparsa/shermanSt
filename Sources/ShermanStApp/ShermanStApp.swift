@@ -793,7 +793,10 @@ struct ShermanStApp: App {
                 virtualDisplayManager.stopSynchronouslyOnAppTermination()
                 agentVMManager.stopSynchronouslyOnAppTermination()
                 sshDiscoveryService.stopBonjourBrowse()
-                Task { await sshConnectionManager.disconnect() }
+                Task {
+                    await sshConnectionManager.disconnect()
+                    await BrowserDOMBridgeService.shared.terminateAllManagedBrowsers()
+                }
                 connectionManager.stopHTTPMCP()
                 connectionManager.stopLocalMCP()
             }
@@ -832,7 +835,10 @@ struct ShermanStApp: App {
                 miniHUDHotkeyService.shutdown()
                 virtualDisplayManager.stopSynchronouslyOnAppTermination()
                 sshDiscoveryService.stopBonjourBrowse()
-                Task { await sshConnectionManager.disconnect() }
+                Task {
+                    await sshConnectionManager.disconnect()
+                    await BrowserDOMBridgeService.shared.terminateAllManagedBrowsers()
+                }
                 connectionManager.stopHTTPMCP()
                 connectionManager.stopLocalMCP()
             }
@@ -1339,6 +1345,7 @@ private struct ShermanStRootView: View {
                 localMCPRunning: connectionManager.isLocalMCPListening,
                 tunnelID: connectionManager.tunnelID
             )
+            GitHubReleaseUpdateChecker.shared.maybeRunDailyAutoCheckIfOptedIn()
         }
         .onReceive(NotificationCenter.default.publisher(for: SpatialCommandNotifications.openStartupReadiness)) { _ in
             readinessModel.openChecklist(

@@ -615,6 +615,23 @@ public struct ScopedConnectionTargetProfile: Codable, Equatable, Sendable {
     public var bridgePullEnabled: Bool
     public var bridgeMaxTransferBytes: Int
 
+    // 7. Browser & DOM Policy (v1.3 Wave 2, backward-compatible)
+    public var allowedBrowserDomains: [String]
+    public var deniedBrowserDomains: [String]
+
+    private enum CodingKeys: String, CodingKey {
+        case scopeID, presetOrigin, updatedAt
+        case appRules, allowUnlistedAppLaunch
+        case activeProjectSlug, allowedProjectSlugs, readOnlyFolders, readWriteFolders, allowedMountedVolumeIDs
+        case sensitiveDataGrants, deniedPathPatterns, deniedCommandPatterns, sensitiveAppIdentifiers
+        case terminalEnabled, terminalApprovalRequired, terminalSessionDuration, terminalCommandBudget
+        case forwardSSHAgentSocket, loadUserZshStartupFiles
+        case screenCaptureEnabled, guiInputEnabled, guiApprovalRequired, guiSessionDuration, guiActionBudget
+        case redactNonAllowlistedAppsInScreenshots, targetScopedFilesInVM
+        case bridgePushEnabled, bridgePullEnabled, bridgeMaxTransferBytes
+        case allowedBrowserDomains, deniedBrowserDomains
+    }
+
     public init(
         scopeID: ProfileScopeID,
         presetOrigin: String,
@@ -645,7 +662,9 @@ public struct ScopedConnectionTargetProfile: Codable, Equatable, Sendable {
         targetScopedFilesInVM: Bool = true,
         bridgePushEnabled: Bool = false,
         bridgePullEnabled: Bool = false,
-        bridgeMaxTransferBytes: Int = ProjectWorkspaceSecurity.maximumFileBytes
+        bridgeMaxTransferBytes: Int = ProjectWorkspaceSecurity.maximumFileBytes,
+        allowedBrowserDomains: [String] = [],
+        deniedBrowserDomains: [String] = []
     ) {
         self.scopeID = scopeID
         self.presetOrigin = presetOrigin
@@ -677,6 +696,45 @@ public struct ScopedConnectionTargetProfile: Codable, Equatable, Sendable {
         self.bridgePushEnabled = bridgePushEnabled
         self.bridgePullEnabled = bridgePullEnabled
         self.bridgeMaxTransferBytes = min(max(0, bridgeMaxTransferBytes), ProjectWorkspaceSecurity.maximumFileBytes)
+        self.allowedBrowserDomains = allowedBrowserDomains
+        self.deniedBrowserDomains = deniedBrowserDomains
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        scopeID = try container.decode(ProfileScopeID.self, forKey: .scopeID)
+        presetOrigin = try container.decode(String.self, forKey: .presetOrigin)
+        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        appRules = try container.decodeIfPresent([ScopedAppRule].self, forKey: .appRules) ?? []
+        allowUnlistedAppLaunch = try container.decodeIfPresent(Bool.self, forKey: .allowUnlistedAppLaunch) ?? false
+        activeProjectSlug = try container.decodeIfPresent(String.self, forKey: .activeProjectSlug)
+        allowedProjectSlugs = try container.decodeIfPresent([String].self, forKey: .allowedProjectSlugs) ?? []
+        readOnlyFolders = try container.decodeIfPresent([String].self, forKey: .readOnlyFolders) ?? []
+        readWriteFolders = try container.decodeIfPresent([String].self, forKey: .readWriteFolders) ?? []
+        allowedMountedVolumeIDs = try container.decodeIfPresent([String].self, forKey: .allowedMountedVolumeIDs) ?? []
+        sensitiveDataGrants = try container.decodeIfPresent([PersistedSensitiveGrant].self, forKey: .sensitiveDataGrants) ?? []
+        deniedPathPatterns = try container.decodeIfPresent([String].self, forKey: .deniedPathPatterns) ?? []
+        deniedCommandPatterns = try container.decodeIfPresent([String].self, forKey: .deniedCommandPatterns) ?? []
+        sensitiveAppIdentifiers = try container.decodeIfPresent([String].self, forKey: .sensitiveAppIdentifiers) ?? []
+        terminalEnabled = try container.decodeIfPresent(Bool.self, forKey: .terminalEnabled) ?? false
+        terminalApprovalRequired = try container.decodeIfPresent(Bool.self, forKey: .terminalApprovalRequired) ?? true
+        terminalSessionDuration = try container.decodeIfPresent(Int.self, forKey: .terminalSessionDuration) ?? 0
+        terminalCommandBudget = try container.decodeIfPresent(Int.self, forKey: .terminalCommandBudget) ?? 0
+        forwardSSHAgentSocket = try container.decodeIfPresent(Bool.self, forKey: .forwardSSHAgentSocket) ?? false
+        loadUserZshStartupFiles = try container.decodeIfPresent(Bool.self, forKey: .loadUserZshStartupFiles) ?? false
+        screenCaptureEnabled = try container.decodeIfPresent(Bool.self, forKey: .screenCaptureEnabled) ?? false
+        guiInputEnabled = try container.decodeIfPresent(Bool.self, forKey: .guiInputEnabled) ?? false
+        guiApprovalRequired = try container.decodeIfPresent(Bool.self, forKey: .guiApprovalRequired) ?? true
+        guiSessionDuration = try container.decodeIfPresent(Int.self, forKey: .guiSessionDuration) ?? 0
+        guiActionBudget = try container.decodeIfPresent(Int.self, forKey: .guiActionBudget) ?? 0
+        redactNonAllowlistedAppsInScreenshots = try container.decodeIfPresent(Bool.self, forKey: .redactNonAllowlistedAppsInScreenshots) ?? true
+        targetScopedFilesInVM = try container.decodeIfPresent(Bool.self, forKey: .targetScopedFilesInVM) ?? true
+        bridgePushEnabled = try container.decodeIfPresent(Bool.self, forKey: .bridgePushEnabled) ?? false
+        bridgePullEnabled = try container.decodeIfPresent(Bool.self, forKey: .bridgePullEnabled) ?? false
+        let rawBridgeMax = try container.decodeIfPresent(Int.self, forKey: .bridgeMaxTransferBytes) ?? ProjectWorkspaceSecurity.maximumFileBytes
+        bridgeMaxTransferBytes = min(max(0, rawBridgeMax), ProjectWorkspaceSecurity.maximumFileBytes)
+        allowedBrowserDomains = try container.decodeIfPresent([String].self, forKey: .allowedBrowserDomains) ?? []
+        deniedBrowserDomains = try container.decodeIfPresent([String].self, forKey: .deniedBrowserDomains) ?? []
     }
 
     // MARK: Factories
@@ -867,7 +925,9 @@ public struct ScopedConnectionTargetProfile: Codable, Equatable, Sendable {
             targetScopedFilesInVM: copy.targetScopedFilesInVM,
             bridgePushEnabled: copy.bridgePushEnabled,
             bridgePullEnabled: copy.bridgePullEnabled,
-            bridgeMaxTransferBytes: copy.bridgeMaxTransferBytes
+            bridgeMaxTransferBytes: copy.bridgeMaxTransferBytes,
+            allowedBrowserDomains: copy.allowedBrowserDomains,
+            deniedBrowserDomains: copy.deniedBrowserDomains
         )
     }
 

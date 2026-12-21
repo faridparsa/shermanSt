@@ -15,6 +15,9 @@ final class SupervisionHUDController: ObservableObject {
     @Published private(set) var activeTerminalScopeID: ProfileScopeID? = nil
     @Published private(set) var terminalRemainingTimeText: String = "00:00"
     @Published private(set) var isTerminalPaused: Bool = false
+    @Published private(set) var isRecordingSession: Bool = false
+    @Published private(set) var isRecordingAudio: Bool = false
+    @Published private(set) var recordingElapsedSeconds: Int = 0
 
     private let authority: CanonicalCommitAuthority
     private let activityLog: LocalActivityLog
@@ -151,11 +154,24 @@ final class SupervisionHUDController: ObservableObject {
         }
 
         if let snapshot {
+            if snapshot.isPaused {
+                IsolatedInputHoldReleaser.shared.releaseAllHolds(for: scopeID)
+            } else {
+                IsolatedInputHoldReleaser.shared.releaseExpiredHolds(now: now)
+            }
             updateCountdownText(for: snapshot)
             installEmergencyKillSwitchMonitor()
             showOverlaysIfNeeded()
             startCountdownTimerIfNeeded()
+        } else if isRecordingSession {
+            if remainingTimeText != "00:00" {
+                remainingTimeText = "00:00"
+            }
+            installEmergencyKillSwitchMonitor()
+            showOverlaysIfNeeded()
+            startCountdownTimerIfNeeded()
         } else {
+            IsolatedInputHoldReleaser.shared.releaseAllHolds(for: scopeID)
             if remainingTimeText != "00:00" {
                 remainingTimeText = "00:00"
             }
@@ -167,6 +183,13 @@ final class SupervisionHUDController: ObservableObject {
                 stopCountdownTimer()
             }
         }
+    }
+
+    func updateRecordingStatus(isRecording: Bool, includeAudio: Bool, elapsedSeconds: Int) {
+        if isRecordingSession != isRecording { isRecordingSession = isRecording }
+        if isRecordingAudio != includeAudio { isRecordingAudio = includeAudio }
+        if recordingElapsedSeconds != elapsedSeconds { recordingElapsedSeconds = elapsedSeconds }
+        syncWithAuthority()
     }
 
     func startLocalTerminalSession(scopeID: ProfileScopeID? = nil) {
@@ -193,6 +216,7 @@ final class SupervisionHUDController: ObservableObject {
 
     func pauseTerminalSession(scopeID: ProfileScopeID? = nil) {
         let targetScope = scopeID ?? activeTerminalScopeID ?? .defaultScope
+        InteractivePTYSessionManager.shared.terminateAll(for: targetScope)
         if authority.pauseTerminalSession(scopeID: targetScope, now: Date()) {
             activityLog.record(
                 transport: .localUI,
@@ -229,6 +253,11 @@ final class SupervisionHUDController: ObservableObject {
 
     func stopTerminalSession(scopeID: ProfileScopeID? = nil) {
         let targetScope = scopeID ?? activeTerminalScopeID
+        if let targetScope {
+            InteractivePTYSessionManager.shared.terminateAll(for: targetScope)
+        } else {
+            InteractivePTYSessionManager.shared.terminateAll()
+        }
         if authority.revokeTerminalSession(scopeID: targetScope) {
             activityLog.record(
                 transport: .localUI,
@@ -243,6 +272,10 @@ final class SupervisionHUDController: ObservableObject {
 
     func pauseSession(scopeID: ProfileScopeID? = nil) {
         let targetScope = scopeID ?? activeScopeID ?? .defaultScope
+        IsolatedInputHoldReleaser.shared.releaseAllHolds(for: targetScope)
+        Task { @MainActor in
+            await SessionRecordingService.shared.stopAll(reason: "Session paused")
+        }
         if authority.pauseGUISession(scopeID: targetScope, now: Date()) {
             activityLog.record(
                 transport: .localUI,
@@ -279,6 +312,11 @@ final class SupervisionHUDController: ObservableObject {
 
     func stopSession(scopeID: ProfileScopeID? = nil) {
         let targetScope = scopeID ?? activeScopeID
+        IsolatedInputHoldReleaser.shared.releaseAllHolds(for: targetScope)
+        ScopedPortForwardingManager.shared.closeAll(reason: "Supervision session stopped")
+        Task { @MainActor in
+            await SessionRecordingService.shared.stopAll(reason: "Session stopped")
+        }
         let revoked = authority.revokeGUISession(scopeID: targetScope)
         if revoked {
             activityLog.record(
@@ -293,6 +331,13 @@ final class SupervisionHUDController: ObservableObject {
     }
 
     func triggerEmergencyKillSwitch() {
+        IsolatedInputHoldReleaser.shared.releaseAllHolds(for: nil)
+        InteractivePTYSessionManager.shared.terminateAll()
+        ScopedPortForwardingManager.shared.closeAll(reason: "Emergency Kill-Switch")
+        Task { @MainActor in
+            await SessionRecordingService.shared.stopAll(reason: "Emergency Kill-Switch")
+            await BrowserDOMBridgeService.shared.terminateAllManagedBrowsers()
+        }
         let symbol = SupervisedGUIPolicyStore.shared.effectiveKillSwitchShortcut.displaySymbol
         let revoked = authority.revokeGUISession()
         let revokedTerm = authority.revokeTerminalSession()
@@ -431,17 +476,40 @@ private struct SupervisionHUDContentView: View {
 
     var body: some View {
         HStack(spacing: 12) {
+            if controller.isRecordingSession {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(ObsidianPalette.crimson)
+                        .frame(width: 8, height: 8)
+                    Text(controller.isRecordingAudio ? "REC + AUDIO" : "REC")
+                        .font(.caption.weight(.bold).monospaced())
+                        .foregroundStyle(ObsidianPalette.crimson)
+                        .lineLimit(1)
+                    Text(String(format: "%02d:%02d", controller.recordingElapsedSeconds / 60, controller.recordingElapsedSeconds % 60))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(ObsidianPalette.crimson.opacity(0.16), in: Capsule())
+                .overlay(Capsule().strokeBorder(ObsidianPalette.crimson.opacity(0.55), lineWidth: 1))
+            }
+
             Circle()
                 .fill(controller.isPaused ? Color.orange : Color.green)
                 .frame(width: 10, height: 10)
 
-            Text(controller.isPaused ? "PAUSED" : "GUI LIVE")
+            Text(controller.activeSession == nil && controller.isRecordingSession ? "RECORDING" : (controller.isPaused ? "PAUSED" : "GUI LIVE"))
                 .font(.caption.weight(.bold).monospaced())
-                .foregroundStyle(controller.isPaused ? .orange : .green)
+                .foregroundStyle(controller.isPaused ? .orange : (controller.isRecordingSession && controller.activeSession == nil ? ObsidianPalette.crimson : .green))
+                .lineLimit(1)
 
-            Text(controller.remainingTimeText)
-                .font(.subheadline.weight(.semibold).monospacedDigit())
-                .foregroundStyle(.primary)
+            if controller.activeSession != nil {
+                Text(controller.remainingTimeText)
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.primary)
+            }
 
             Divider()
                 .frame(height: 18)
@@ -454,22 +522,33 @@ private struct SupervisionHUDContentView: View {
 
             Spacer(minLength: 4)
 
-            if controller.isPaused {
-                Button("Resume") {
-                    controller.resumeSession()
+            if controller.isRecordingSession {
+                Button("Stop Rec") {
+                    Task { @MainActor in
+                        _ = await SessionRecordingService.shared.stopRecording(reason: "Stopped from HUD")
+                    }
                 }
-                .buttonStyle(.obsidian(tint: ObsidianPalette.emerald, prominent: true, compact: true))
-            } else {
-                Button("Pause") {
-                    controller.pauseSession()
-                }
-                .buttonStyle(.obsidian(tint: ObsidianPalette.amber, compact: true))
+                .buttonStyle(.obsidian(tint: ObsidianPalette.crimson, compact: true))
             }
 
-            Button("Stop") {
-                controller.stopSession()
+            if controller.activeSession != nil {
+                if controller.isPaused {
+                    Button("Resume") {
+                        controller.resumeSession()
+                    }
+                    .buttonStyle(.obsidian(tint: ObsidianPalette.emerald, prominent: true, compact: true))
+                } else {
+                    Button("Pause") {
+                        controller.pauseSession()
+                    }
+                    .buttonStyle(.obsidian(tint: ObsidianPalette.amber, compact: true))
+                }
+
+                Button("Stop") {
+                    controller.stopSession()
+                }
+                .buttonStyle(.obsidian(tint: ObsidianPalette.crimson, prominent: true, compact: true))
             }
-            .buttonStyle(.obsidian(tint: ObsidianPalette.crimson, prominent: true, compact: true))
 
             Text(controller.killSwitchSymbol)
                 .font(.caption2.monospaced())

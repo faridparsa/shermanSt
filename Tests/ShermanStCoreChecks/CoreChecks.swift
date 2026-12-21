@@ -229,5 +229,11 @@ struct ShermanStCoreChecks {
         print("PASS: \(docSearchChecks) documentation-search-index invariants")
         let profileScopeChecks = await runProfileScopeChecks()
         print("PASS: \(profileScopeChecks) profile-scope isolation & routing invariants")
+        let wave1Checks = runGUIPrimitivesAndGeometryChecks()
+        print("PASS: \(wave1Checks) wave1-gui-primitives-geometry invariants")
+        let wave2Checks = runWave2BrowserFilesTerminalChecks()
+        print("PASS: \(wave2Checks) wave2-browser-files-terminal invariants")
+        let wave3Checks = runWave3AuditUpdatePlatformChecks()
+        print("PASS: \(wave3Checks) wave3-audit-update-platform invariants")
     }
 }

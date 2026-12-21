@@ -278,9 +278,20 @@ func runLocalMCPEndToEndChecks() async -> String {
         "screen.capture", "gui.click", "gui.drag", "gui.type", "gui.hotkey", "gui.scroll",
         "run.start", "run.complete",
         "bridge.push_to_target", "bridge.pull_from_target", "session.wait",
-        "target.list", "target.select"
+        "target.list", "target.select",
+        "gui.inspect", "gui.click_element", "gui.type_element",
+        "screen.ocr", "screen.wait_for",
+        "app.list", "app.quit",
+        "window.list", "window.focus", "window.move", "window.resize", "window.minimize",
+        "gui.move", "gui.mouse_down", "gui.mouse_up", "gui.key_down", "gui.key_up", "gui.cursor",
+        "clipboard.read", "clipboard.write",
+        "browser.navigate", "browser.read_dom", "browser.click", "browser.fill", "browser.eval_js",
+        "file.stat", "file.mkdir", "file.copy", "file.rename", "file.edit", "file.search", "file.grep",
+        "terminal.spawn", "terminal.stdin", "terminal.poll",
+        "macos.applescript", "windows.registry_read", "session.record_start", "session.record_stop",
+        "target.forward_port", "target.list_forwards", "target.close_forward"
     ]
-    check(tools.count == 20, "tools/list exposes exactly 20 governed tools")
+    check(tools.count == 62, "tools/list exposes exactly 62 governed tools")
     check(Set(toolNames) == expectedTools, "tools/list matches exact governed tool vocabulary")
     check(!toolNames.contains("file.permanent_delete"), "file.permanent_delete is not listed in tools/list")
 
@@ -935,8 +946,8 @@ private func runLoopbackHTTPMCPEndToEndChecks(
     let toolsResp = httpPostMCP(headers: authHeaders, jsonBody: ["jsonrpc": "2.0", "id": 101, "method": "tools/list"])
     let toolsList = (toolsResp.json?["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
     let toolNames = Set(toolsList.compactMap { $0["name"] as? String })
-    check(toolsResp.status == 200 && toolNames.count == 20 && !toolNames.contains("file.permanent_delete"),
-          "HTTP POST /mcp tools/list returns 20 tools and excludes file.permanent_delete")
+    check(toolsResp.status == 200 && toolNames.count == 62 && !toolNames.contains("file.permanent_delete"),
+          "HTTP POST /mcp tools/list returns 62 tools and excludes file.permanent_delete")
 
     // 4. Disabled permanent_delete & governed terminal.run via CanonicalToolDispatcher (.localMCP)
     let delResp = httpPostMCP(headers: authHeaders, jsonBody: [
@@ -1499,6 +1510,404 @@ private func runScopedProfileEndToEndChecks(
         ((alphaResp?["result"] as? [String: Any])?["isError"] as? Bool) == false &&
         ((betaResp?["result"] as? [String: Any])?["isError"] as? Bool) == true,
         "v1.2 E2E resolves distinct named HTTP Bearer tokens to isolated ConnectionIDs"
+    )
+
+    // 7. v1.3 Wave 1 E2E: switch claude-code back to localMac, then test app.list + window.list + isolated per-session clipboard.read/write
+    let switchLocalResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 300, "method": "tools/call",
+        "params": ["name": "target.select", "arguments": ["target_id": TargetID.localMac.rawValue]]
+    ])
+    check(((switchLocalResp?["result"] as? [String: Any])?["isError"] as? Bool) == false,
+          "v1.3 E2E target.select restores claude-code to localMac")
+    let wave1Scope = ProfileScopeID(connectionID: claudeConn, targetID: .localMac)
+    _ = authority.startLocalGUISession(scopeID: wave1Scope, duration: .fiveMinutes, actionBudget: nil, now: Date())
+    defer { _ = authority.revokeGUISession(scopeID: wave1Scope) }
+
+    let appListResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 301, "method": "tools/call",
+        "params": ["name": "app.list", "arguments": [String: Any]()]
+    ])
+    let appListJSON = decodeToolPayloadJSON(appListResp)
+    let listedApps = (appListJSON?["applications"] as? [[String: Any]]) ?? []
+    let ownPID = Int(ProcessInfo.processInfo.processIdentifier)
+    check(
+        ((appListResp?["result"] as? [String: Any])?["isError"] as? Bool) == false &&
+        appListJSON?["status"] as? String == "ok" &&
+        !listedApps.contains(where: { ($0["pid"] as? Int) == ownPID }),
+        "v1.3 E2E app.list enumerates running apps cleanly while excluding Sherman St PID"
+    )
+
+    let clipWriteResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 302, "method": "tools/call",
+        "params": ["name": "clipboard.write", "arguments": ["text": "wave1-agent-secret-free-note", "scope": "agent"]]
+    ])
+    let clipReadResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 303, "method": "tools/call",
+        "params": ["name": "clipboard.read", "arguments": ["scope": "agent"]]
+    ])
+    let clipReadJSON = decodeToolPayloadJSON(clipReadResp)
+    let cursorClipDenied = rpc(cursorWriter, cursorReader, [
+        "jsonrpc": "2.0", "id": 304, "method": "tools/call",
+        "params": ["name": "clipboard.read", "arguments": ["scope": "agent"]]
+    ])
+    check(
+        ((clipWriteResp?["result"] as? [String: Any])?["isError"] as? Bool) == false &&
+        ((clipReadResp?["result"] as? [String: Any])?["isError"] as? Bool) == false &&
+        (clipReadJSON?["text"] as? String) == "wave1-agent-secret-free-note" &&
+        ((cursorClipDenied?["result"] as? [String: Any])?["isError"] as? Bool) == true,
+        "v1.3 E2E clipboard.write/read enforces per-(Connection x Target) isolation and guiInputEnabled"
+    )
+
+    let winListResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 305, "method": "tools/call",
+        "params": ["name": "window.list", "arguments": ["include_minimized": false]]
+    ])
+    let winListJSON = decodeToolPayloadJSON(winListResp)
+    check(
+        ((winListResp?["result"] as? [String: Any])?["isError"] as? Bool) == false &&
+        winListJSON?["status"] as? String == "ok",
+        "v1.3 E2E window.list returns structured window catalog inside active GUI session"
+    )
+
+    // 8. v1.3 Wave 2 E2E: file.stat/mkdir/copy/rename/edit/search/grep + chunked base64 + browser block + PTY spawn/stdin/poll
+    let mkdirResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 401, "method": "tools/call",
+        "params": ["name": "file.mkdir", "arguments": ["root_id": rwRootID, "path": "wave2/sub", "recursive": true]]
+    ])
+    let statDirResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 402, "method": "tools/call",
+        "params": ["name": "file.stat", "arguments": ["root_id": rwRootID, "path": "wave2/sub"]]
+    ])
+    let statDirJSON = decodeToolPayloadJSON(statDirResp)
+    check(
+        ((mkdirResp?["result"] as? [String: Any])?["isError"] as? Bool) == false &&
+        statDirJSON?["exists"] as? Bool == true &&
+        statDirJSON?["kind"] as? String == "directory",
+        "v1.3 Wave 2 E2E file.mkdir + file.stat creates and verifies directory via O_NOFOLLOW"
+    )
+
+    let rawBin = Data([0x00, 0x01, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])
+    let b64WriteResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 403, "method": "tools/call",
+        "params": ["name": "file.write", "arguments": [
+            "root_id": rwRootID, "path": "wave2/bin.dat",
+            "content": rawBin.base64EncodedString(), "encoding": "base64", "mode": "create_exclusive"
+        ]]
+    ])
+    let chunk1Resp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 404, "method": "tools/call",
+        "params": ["name": "file.read", "arguments": [
+            "root_id": rwRootID, "path": "wave2/bin.dat", "encoding": "base64", "offset": 0, "length": 4
+        ]]
+    ])
+    let chunk2Resp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 405, "method": "tools/call",
+        "params": ["name": "file.read", "arguments": [
+            "root_id": rwRootID, "path": "wave2/bin.dat", "encoding": "base64", "offset": 4, "length": 8
+        ]]
+    ])
+    let chunk1JSON = decodeToolPayloadJSON(chunk1Resp)
+    let chunk2JSON = decodeToolPayloadJSON(chunk2Resp)
+    check(
+        ((b64WriteResp?["result"] as? [String: Any])?["isError"] as? Bool) == false &&
+        (chunk1JSON?["content"] as? String) == rawBin.prefix(4).base64EncodedString() &&
+        (chunk1JSON?["eof"] as? Bool) == false &&
+        (chunk2JSON?["content"] as? String) == rawBin.suffix(4).base64EncodedString() &&
+        (chunk2JSON?["eof"] as? Bool) == true,
+        "v1.3 Wave 2 E2E binary base64 file.write + chunked file.read verifies offset/length/eof"
+    )
+
+    _ = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 406, "method": "tools/call",
+        "params": ["name": "file.write", "arguments": ["root_id": rwRootID, "path": "wave2/code.txt", "content": "one\ntwo\nthree\n"]]
+    ])
+    _ = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 407, "method": "tools/call",
+        "params": ["name": "file.write", "arguments": ["root_id": rwRootID, "path": "wave2/.env", "content": "API_TOKEN=find_wave2_token\n"]]
+    ])
+    let editResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 408, "method": "tools/call",
+        "params": ["name": "file.edit", "arguments": ["root_id": rwRootID, "path": "wave2/code.txt", "old_text": "two", "new_text": "find_wave2_token"]]
+    ])
+    let renameResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 409, "method": "tools/call",
+        "params": ["name": "file.rename", "arguments": ["root_id": rwRootID, "source_path": "wave2/code.txt", "destination_path": "wave2/renamed.txt"]]
+    ])
+    let searchResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 410, "method": "tools/call",
+        "params": ["name": "file.search", "arguments": ["root_id": rwRootID, "path": "wave2", "pattern": "*.txt"]]
+    ])
+    let grepResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 411, "method": "tools/call",
+        "params": ["name": "file.grep", "arguments": ["root_id": rwRootID, "path": "wave2", "query": "find_wave2_token"]]
+    ])
+    let copySecretResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 412, "method": "tools/call",
+        "params": ["name": "file.copy", "arguments": [
+            "source_root_id": rwRootID, "source_path": "wave2/.env",
+            "destination_root_id": rwRootID, "destination_path": "wave2/leaked.env"
+        ]]
+    ])
+    let editJSON = decodeToolPayloadJSON(editResp)
+    let searchJSON = decodeToolPayloadJSON(searchResp)
+    let grepJSON = decodeToolPayloadJSON(grepResp)
+    let grepMatches = (grepJSON?["matches"] as? [[String: Any]]) ?? []
+    check(
+        ((editResp?["result"] as? [String: Any])?["isError"] as? Bool) == false &&
+        (editJSON?["replacements"] as? Int) == 1 &&
+        ((renameResp?["result"] as? [String: Any])?["isError"] as? Bool) == false &&
+        (searchJSON?["match_count"] as? Int) == 1 &&
+        grepMatches.count == 1 &&
+        (grepJSON?["skipped_sensitive_files"] as? Int ?? 0) >= 1 &&
+        ((copySecretResp?["result"] as? [String: Any])?["isError"] as? Bool) == true,
+        "v1.3 Wave 2 E2E file.edit/rename/search/grep enforce sensitive-file skipping and block unapproved file.copy of .env"
+    )
+
+    // browser.navigate denied domain fails closed pre-flight with BROWSER_DOMAIN_DENIED
+    let browserDenyResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 413, "method": "tools/call",
+        "params": ["name": "browser.navigate", "arguments": ["action": "goto", "url": "https://accounts.google.com/signin"]]
+    ])
+    let browserDenyText = ((browserDenyResp?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+    check(
+        ((browserDenyResp?["result"] as? [String: Any])?["isError"] as? Bool) == true &&
+        browserDenyText.contains("BROWSER_DOMAIN_DENIED"),
+        "v1.3 Wave 2 E2E browser.navigate blocks denied SSO domain with BROWSER_DOMAIN_DENIED"
+    )
+
+    // PTY terminal.spawn + terminal.stdin + terminal.poll + cross-connection isolation + teardown
+    _ = authority.startLocalTerminalSession(scopeID: wave1Scope, duration: .fiveMinutes, commandBudget: nil, now: Date())
+    defer { _ = authority.revokeTerminalSession(scopeID: wave1Scope) }
+    let ptySpawnResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 414, "method": "tools/call",
+        "params": ["name": "terminal.spawn", "arguments": ["command": "/bin/cat", "initial_wait_ms": 100]]
+    ])
+    let ptySpawnJSON = decodeToolPayloadJSON(ptySpawnResp)
+    let ptySessionID = (ptySpawnJSON?["session_id"] as? String) ?? ""
+    let ptyStdinResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 415, "method": "tools/call",
+        "params": ["name": "terminal.stdin", "arguments": ["session_id": ptySessionID, "data": "ping_pty", "append_newline": true]]
+    ])
+    let ptyPollResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 416, "method": "tools/call",
+        "params": ["name": "terminal.poll", "arguments": ["session_id": ptySessionID, "wait_ms": 800]]
+    ])
+    let ptyCrossScopeDeny = rpc(cursorWriter, cursorReader, [
+        "jsonrpc": "2.0", "id": 417, "method": "tools/call",
+        "params": ["name": "terminal.poll", "arguments": ["session_id": ptySessionID]]
+    ])
+    let ptyPollJSON = decodeToolPayloadJSON(ptyPollResp)
+    let ptyOutput = (ptyPollJSON?["output"] as? String) ?? ""
+    InteractivePTYSessionManager.shared.terminateAll(for: wave1Scope)
+    check(
+        ((ptySpawnResp?["result"] as? [String: Any])?["isError"] as? Bool) == false &&
+        !ptySessionID.isEmpty &&
+        ((ptyStdinResp?["result"] as? [String: Any])?["isError"] as? Bool) == false &&
+        ptyOutput.contains("ping_pty") &&
+        ((ptyCrossScopeDeny?["result"] as? [String: Any])?["isError"] as? Bool) == true &&
+        InteractivePTYSessionManager.shared.activeSessionCount(for: wave1Scope) == 0,
+        "v1.3 Wave 2 E2E terminal.spawn/stdin/poll enforces per-(Connection x Target) isolation and clean teardown"
+    )
+
+    // Wave 3 E2E checks: RunAuditBundleExporter (.zip + index.html + manifest.json SHA-256) & Wave 3 tool guardrails
+    let auditTempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("shermanst-wave3-e2e-\(UUID().uuidString.lowercased())", isDirectory: true)
+    let auditWsRoot = auditTempDir.appendingPathComponent("audit-ws", isDirectory: true)
+    try? FileManager.default.createDirectory(at: auditWsRoot, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: auditTempDir) }
+    let auditStore = ProjectWorkspaceStore()
+    let auditProject = try! auditStore.createProject(name: "Wave3 Demo", in: auditWsRoot)
+    var auditRun = try! auditStore.createRun(
+        projectSlug: auditProject.slug,
+        projectID: auditProject.id,
+        title: "Wave3 E2E Audit",
+        mode: .hostMac,
+        in: auditWsRoot
+    )
+    auditRun.prompt = "Verify audit bundle export"
+    auditRun.resultSummary = "Audit bundle verified"
+    try? auditStore.updateRun(auditRun, projectSlug: auditProject.slug, in: auditWsRoot)
+    try? auditStore.writeFileAtomic(
+        rootURL: auditWsRoot,
+        relativePath: "projects/\(auditProject.slug)/runs/\(auditRun.folderName)/screenshots/001_test.png",
+        data: Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    )
+    try? auditStore.writeTrace(
+        ProjectTraceRecord(
+            runID: auditRun.id,
+            projectID: auditProject.id,
+            steps: [
+                SanitizedTraceStep(
+                    id: "w3-step-1",
+                    timestamp: Date(),
+                    operation: "gui.click",
+                    targetSummary: "(120, 80)",
+                    transport: "Local MCP",
+                    mode: .hostMac,
+                    status: "succeeded",
+                    durationMs: 4.5,
+                    clickPointX: 120,
+                    clickPointY: 80
+                )
+            ]
+        ),
+        projectSlug: auditProject.slug,
+        runFolderName: auditRun.folderName,
+        in: auditWsRoot
+    )
+    let zipOut = auditTempDir.appendingPathComponent("ShermanSt-Wave3-Audit.zip")
+    let auditExported = try? RunAuditBundleExporter.exportRunAuditBundle(
+        project: auditProject,
+        run: auditRun,
+        workspaceRootURL: auditWsRoot,
+        store: auditStore,
+        approvals: [AuditBundleApprovalSummary(timestamp: Date(), summary: "Approved gui.click", outcome: "succeeded", scopeLabel: "Claude -> This Mac")],
+        to: zipOut
+    )
+    let unzipCheck = Process()
+    unzipCheck.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+    unzipCheck.arguments = ["-l", zipOut.path]
+    let unzipOutPipe = Pipe()
+    unzipCheck.standardOutput = unzipOutPipe
+    try? unzipCheck.run()
+    unzipCheck.waitUntilExit()
+    let zipListing = String(data: unzipOutPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    check(
+        auditExported != nil &&
+        FileManager.default.fileExists(atPath: zipOut.path) &&
+        zipListing.contains("index.html") &&
+        zipListing.contains("manifest.json") &&
+        zipListing.contains("trace.json") &&
+        zipListing.contains("screenshots/001_test.png"),
+        "v1.3 Wave 3 RunAuditBundleExporter packages index.html, manifest.json, trace.json, and screenshots into .zip"
+    )
+
+    let appleSelfBlockResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 501, "method": "tools/call",
+        "params": ["name": "macos.applescript", "arguments": ["script": "tell application \"Sherman St\" to activate"]]
+    ])
+    let appleSelfText = ((appleSelfBlockResp?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+    check(
+        ((appleSelfBlockResp?["result"] as? [String: Any])?["isError"] as? Bool) == true &&
+        appleSelfText.contains("SENSITIVE_TARGET_BLOCKED"),
+        "v1.3 Wave 3 macos.applescript hard-blocks self/sensitive targeting"
+    )
+
+    let winRegHostResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 502, "method": "tools/call",
+        "params": ["name": "windows.registry_read", "arguments": ["hive": "HKLM", "subkey": "SOFTWARE\\Microsoft\\Windows\\CurrentVersion"]]
+    ])
+    let winRegHostText = ((winRegHostResp?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+    check(
+        ((winRegHostResp?["result"] as? [String: Any])?["isError"] as? Bool) == true &&
+        winRegHostText.contains("UNSUPPORTED_ON_TARGET"),
+        "v1.3 Wave 3 windows.registry_read returns UNSUPPORTED_ON_TARGET on Local Mac"
+    )
+
+    let listForwardsResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 503, "method": "tools/call",
+        "params": ["name": "target.list_forwards", "arguments": [:]]
+    ])
+    let listForwardsJSON = decodeToolPayloadJSON(listForwardsResp)
+    check(
+        ((listForwardsResp?["result"] as? [String: Any])?["isError"] as? Bool) == false &&
+        (listForwardsJSON?["forward_count"] as? Int) == 0,
+        "v1.3 Wave 3 target.list_forwards returns empty scoped list cleanly"
+    )
+
+    let forwardHostResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 504, "method": "tools/call",
+        "params": ["name": "target.forward_port", "arguments": ["remote_port": 5432]]
+    ])
+    let forwardHostText = ((forwardHostResp?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+    check(
+        ((forwardHostResp?["result"] as? [String: Any])?["isError"] as? Bool) == true &&
+        forwardHostText.contains("UNSUPPORTED_ON_TARGET"),
+        "v1.3 Wave 3 target.forward_port returns UNSUPPORTED_ON_TARGET outside Remote SSH mode"
+    )
+
+    let recordStopIdleResp = rpc(claudeWriter, claudeReader, [
+        "jsonrpc": "2.0", "id": 505, "method": "tools/call",
+        "params": ["name": "session.record_stop", "arguments": [:]]
+    ])
+    let recordStopJSON = decodeToolPayloadJSON(recordStopIdleResp)
+    check(
+        ((recordStopIdleResp?["result"] as? [String: Any])?["isError"] as? Bool) == false &&
+        (recordStopJSON?["recording_active"] as? Bool) == false,
+        "v1.3 Wave 3 session.record_stop returns clean idle status when no recording is active"
+    )
+
+    // Post-Live-Test Polish Pass Checks:
+    // 1. Universal app-agnostic window filtering (reject 1920x30 strips, layer != 0, alpha == 0) + ranking
+    check(
+        !WindowManagementService.isStandardManagedWindow(layer: 0, alpha: 1.0, bounds: CGRect(x: 0, y: 0, width: 1920, height: 30), isOnScreen: true, includeMinimized: false),
+        "Polish Fix 1: rejects 1920x30 macOS titlebar/menu-bar proxy strips universally"
+    )
+    check(
+        !WindowManagementService.isStandardManagedWindow(layer: 25, alpha: 1.0, bounds: CGRect(x: 0, y: 0, width: 800, height: 600), isOnScreen: true, includeMinimized: false),
+        "Polish Fix 1: rejects non-zero window layer (status/menu/overlay)"
+    )
+    check(
+        !WindowManagementService.isStandardManagedWindow(layer: 0, alpha: 0.0, bounds: CGRect(x: 0, y: 0, width: 800, height: 600), isOnScreen: true, includeMinimized: false),
+        "Polish Fix 1: rejects zero-alpha invisible helper windows"
+    )
+    check(
+        WindowManagementService.isStandardManagedWindow(layer: 0, alpha: 1.0, bounds: CGRect(x: -1872, y: 148, width: 1200, height: 800), isOnScreen: true, includeMinimized: false),
+        "Polish Fix 1: accepts real Virtual Display windows with negative global x origin"
+    )
+    let smallStrip = ManagedWindowDescriptor(windowID: 19381, appBundleID: "com.apple.TextEdit", appName: "TextEdit", pid: 500, title: nil, bounds: CGRect(x: 0, y: 0, width: 320, height: 60), displayID: 1, isOnVirtualDisplay: false, isFocused: false, isMinimized: false, isRedacted: false)
+    let realDoc = ManagedWindowDescriptor(windowID: 19386, appBundleID: "com.apple.TextEdit", appName: "TextEdit", pid: 500, title: "Untitled", bounds: CGRect(x: -1872, y: 148, width: 1200, height: 800), displayID: 66, isOnVirtualDisplay: true, isFocused: false, isMinimized: false, isRedacted: false)
+    let ranked = WindowManagementService.rankWindowDescriptors([smallStrip, realDoc], titleContains: nil)
+    check(
+        ranked.first?.windowID == 19386,
+        "Polish Fix 1: ranks real titled document window ahead of smaller untitled helper panels"
+    )
+
+    // 2. Virtual Display coordinate & cursor normalization
+    let vBoundsSample = CGRect(x: -1920, y: 0, width: 1920, height: 1080)
+    let normRect = VirtualDisplayManager.normalizeRectToVirtualBounds(CGRect(x: -1872, y: 148, width: 400, height: 300), virtualBounds: vBoundsSample)
+    let normPt = VirtualDisplayManager.normalizePointToVirtualBounds(CGPoint(x: -1512, y: 355), virtualBounds: vBoundsSample)
+    check(
+        abs(normRect.origin.x - 48) < 0.01 && abs(normRect.origin.y - 148) < 0.01 &&
+        abs(normPt.x - 408) < 0.01 && abs(normPt.y - 355) < 0.01,
+        "Polish Fix 3: translates negative global Quartz coordinates to Virtual Display-relative space"
+    )
+    let vdmTest = await MainActor.run { VirtualDisplayManager() }
+    let defaultCursor = await MainActor.run { vdmTest.currentVirtualCursorLocalPoint }
+    check(
+        abs(defaultCursor.x - 960) < 0.01 && abs(defaultCursor.y - 540) < 0.01,
+        "Polish Fix 3: defaults virtual cursor cleanly to Virtual Display center when idle"
+    )
+
+    // 3. target.forward_port promptable .guiAction approval requirement matches ledger binding
+    let fwdReq = ApprovalRequirement.guiAction(summary: "Open loopback SSH port forward 127.0.0.1:0 -> 127.0.0.1:5432")
+    let fwdBinding = ApprovalBinding.guiAction(action: "target.forward_port", targetSummary: "127.0.0.1:0 -> 127.0.0.1:5432", requestFingerprint: String(repeating: "f", count: 64))
+    check(
+        OneUseApprovalLedger.requirementMatchesBinding(fwdReq, fwdBinding),
+        "Polish Fix 5: target.forward_port uses promptable .guiAction approval requirement matching its binding"
+    )
+
+    // 4. Zero-config BrowserDOMBridgeService managed Chromium discovery & strict loopback flags
+    let foundChrome = BrowserDOMBridgeService.discoverInstalledChromium(
+        allowedBundles: Set(["com.google.chrome"]),
+        allowUnlistedApps: false,
+        executableExists: { $0 == "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" }
+    )
+    let blockedChrome = BrowserDOMBridgeService.discoverInstalledChromium(
+        allowedBundles: Set(["com.apple.safari"]),
+        allowUnlistedApps: false,
+        executableExists: { _ in true }
+    )
+    let profileDir = BrowserDOMBridgeService.managedProfileDirectoryURL(for: "claude_code::local_mac")
+    let launchArgs = BrowserDOMBridgeService.buildManagedLaunchArguments(port: 54321, userDataDirPath: profileDir.path)
+    check(
+        foundChrome?.bundleID == "com.google.chrome" &&
+        blockedChrome == nil &&
+        profileDir.path.contains("ShermanSt/ManagedBrowserProfile/") &&
+        launchArgs.contains("--remote-debugging-address=127.0.0.1") &&
+        launchArgs.contains("--remote-debugging-port=54321") &&
+        launchArgs.contains("--user-data-dir=\(profileDir.path)"),
+        "Polish Fix 6: BrowserDOMBridgeService enforces allowlist, strict 127.0.0.1 CDP binding & isolated profile directory"
     )
 }
 #endif

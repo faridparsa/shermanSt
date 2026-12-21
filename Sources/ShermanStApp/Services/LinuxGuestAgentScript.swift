@@ -53,6 +53,7 @@ try:
     import fcntl
 except ImportError:
     fcntl = None
+import fnmatch
 import glob
 import hashlib
 import json
@@ -68,6 +69,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -76,7 +78,7 @@ DEFAULT_CID = 2
 DEFAULT_PORT = 5050
 HEADER_BYTES = 4
 V2_SUBHEADER_BYTES = 5
-MAX_PAYLOAD_BYTES = 1_048_576
+MAX_PAYLOAD_BYTES = 8 * 1_048_576
 MAX_FILE_CHUNK_BYTES = 262_144
 MAX_V2_BODY_BYTES = V2_SUBHEADER_BYTES + MAX_PAYLOAD_BYTES
 MAX_CAPTURE_BYTES = 128 * 1024
@@ -1796,9 +1798,409 @@ class PinnedRootFS:
                 os.close(file_fd)
             os.close(parent_fd)
 
+    def read_file_chunk(self, rel_path: str, offset: int = 0, length: int = 1_048_576) -> dict:
+        if offset < 0 or length <= 0 or length > 4 * 1_048_576:
+            raise PinnedRootError("INVALID_ARGUMENT: Invalid offset/length for chunked file.read.")
+        comps = validate_relative_components(rel_path, allow_root_dot=False)
+        parent_fd = self._open_dir_chain(comps[:-1], create_missing=False)
+        leaf = comps[-1]
+        file_fd = -1
+        try:
+            try:
+                file_fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.EMLINK):
+                    raise PinnedRootError("SYMLINK_BLOCKED: Symbolic links cannot be read inside pinned root.")
+                if exc.errno == errno.ENOENT:
+                    raise PinnedRootError(f"PATH_NOT_FOUND: File '{rel_path}' not found inside pinned root.")
+                raise PinnedRootError(f"PATH_NOT_FOUND: Unable to open '{rel_path}': {exc}")
+            st = os.fstat(file_fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_dev != self.root_dev:
+                raise PinnedRootError("INVALID_ARGUMENT: Target is not a regular file.")
+            total_size = int(st.st_size)
+            if offset >= total_size:
+                return {
+                    "path": "/".join(comps),
+                    "size_bytes": 0,
+                    "total_size": total_size,
+                    "offset": offset,
+                    "eof": True,
+                    "content_base64": "",
+                }
+            to_read = min(length, total_size - offset)
+            os.lseek(file_fd, offset, os.SEEK_SET)
+            raw = bytearray()
+            while len(raw) < to_read:
+                chunk = os.read(file_fd, min(65536, to_read - len(raw)))
+                if not chunk:
+                    break
+                raw.extend(chunk)
+            data = bytes(raw)
+            return {
+                "path": "/".join(comps),
+                "size_bytes": len(data),
+                "total_size": total_size,
+                "offset": offset,
+                "eof": (offset + len(data)) >= total_size,
+                "content_base64": base64.b64encode(data).decode("ascii"),
+            }
+        finally:
+            if file_fd >= 0:
+                os.close(file_fd)
+            os.close(parent_fd)
+
+    def write_file_mode(self, rel_path: str, data: bytes, mode: str = "overwrite") -> dict:
+        if len(data) > 4 * 1_048_576:
+            raise PinnedRootError("PAYLOAD_TOO_LARGE: file.write exceeds 4 MiB limit.")
+        if mode == "overwrite":
+            res = self.write_file_atomic(rel_path, data)
+            res["total_size"] = len(data)
+            return res
+        comps = validate_relative_components(rel_path, allow_root_dot=False)
+        parent_fd = self._open_dir_chain(comps[:-1], create_missing=True)
+        leaf = comps[-1]
+        fd = -1
+        try:
+            try:
+                existing_st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+                if stat.S_ISLNK(existing_st.st_mode):
+                    raise PinnedRootError("SYMLINK_BLOCKED: Refused to write through a symbolic link.")
+                if mode == "create_exclusive":
+                    raise PinnedRootError(f"TARGET_ALREADY_EXISTS: '{rel_path}' already exists.")
+                if not stat.S_ISREG(existing_st.st_mode):
+                    raise PinnedRootError("INVALID_ARGUMENT: Target is not a regular file.")
+            except FileNotFoundError:
+                pass
+            if mode == "create_exclusive":
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+            elif mode == "append":
+                flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC
+            else:
+                raise PinnedRootError(f"INVALID_ARGUMENT: Unknown write mode '{mode}'.")
+            try:
+                fd = os.open(leaf, flags, 0o600, dir_fd=parent_fd)
+            except FileExistsError:
+                raise PinnedRootError(f"TARGET_ALREADY_EXISTS: '{rel_path}' already exists.")
+            mv = memoryview(data)
+            written = 0
+            while written < len(data):
+                n = os.write(fd, mv[written:])
+                if n <= 0:
+                    raise PinnedRootError("Short write staging file.")
+                written += n
+            os.fsync(fd)
+            st_after = os.fstat(fd)
+            total = int(st_after.st_size)
+            os.lseek(fd, 0, os.SEEK_SET)
+            h = hashlib.sha256()
+            while True:
+                blk = os.read(fd, 65536)
+                if not blk:
+                    break
+                h.update(blk)
+            return {"path": "/".join(comps), "bytes_written": len(data), "total_size": total, "sha256": h.hexdigest()}
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            os.close(parent_fd)
+
+    def stat_entry(self, rel_path: str, include_sha256: bool = False) -> dict:
+        comps = validate_relative_components(rel_path, allow_root_dot=True)
+        if not comps:
+            st = os.fstat(self.root_fd)
+            return {
+                "status": "ok", "path": ".", "exists": True, "kind": "directory",
+                "size_bytes": 0, "permissions_octal": f"{stat.S_IMODE(st.st_mode):04o}", "is_read_only_root": False
+            }
+        parent_fd = self._open_dir_chain(comps[:-1], create_missing=False)
+        leaf = comps[-1]
+        try:
+            try:
+                st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return {"status": "ok", "path": "/".join(comps), "exists": False, "kind": "missing", "size_bytes": 0, "is_read_only_root": False}
+            if stat.S_ISLNK(st.st_mode):
+                kind = "symlink"
+            elif stat.S_ISDIR(st.st_mode):
+                kind = "directory"
+            elif stat.S_ISREG(st.st_mode):
+                kind = "file"
+            else:
+                kind = "other"
+            out = {
+                "status": "ok",
+                "path": "/".join(comps),
+                "exists": True,
+                "kind": kind,
+                "size_bytes": int(st.st_size) if kind == "file" else 0,
+                "permissions_octal": f"{stat.S_IMODE(st.st_mode):04o}",
+                "is_read_only_root": False,
+            }
+            if include_sha256 and kind == "file" and st.st_size <= MAX_BRIDGE_BYTES:
+                ffd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
+                try:
+                    h = hashlib.sha256()
+                    while True:
+                        blk = os.read(ffd, 65536)
+                        if not blk:
+                            break
+                        h.update(blk)
+                    out["sha256"] = h.hexdigest()
+                finally:
+                    os.close(ffd)
+            return out
+        finally:
+            os.close(parent_fd)
+
+    def make_dir(self, rel_path: str, recursive: bool = True) -> dict:
+        comps = validate_relative_components(rel_path, allow_root_dot=False)
+        if recursive:
+            fd = self._open_dir_chain(comps, create_missing=True)
+            os.close(fd)
+            return {"status": "ok", "path": "/".join(comps), "recursive": True}
+        parent_fd = self._open_dir_chain(comps[:-1], create_missing=False)
+        leaf = comps[-1]
+        try:
+            try:
+                existing = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+                if stat.S_ISLNK(existing.st_mode):
+                    raise PinnedRootError("SYMLINK_BLOCKED: Refused symlink directory.")
+                if not stat.S_ISDIR(existing.st_mode):
+                    raise PinnedRootError("INVALID_ARGUMENT: Target exists and is not a directory.")
+                return {"status": "ok", "path": "/".join(comps), "recursive": False}
+            except FileNotFoundError:
+                os.mkdir(leaf, mode=0o755, dir_fd=parent_fd)
+                return {"status": "ok", "path": "/".join(comps), "recursive": False}
+        finally:
+            os.close(parent_fd)
+
+    def rename_entry(self, src_path: str, dst_path: str, overwrite: bool = False) -> dict:
+        src_comps = validate_relative_components(src_path, allow_root_dot=False)
+        dst_comps = validate_relative_components(dst_path, allow_root_dot=False)
+        src_parent = self._open_dir_chain(src_comps[:-1], create_missing=False)
+        dst_parent = self._open_dir_chain(dst_comps[:-1], create_missing=True)
+        try:
+            try:
+                src_st = os.stat(src_comps[-1], dir_fd=src_parent, follow_symlinks=False)
+            except FileNotFoundError:
+                raise PinnedRootError(f"PATH_NOT_FOUND: '{src_path}' not found.")
+            if stat.S_ISLNK(src_st.st_mode):
+                raise PinnedRootError("SYMLINK_BLOCKED: Cannot rename symlink.")
+            try:
+                dst_st = os.stat(dst_comps[-1], dir_fd=dst_parent, follow_symlinks=False)
+                if stat.S_ISLNK(dst_st.st_mode):
+                    raise PinnedRootError("SYMLINK_BLOCKED: Destination is a symlink.")
+                if not overwrite or stat.S_ISDIR(dst_st.st_mode):
+                    raise PinnedRootError(f"TARGET_ALREADY_EXISTS: '{dst_path}' already exists.")
+            except FileNotFoundError:
+                pass
+            os.replace(src_comps[-1], dst_comps[-1], src_dir_fd=src_parent, dst_dir_fd=dst_parent)
+            return {"status": "ok", "source_path": "/".join(src_comps), "destination_path": "/".join(dst_comps)}
+        finally:
+            os.close(src_parent)
+            os.close(dst_parent)
+
+    def copy_file(self, src_path: str, dst_path: str, overwrite: bool = False) -> dict:
+        res = self.read_file_chunk(src_path, offset=0, length=4 * 1_048_576)
+        if not res["eof"]:
+            raise PinnedRootError("PAYLOAD_TOO_LARGE: file.copy supports files up to 4 MiB.")
+        data = base64.b64decode(res["content_base64"])
+        wr = self.write_file_mode(dst_path, data, mode="overwrite" if overwrite else "create_exclusive")
+        return {
+            "status": "ok",
+            "source_path": src_path,
+            "destination_path": dst_path,
+            "bytes_copied": wr["bytes_written"],
+            "sha256": wr["sha256"],
+        }
+
+    def edit_file(self, rel_path: str, args: dict) -> dict:
+        res = self.read_file_chunk(rel_path, offset=0, length=4 * 1_048_576)
+        if not res["eof"]:
+            raise PinnedRootError("PAYLOAD_TOO_LARGE: Target file exceeds 4 MiB edit limit.")
+        raw = base64.b64decode(res["content_base64"])
+        sha_before = hashlib.sha256(raw).hexdigest()
+        expected = args.get("expected_sha256")
+        if expected and str(expected).strip().lower() != sha_before:
+            raise PinnedRootError(f"CONFLICT_SHA256_MISMATCH: Expected '{expected}', found '{sha_before}'.")
+        text = raw.decode("utf-8")
+        lines_before = len(text.split("\n")) if text else 0
+        if "old_text" in args and "new_text" in args:
+            old_t = args["old_text"]
+            new_t = args["new_text"]
+            replace_all = bool(args.get("replace_all", False))
+            cnt = text.count(old_t)
+            if cnt == 0:
+                raise PinnedRootError("MATCH_NOT_FOUND: old_text not found.")
+            if cnt > 1 and not replace_all:
+                raise PinnedRootError(f"AMBIGUOUS_MATCH: old_text matched {cnt} occurrences.")
+            updated = text.replace(old_t, new_t) if replace_all else text.replace(old_t, new_t, 1)
+            replacements = cnt if replace_all else 1
+        elif "start_line" in args and "end_line" in args and "replacement" in args:
+            lines = text.split("\n")
+            s_line = int(args["start_line"])
+            e_line = int(args["end_line"])
+            if s_line < 1 or e_line < s_line or e_line > len(lines):
+                raise PinnedRootError("INVALID_LINE_RANGE: Line range out of bounds.")
+            rep_lines = str(args["replacement"]).split("\n")
+            lines[s_line - 1:e_line] = rep_lines
+            updated = "\n".join(lines)
+            replacements = 1
+        else:
+            raise PinnedRootError("INVALID_ARGUMENT: Provide old_text/new_text or start_line/end_line/replacement.")
+        up_bytes = updated.encode("utf-8")
+        wr = self.write_file_atomic(rel_path, up_bytes)
+        lines_after = len(updated.split("\n")) if updated else 0
+        return {
+            "status": "ok",
+            "path": rel_path,
+            "replacements": replacements,
+            "lines_before": lines_before,
+            "lines_after": lines_after,
+            "sha256": wr["sha256"],
+            "diff_preview": f"modified {replacements} region(s)",
+        }
+
+    def search_entries(self, rel_path: str, pattern: str, max_results: int = 100, max_depth: int = 8) -> dict:
+        start_dir = self.resolve_existing_directory(rel_path)
+        comps = validate_relative_components(rel_path, allow_root_dot=True)
+        base_prefix = "/".join(comps)
+        matches = []
+        truncated = False
+        pat_lower = pattern.lower()
+        for dirpath, dirnames, filenames in os.walk(start_dir, followlinks=False):
+            rel_dir = os.path.relpath(dirpath, start_dir)
+            depth = 0 if rel_dir == "." else rel_dir.count(os.sep) + 1
+            dirnames[:] = sorted([d for d in dirnames if not d.startswith(".shermanst") and not os.path.islink(os.path.join(dirpath, d))])
+            if depth >= max_depth:
+                dirnames[:] = []
+            for name in sorted(dirnames) + sorted(filenames):
+                if name.startswith(".shermanst.tmp.") or name == ".DS_Store":
+                    continue
+                full = os.path.join(dirpath, name)
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                kind = "directory" if stat.S_ISDIR(st.st_mode) else ("file" if stat.S_ISREG(st.st_mode) else "other")
+                if kind not in ("file", "directory"):
+                    continue
+                sub_rel = name if rel_dir == "." else os.path.join(rel_dir, name).replace(os.sep, "/")
+                full_rel = sub_rel if not base_prefix else f"{base_prefix}/{sub_rel}"
+                target_match = full_rel if "/" in pat_lower else name
+                if fnmatch.fnmatch(target_match.lower(), pat_lower) or fnmatch.fnmatch(full_rel.lower(), pat_lower):
+                    if len(matches) >= max_results:
+                        truncated = True
+                        return {"status": "ok", "pattern": pattern, "match_count": len(matches), "matches": matches, "truncated": True}
+                    matches.append({"path": full_rel, "kind": kind, "size_bytes": int(st.st_size) if kind == "file" else 0})
+        return {"status": "ok", "pattern": pattern, "match_count": len(matches), "matches": matches, "truncated": truncated}
+
+    def grep_entries(self, rel_path: str, query: str, is_regex: bool = False, case_insensitive: bool = True, file_pattern: str = None, max_matches: int = 100) -> dict:
+        start_dir = self.resolve_existing_directory(rel_path)
+        comps = validate_relative_components(rel_path, allow_root_dot=True)
+        base_prefix = "/".join(comps)
+        flags = re.IGNORECASE if case_insensitive else 0
+        rx = re.compile(query, flags) if is_regex else None
+        q_cmp = query.lower() if case_insensitive else query
+        matches = []
+        skipped_sensitive = 0
+        truncated = False
+        sensitive_tokens = (".env", ".pem", ".key", ".p12", "secret", "password", "credential", "id_rsa", "id_ed25519")
+        for dirpath, dirnames, filenames in os.walk(start_dir, followlinks=False):
+            rel_dir = os.path.relpath(dirpath, start_dir)
+            dirnames[:] = sorted([d for d in dirnames if not d.startswith(".shermanst") and not os.path.islink(os.path.join(dirpath, d))])
+            for name in sorted(filenames):
+                if file_pattern and not fnmatch.fnmatch(name.lower(), file_pattern.lower()):
+                    continue
+                full = os.path.join(dirpath, name)
+                try:
+                    st = os.lstat(full)
+                    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_size > 2 * 1_048_576:
+                        continue
+                    with open(full, "rb") as fh:
+                        raw = fh.read()
+                except OSError:
+                    continue
+                if b"\x00" in raw[:8192]:
+                    continue
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                low_name = name.lower()
+                if any(tok in low_name for tok in sensitive_tokens) or "-----BEGIN PRIVATE KEY-----" in text or "-----BEGIN RSA PRIVATE KEY-----" in text:
+                    skipped_sensitive += 1
+                    continue
+                sub_rel = name if rel_dir == "." else os.path.join(rel_dir, name).replace(os.sep, "/")
+                full_rel = sub_rel if not base_prefix else f"{base_prefix}/{sub_rel}"
+                for idx, line in enumerate(text.split("\n"), start=1):
+                    if len(matches) >= max_matches:
+                        return {"status": "ok", "match_count": len(matches), "matches": matches, "skipped_sensitive_files": skipped_sensitive, "truncated": True}
+                    hit = bool(rx.search(line)) if rx else (q_cmp in (line.lower() if case_insensitive else line))
+                    if hit:
+                        preview = line[:400] + ("…" if len(line) > 400 else "")
+                        matches.append({"path": full_rel, "line_number": idx, "line_preview": preview})
+        return {"status": "ok", "match_count": len(matches), "matches": matches, "skipped_sensitive_files": skipped_sensitive, "truncated": truncated}
+
+    def pack_archive(self, target_path: str, exclude_patterns: list, max_total_bytes: int) -> dict:
+        src_dir = self.resolve_existing_directory(target_path)
+        tmp_rel = f".shermanst.tmp.pack.{os.getpid()}.{int(time.time())}.tar.gz"
+        tmp_abs = os.path.join(self.root_path, tmp_rel)
+        total_bytes = 0
+        file_count = 0
+        with tarfile.open(tmp_abs, "w:gz") as tf:
+            for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
+                dirnames[:] = sorted([d for d in dirnames if not os.path.islink(os.path.join(dirpath, d)) and not any(fnmatch.fnmatch(d, pat) for pat in exclude_patterns)])
+                for name in sorted(filenames):
+                    if any(fnmatch.fnmatch(name, pat) for pat in exclude_patterns):
+                        continue
+                    full = os.path.join(dirpath, name)
+                    st = os.lstat(full)
+                    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                        continue
+                    total_bytes += int(st.st_size)
+                    if total_bytes > max_total_bytes:
+                        try:
+                            os.unlink(tmp_abs)
+                        except OSError:
+                            pass
+                        raise PinnedRootError(f"PAYLOAD_TOO_LARGE: Directory exceeds max_total_bytes ({max_total_bytes}).")
+                    arcname = os.path.relpath(full, src_dir).replace(os.sep, "/")
+                    tf.add(full, arcname=arcname, recursive=False)
+                    file_count += 1
+        return {"archive_path": tmp_rel, "file_count": file_count, "total_bytes": total_bytes}
+
+    def extract_archive(self, archive_path: str, target_path: str) -> dict:
+        arch_comps = validate_relative_components(archive_path, allow_root_dot=False)
+        dst_comps = validate_relative_components(target_path, allow_root_dot=True)
+        arch_abs = os.path.join(self.root_path, *arch_comps)
+        prefix = "/".join(dst_comps)
+        count = 0
+        with tarfile.open(arch_abs, "r:gz") as tf:
+            for member in tf.getmembers():
+                if not member.isfile() or member.issym() or member.islnk():
+                    continue
+                name = member.name.lstrip("./")
+                if not name or name.startswith("/") or ".." in name.split("/"):
+                    raise PinnedRootError(f"PATH_TRAVERSAL_BLOCKED: Unsafe archive member '{member.name}'.")
+                fh = tf.extractfile(member)
+                if fh is None:
+                    continue
+                data = fh.read()
+                dest_rel = name if not prefix else f"{prefix}/{name}"
+                self.write_file_atomic(dest_rel, data)
+                count += 1
+        try:
+            self.move_to_trash(archive_path)
+        except Exception:
+            pass
+        return {"status": "ok", "extracted_files": count}
+
     def write_file_atomic(self, rel_path: str, data: bytes) -> dict:
         if len(data) > MAX_PAYLOAD_BYTES:
-            raise PinnedRootError("PAYLOAD_TOO_LARGE: file.write exceeds 1 MiB limit.")
+            raise PinnedRootError("PAYLOAD_TOO_LARGE: file.write exceeds limit.")
         comps = validate_relative_components(rel_path, allow_root_dot=False)
         parent_fd = self._open_dir_chain(comps[:-1], create_missing=True)
         leaf = comps[-1]
@@ -2269,7 +2671,7 @@ class FastX11Input:
             if not dpy:
                 return False
             btn = 3 if button == "right" else (2 if button == "middle" else 1)
-            reps = 2 if button == "double" else 1
+            reps = 3 if button == "triple" else (2 if button == "double" else 1)
             self._xtst.XTestFakeMotionEvent(dpy, -1, int(x), int(y), 0)
             for idx in range(reps):
                 self._xtst.XTestFakeButtonEvent(dpy, btn, 1, 0)
@@ -2279,29 +2681,62 @@ class FastX11Input:
                     time.sleep(0.045)
             return True
 
-    def drag(self, env: dict, sx: int, sy: int, ex: int, ey: int, button: str) -> bool:
+    def move(self, env: dict, x: int, y: int, dwell_ms: int = 0) -> bool:
+        with self._lock:
+            dpy = self._get_display(env)
+            if not dpy:
+                return False
+            self._xtst.XTestFakeMotionEvent(dpy, -1, int(x), int(y), 0)
+            self._x11.XFlush(dpy)
+        if dwell_ms > 0:
+            time.sleep(min(dwell_ms, 3000) / 1000.0)
+        return True
+
+    def mouse_transition(self, env: dict, x: int, y: int, button: str, is_down: bool) -> bool:
         with self._lock:
             dpy = self._get_display(env)
             if not dpy:
                 return False
             btn = 3 if button == "right" else (2 if button == "middle" else 1)
-            self._xtst.XTestFakeMotionEvent(dpy, -1, int(sx), int(sy), 0)
+            self._xtst.XTestFakeMotionEvent(dpy, -1, int(x), int(y), 0)
+            self._xtst.XTestFakeButtonEvent(dpy, btn, 1 if is_down else 0, 0)
+            self._x11.XFlush(dpy)
+            return True
+
+    def drag_points(self, env: dict, points: list, button: str) -> bool:
+        if len(points) < 2:
+            return False
+        with self._lock:
+            dpy = self._get_display(env)
+            if not dpy:
+                return False
+            btn = 3 if button == "right" else (2 if button == "middle" else 1)
+            sx, sy = int(round(float(points[0]["x"]))), int(round(float(points[0]["y"])))
+            self._xtst.XTestFakeMotionEvent(dpy, -1, sx, sy, 0)
             self._x11.XFlush(dpy)
             time.sleep(0.015)
             self._xtst.XTestFakeButtonEvent(dpy, btn, 1, 0)
             self._x11.XFlush(dpy)
-            time.sleep(0.03)
-            steps = 8
-            for step in range(1, steps + 1):
-                mx = int(round(sx + (ex - sx) * (step / steps)))
-                my = int(round(sy + (ey - sy) * (step / steps)))
-                self._xtst.XTestFakeMotionEvent(dpy, -1, mx, my, 0)
-                self._x11.XFlush(dpy)
-                time.sleep(0.012)
+            time.sleep(0.025)
+            for idx in range(len(points) - 1):
+                p0 = points[idx]
+                p1 = points[idx + 1]
+                x0, y0 = float(p0["x"]), float(p0["y"])
+                x1, y1 = float(p1["x"]), float(p1["y"])
+                substeps = 6 if len(points) == 2 else 3
+                for s in range(1, substeps + 1):
+                    mx = int(round(x0 + (x1 - x0) * (s / substeps)))
+                    my = int(round(y0 + (y1 - y0) * (s / substeps)))
+                    self._xtst.XTestFakeMotionEvent(dpy, -1, mx, my, 0)
+                    self._x11.XFlush(dpy)
+                    time.sleep(0.010)
             time.sleep(0.02)
             self._xtst.XTestFakeButtonEvent(dpy, btn, 0, 0)
             self._x11.XFlush(dpy)
             return True
+
+    def drag(self, env: dict, sx: int, sy: int, ex: int, ey: int, button: str) -> bool:
+        return self.drag_points(env, [{"x": sx, "y": sy}, {"x": ex, "y": ey}], button)
 
     def scroll(self, env: dict, x: int, y: int, dx: int, dy: int) -> bool:
         with self._lock:
@@ -3382,17 +3817,92 @@ class AgentSession:
         elif method == "file.read":
             try:
                 rel = str(args.get("path") or "")
-                res = self.pinned_fs.read_file(rel)
+                if "offset" in args or "length" in args:
+                    offset = int(args.get("offset") or 0)
+                    length = int(args.get("length") or 1_048_576)
+                    res = self.pinned_fs.read_file_chunk(rel, offset=offset, length=length)
+                else:
+                    res = self.pinned_fs.read_file(rel, max_bytes=4 * 1_048_576)
                 resp = make_result(req_id, ok=True, text=res["content_base64"], metadata=res)
             except PinnedRootError as exc:
                 resp = make_result(req_id, ok=False, error=str(exc))
         elif method == "file.write":
             try:
                 rel = str(args.get("path") or "")
-                content = args.get("content")
-                if not isinstance(content, str):
-                    raise PinnedRootError("file.write requires UTF-8 string content.")
-                res = self.pinned_fs.write_file_atomic(rel, content.encode("utf-8"))
+                mode = str(args.get("mode") or "overwrite")
+                if "content_base64" in args:
+                    raw = base64.b64decode(str(args.get("content_base64") or ""))
+                else:
+                    content = args.get("content")
+                    if not isinstance(content, str):
+                        raise PinnedRootError("file.write requires UTF-8 string content.")
+                    raw = content.encode("utf-8")
+                res = self.pinned_fs.write_file_mode(rel, raw, mode=mode)
+                resp = make_result(req_id, ok=True, text=json.dumps(res), metadata=res)
+            except PinnedRootError as exc:
+                resp = make_result(req_id, ok=False, error=str(exc))
+        elif method == "file.stat":
+            try:
+                rel = str(args.get("path") or ".")
+                inc = bool(args.get("include_sha256", False))
+                res = self.pinned_fs.stat_entry(rel, include_sha256=inc)
+                resp = make_result(req_id, ok=True, text=json.dumps(res), metadata=res)
+            except PinnedRootError as exc:
+                resp = make_result(req_id, ok=False, error=str(exc))
+        elif method == "file.mkdir":
+            try:
+                rel = str(args.get("path") or "")
+                rec = bool(args.get("recursive", True))
+                res = self.pinned_fs.make_dir(rel, recursive=rec)
+                resp = make_result(req_id, ok=True, text=json.dumps(res), metadata=res)
+            except PinnedRootError as exc:
+                resp = make_result(req_id, ok=False, error=str(exc))
+        elif method == "file.copy":
+            try:
+                res = self.pinned_fs.copy_file(str(args.get("source_path") or ""), str(args.get("destination_path") or ""), overwrite=bool(args.get("overwrite", False)))
+                resp = make_result(req_id, ok=True, text=json.dumps(res), metadata=res)
+            except PinnedRootError as exc:
+                resp = make_result(req_id, ok=False, error=str(exc))
+        elif method == "file.rename":
+            try:
+                res = self.pinned_fs.rename_entry(str(args.get("source_path") or ""), str(args.get("destination_path") or ""), overwrite=bool(args.get("overwrite", False)))
+                resp = make_result(req_id, ok=True, text=json.dumps(res), metadata=res)
+            except PinnedRootError as exc:
+                resp = make_result(req_id, ok=False, error=str(exc))
+        elif method == "file.edit":
+            try:
+                res = self.pinned_fs.edit_file(str(args.get("path") or ""), args)
+                resp = make_result(req_id, ok=True, text=json.dumps(res), metadata=res)
+            except PinnedRootError as exc:
+                resp = make_result(req_id, ok=False, error=str(exc))
+        elif method == "file.search":
+            try:
+                res = self.pinned_fs.search_entries(str(args.get("path") or "."), str(args.get("pattern") or "*"), max_results=int(args.get("max_results") or 100), max_depth=int(args.get("max_depth") or 8))
+                resp = make_result(req_id, ok=True, text=json.dumps(res), metadata=res)
+            except PinnedRootError as exc:
+                resp = make_result(req_id, ok=False, error=str(exc))
+        elif method == "file.grep":
+            try:
+                res = self.pinned_fs.grep_entries(
+                    str(args.get("path") or "."),
+                    str(args.get("query") or ""),
+                    is_regex=bool(args.get("is_regex", False)),
+                    case_insensitive=bool(args.get("case_insensitive", True)),
+                    file_pattern=args.get("file_pattern"),
+                    max_matches=int(args.get("max_matches") or 100),
+                )
+                resp = make_result(req_id, ok=True, text=json.dumps(res), metadata=res)
+            except PinnedRootError as exc:
+                resp = make_result(req_id, ok=False, error=str(exc))
+        elif method == "bridge.pack_archive":
+            try:
+                res = self.pinned_fs.pack_archive(str(args.get("target_path") or "."), list(args.get("exclude_patterns") or []), int(args.get("max_total_bytes") or MAX_BRIDGE_BYTES))
+                resp = make_result(req_id, ok=True, text=res["archive_path"], metadata=res)
+            except PinnedRootError as exc:
+                resp = make_result(req_id, ok=False, error=str(exc))
+        elif method == "bridge.extract_archive":
+            try:
+                res = self.pinned_fs.extract_archive(str(args.get("archive_path") or ""), str(args.get("target_path") or "."))
                 resp = make_result(req_id, ok=True, text=json.dumps(res), metadata=res)
             except PinnedRootError as exc:
                 resp = make_result(req_id, ok=False, error=str(exc))
@@ -3441,10 +3951,20 @@ class AgentSession:
             else:
                 meta = inspect_x11_target(ctx["env"], args.get("x"), args.get("y"))
                 resp = make_result(req_id, ok=True, text=meta.get("target_app") or "", metadata=meta)
-        elif method in ("gui.click", "gui.drag", "gui.type", "gui.hotkey", "gui.scroll"):
+        elif method in ("gui.click", "gui.drag", "gui.type", "gui.hotkey", "gui.scroll", "gui.move", "gui.mouse_down", "gui.mouse_up", "gui.key_down", "gui.key_up", "gui.cursor"):
             resp = handle_gui_action(req_id, method, args, self.current_display_context())
         elif method == "app.open":
             resp = handle_app_open(req_id, args, self.current_display_context())
+        elif method == "app.list":
+            resp = handle_app_list(req_id, args, self.current_display_context())
+        elif method == "app.quit":
+            resp = handle_app_quit(req_id, args, self.current_display_context())
+        elif method in ("window.list", "window.focus", "window.move", "window.resize", "window.minimize"):
+            resp = handle_window_method(req_id, method, args, self.current_display_context())
+        elif method in ("gui.inspect", "gui.click_element", "gui.type_element"):
+            resp = handle_atspi_method(req_id, method, args, self.current_display_context())
+        elif method == "windows.registry_read":
+            resp = make_result(req_id, ok=False, error="UNSUPPORTED_ON_TARGET: windows.registry_read is only supported on Windows targets.")
         elif method == "gui.install_tools":
             resp = self._handle_gui_install_tools(req_id, args)
         else:
@@ -4315,6 +4835,432 @@ def handle_screen_capture(req_id: str, args: dict, ctx=None, streamer=None) -> d
         )
 
 
+_ATSPI_SNAPSHOTS = {}
+_ATSPI_SNAPSHOT_LOCK = threading.Lock()
+
+
+def redact_atspi_value_if_sensitive(role_name: str, raw_value):
+    lower_role = str(role_name or "").lower()
+    if "password" in lower_role or "secret" in lower_role:
+        return "<redacted>"
+    return raw_value
+
+
+def filter_atspi_element_record(elem_id: str, role_name: str, name: str, value, bounds: dict, actions: list, enabled: bool) -> dict:
+    lower_role = str(role_name or "").lower()
+    is_pwd = ("password" in lower_role)
+    safe_name = "<redacted>" if is_pwd else (name or "")
+    safe_val = redact_atspi_value_if_sensitive(role_name, value)
+    rec = {
+        "element_id": elem_id,
+        "role": str(role_name or "unknown"),
+        "title": safe_name,
+        "label": safe_name,
+        "enabled": bool(enabled),
+        "actions": list(actions or []),
+    }
+    if safe_val is not None:
+        rec["value"] = safe_val
+    if bounds:
+        rec["bounds"] = bounds
+    return rec
+
+
+def parse_wmctrl_line(line: str):
+    # Format: <win_id> <desktop> <pid> <x> <y> <w> <h> <host> <title...>
+    parts = line.strip().split(None, 8)
+    if len(parts) < 9:
+        return None
+    try:
+        win_hex, _desktop, pid_s, xs, ys, ws, hs, _host, title = parts
+        wid = int(win_hex, 16) if win_hex.startswith("0x") else int(win_hex)
+        return {
+            "window_id": wid,
+            "pid": int(pid_s),
+            "bounds": {"x": int(xs), "y": int(ys), "width": int(ws), "height": int(hs)},
+            "title": title,
+        }
+    except Exception:
+        return None
+
+
+def _list_x11_windows(env: dict, app_bundle_id=None, include_minimized=False) -> list:
+    search_path = env.get("PATH") or DEFAULT_PATH
+    wmctrl = shutil.which("wmctrl", path=search_path)
+    windows = []
+    if wmctrl:
+        proc = subprocess.run([wmctrl, "-l", "-G", "-p"], env=env, capture_output=True, text=True, timeout=4)
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                parsed = parse_wmctrl_line(line)
+                if not parsed:
+                    continue
+                pid = parsed["pid"]
+                proc_name = ""
+                try:
+                    with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="replace") as fh:
+                        proc_name = fh.read().strip()
+                except OSError:
+                    pass
+                if app_bundle_id and app_bundle_id.lower() not in (proc_name.lower(), parsed["title"].lower()):
+                    continue
+                parsed["app_name"] = proc_name or parsed["title"] or f"pid.{pid}"
+                parsed["app_bundle_id"] = proc_name or (f"pid.{pid}" if pid > 0 else "")
+                windows.append(parsed)
+            return windows
+
+    xdotool = shutil.which("xdotool", path=search_path)
+    if xdotool:
+        proc = subprocess.run([xdotool, "search", "--onlyvisible", "--name", ""], env=env, capture_output=True, text=True, timeout=4)
+        if proc.returncode == 0:
+            for raw_wid in proc.stdout.splitlines()[:80]:
+                raw_wid = raw_wid.strip()
+                if not raw_wid:
+                    continue
+                try:
+                    wid = int(raw_wid)
+                except ValueError:
+                    continue
+                name_p = subprocess.run([xdotool, "getwindowname", str(wid)], env=env, capture_output=True, text=True, timeout=2)
+                pid_p = subprocess.run([xdotool, "getwindowpid", str(wid)], env=env, capture_output=True, text=True, timeout=2)
+                geom_p = subprocess.run([xdotool, "getwindowgeometry", "--shell", str(wid)], env=env, capture_output=True, text=True, timeout=2)
+                title = name_p.stdout.strip()
+                pid = int(pid_p.stdout.strip()) if pid_p.stdout.strip().isdigit() else 0
+                proc_name = ""
+                if pid > 0:
+                    try:
+                        with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="replace") as fh:
+                            proc_name = fh.read().strip()
+                    except OSError:
+                        pass
+                if app_bundle_id and app_bundle_id.lower() not in (proc_name.lower(), title.lower()):
+                    continue
+                gx = gy = gw = gh = 0
+                for gline in geom_p.stdout.splitlines():
+                    if gline.startswith("X="): gx = int(gline.split("=", 1)[1])
+                    elif gline.startswith("Y="): gy = int(gline.split("=", 1)[1])
+                    elif gline.startswith("WIDTH="): gw = int(gline.split("=", 1)[1])
+                    elif gline.startswith("HEIGHT="): gh = int(gline.split("=", 1)[1])
+                windows.append({
+                    "window_id": wid,
+                    "pid": pid,
+                    "title": title,
+                    "app_name": proc_name or title or f"pid.{pid}",
+                    "app_bundle_id": proc_name or (f"pid.{pid}" if pid > 0 else ""),
+                    "bounds": {"x": gx, "y": gy, "width": gw, "height": gh},
+                })
+    return windows
+
+
+def filter_clean_app_entries(raw_apps: list) -> list:
+    cleaned = []
+    seen = set()
+    for item in raw_apps:
+        pid = int(item.get("pid") or 0)
+        name = str(item.get("name") or "").strip()
+        bid = str(item.get("bundle_identifier") or name).strip()
+        if pid <= 0:
+            continue
+        if not name or name.lower() == "unknown":
+            continue
+        if not bid or bid.lower() == "unknown":
+            bid = name
+        key = (name.lower(), pid)
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append({
+            "bundle_identifier": bid,
+            "name": name,
+            "pid": pid,
+            "is_active": bool(item.get("is_active", False)),
+        })
+    return cleaned
+
+
+def handle_app_list(req_id: str, args: dict, ctx: dict) -> dict:
+    env = ctx.get("env") or os.environ
+    windows = _list_x11_windows(env, app_bundle_id=None, include_minimized=True)
+    raw_apps = []
+    for w in windows:
+        raw_apps.append({
+            "bundle_identifier": w.get("app_bundle_id") or "",
+            "name": w.get("app_name") or "",
+            "pid": w.get("pid") or 0,
+            "is_active": False,
+        })
+    apps = filter_clean_app_entries(raw_apps)
+    if not apps:
+        ps_apps = []
+        proc = subprocess.run(["ps", "-eo", "pid=,comm="], capture_output=True, text=True, timeout=3)
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) == 2 and parts[0].isdigit():
+                    pid = int(parts[0])
+                    name = parts[1].strip()
+                    if pid <= 2 or name in ("systemd", "kthreadd", "sshd", "python3"):
+                        continue
+                    ps_apps.append({"bundle_identifier": name, "name": name, "pid": pid, "is_active": False})
+                if len(ps_apps) >= 60:
+                    break
+        apps = filter_clean_app_entries(ps_apps)
+    return make_result(req_id, ok=True, text=f"Listed {len(apps)} app(s).", metadata={"app_count": len(apps), "applications": apps})
+
+
+def handle_app_quit(req_id: str, args: dict, ctx: dict) -> dict:
+    target = str(args.get("bundle_identifier") or "").strip()
+    force = bool(args.get("force", False))
+    if not target:
+        return make_result(req_id, ok=False, error="app.quit requires bundle_identifier.")
+    if target.lower() in ("sshd", "systemd", "init", "python3", "shermanst-guest-agent"):
+        return make_result(req_id, ok=False, error=f"SECURITY_BLOCK: Refusing to terminate critical process '{target}'.")
+    env = ctx.get("env") or os.environ
+    windows = _list_x11_windows(env, app_bundle_id=target, include_minimized=True)
+    pids = sorted({w["pid"] for w in windows if (w.get("pid") or 0) > 1 and w["pid"] != os.getpid()})
+    if not pids:
+        proc = subprocess.run(["pgrep", "-f", target], capture_output=True, text=True, timeout=3)
+        for line in proc.stdout.splitlines():
+            if line.strip().isdigit():
+                p = int(line.strip())
+                if p > 1 and p != os.getpid():
+                    pids.append(p)
+    if not pids:
+        return make_result(req_id, ok=False, error=f"No running process matched '{target}'.")
+    sig = signal.SIGKILL if force else signal.SIGTERM
+    killed = 0
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+            killed += 1
+        except OSError:
+            pass
+    return make_result(req_id, ok=(killed > 0), text=f"Sent {'SIGKILL' if force else 'SIGTERM'} to {killed} process(es) matching '{target}'.", metadata={"action": "app.quit", "bundle_identifier": target, "force": force, "terminated_pids": killed})
+
+
+def handle_window_method(req_id: str, method: str, args: dict, ctx: dict) -> dict:
+    ctx, gate_err = attempt_dpms_wake_if_needed(ctx)
+    if gate_err:
+        return make_result(req_id, ok=False, error=gate_err)
+    env = ctx["env"]
+    search_path = env.get("PATH") or DEFAULT_PATH
+
+    if method == "window.list":
+        wins = _list_x11_windows(env, app_bundle_id=args.get("app_bundle_id"), include_minimized=bool(args.get("include_minimized", False)))
+        return make_result(req_id, ok=True, text=f"Listed {len(wins)} window(s).", metadata={"window_count": len(wins), "windows": wins})
+
+    win_id = args.get("window_id")
+    app_filter = args.get("app_bundle_id")
+    title_filter = args.get("title_contains")
+    wins = _list_x11_windows(env, app_bundle_id=app_filter, include_minimized=True)
+    target_win = None
+    for w in wins:
+        if win_id is not None and w["window_id"] == int(win_id):
+            target_win = w
+            break
+        if title_filter and title_filter.lower() in (w.get("title") or "").lower():
+            target_win = w
+            break
+        if app_filter and target_win is None:
+            target_win = w
+    if target_win is None:
+        return make_result(req_id, ok=False, error="WINDOW_NOT_FOUND: No matching window found.")
+
+    wid_str = str(target_win["window_id"])
+    xdotool = shutil.which("xdotool", path=search_path)
+    wmctrl = shutil.which("wmctrl", path=search_path)
+
+    if method == "window.focus":
+        if wmctrl:
+            r = subprocess.run([wmctrl, "-i", "-a", hex(target_win["window_id"])], env=env, capture_output=True, text=True, timeout=4)
+            if r.returncode == 0:
+                return make_result(req_id, ok=True, text=f"Focused window {wid_str}.", metadata={"window": target_win})
+        if xdotool:
+            r = subprocess.run([xdotool, "windowactivate", "--sync", wid_str], env=env, capture_output=True, text=True, timeout=4)
+            if r.returncode == 0:
+                return make_result(req_id, ok=True, text=f"Focused window {wid_str}.", metadata={"window": target_win})
+        return make_result(req_id, ok=False, error="Neither wmctrl nor xdotool succeeded for window.focus.")
+
+    if method == "window.move":
+        x = int(round(float(args.get("x") or 0)))
+        y = int(round(float(args.get("y") or 0)))
+        if wmctrl:
+            r = subprocess.run([wmctrl, "-i", "-r", hex(target_win["window_id"]), "-e", f"0,{x},{y},-1,-1"], env=env, capture_output=True, text=True, timeout=4)
+            if r.returncode == 0:
+                return make_result(req_id, ok=True, text=f"Moved window {wid_str} to ({x}, {y}).", metadata={"window_id": target_win["window_id"], "x": x, "y": y})
+        if xdotool:
+            r = subprocess.run([xdotool, "windowmove", wid_str, str(x), str(y)], env=env, capture_output=True, text=True, timeout=4)
+            if r.returncode == 0:
+                return make_result(req_id, ok=True, text=f"Moved window {wid_str} to ({x}, {y}).", metadata={"window_id": target_win["window_id"], "x": x, "y": y})
+        return make_result(req_id, ok=False, error="Unable to move window (wmctrl/xdotool unavailable).")
+
+    if method == "window.resize":
+        w_val = int(round(float(args.get("width") or 800)))
+        h_val = int(round(float(args.get("height") or 600)))
+        if xdotool:
+            r = subprocess.run([xdotool, "windowsize", wid_str, str(w_val), str(h_val)], env=env, capture_output=True, text=True, timeout=4)
+            if r.returncode == 0:
+                return make_result(req_id, ok=True, text=f"Resized window {wid_str} to {w_val}x{h_val}.", metadata={"window_id": target_win["window_id"], "width": w_val, "height": h_val})
+        if wmctrl:
+            r = subprocess.run([wmctrl, "-i", "-r", hex(target_win["window_id"]), "-e", f"0,-1,-1,{w_val},{h_val}"], env=env, capture_output=True, text=True, timeout=4)
+            if r.returncode == 0:
+                return make_result(req_id, ok=True, text=f"Resized window {wid_str} to {w_val}x{h_val}.", metadata={"window_id": target_win["window_id"], "width": w_val, "height": h_val})
+        return make_result(req_id, ok=False, error="Unable to resize window (xdotool/wmctrl unavailable).")
+
+    if method == "window.minimize":
+        if xdotool:
+            r = subprocess.run([xdotool, "windowminimize", wid_str], env=env, capture_output=True, text=True, timeout=4)
+            if r.returncode == 0:
+                return make_result(req_id, ok=True, text=f"Minimized window {wid_str}.", metadata={"window_id": target_win["window_id"]})
+        if wmctrl:
+            r = subprocess.run([wmctrl, "-i", "-r", hex(target_win["window_id"]), "-b", "add,hidden"], env=env, capture_output=True, text=True, timeout=4)
+            if r.returncode == 0:
+                return make_result(req_id, ok=True, text=f"Minimized window {wid_str}.", metadata={"window_id": target_win["window_id"]})
+        return make_result(req_id, ok=False, error="Unable to minimize window.")
+
+    return make_result(req_id, ok=False, error=f"Unsupported window method: {method}")
+
+
+def handle_atspi_method(req_id: str, method: str, args: dict, ctx: dict) -> dict:
+    try:
+        import pyatspi  # type: ignore
+    except Exception:
+        return make_result(
+            req_id,
+            ok=False,
+            error="ATSPI_UNAVAILABLE: AT-SPI2 Python bindings (python3-pyatspi) are not installed on this Linux target. Use screen.capture + gui.click/gui.type or install python3-pyatspi."
+        )
+
+    env = ctx.get("env") or os.environ
+    for k, v in env.items():
+        if k in ("DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XAUTHORITY", "WAYLAND_DISPLAY") and v:
+            os.environ[k] = v
+
+    if method == "gui.inspect":
+        max_depth = int(args.get("max_depth") or 5)
+        max_elements = int(args.get("max_elements") or 120)
+        interactive_only = bool(args.get("interactive_only", True))
+        app_filter = (args.get("app_bundle_id") or "").lower().strip()
+        snap_id = f"atspi-{uuid.uuid4().hex[:10]}"
+        elements = []
+        cached_nodes = {}
+        try:
+            desktop = pyatspi.Registry.getDesktop(0)
+            def walk(node, depth):
+                if len(elements) >= max_elements or depth > max_depth or node is None:
+                    return
+                try:
+                    role_name = node.getRoleName() or "unknown"
+                    name = node.name or ""
+                    state = node.getState()
+                    enabled = state.contains(pyatspi.STATE_ENABLED)
+                    val = None
+                    if role_name.lower() in ("text", "entry", "password text"):
+                        try:
+                            ti = node.queryText()
+                            val = ti.getText(0, min(ti.characterCount, 256))
+                        except Exception:
+                            pass
+                    actions = []
+                    try:
+                        ai = node.queryAction()
+                        actions = [ai.getName(i) for i in range(ai.nActions)]
+                    except Exception:
+                        pass
+                    bounds = {}
+                    try:
+                        comp = node.queryComponent()
+                        ext = comp.getExtents(pyatspi.DESKTOP_COORDS)
+                        bounds = {"x": ext.x, "y": ext.y, "width": ext.width, "height": ext.height}
+                    except Exception:
+                        pass
+                    is_interactive = bool(actions) or role_name.lower() in ("push button", "text", "entry", "password text", "check box", "radio button", "combo box", "menu item", "link")
+                    if not interactive_only or is_interactive:
+                        eid = f"el-{len(elements) + 1}"
+                        rec = filter_atspi_element_record(eid, role_name, name, val, bounds, actions, enabled)
+                        elements.append(rec)
+                        cached_nodes[eid] = (node, rec)
+                except Exception:
+                    pass
+                try:
+                    for i in range(node.childCount):
+                        walk(node.getChildAtIndex(i), depth + 1)
+                except Exception:
+                    pass
+
+            for app in desktop:
+                if app_filter and app_filter not in (app.name or "").lower():
+                    continue
+                walk(app, 0)
+                if len(elements) >= max_elements:
+                    break
+        except Exception as exc:
+            return make_result(req_id, ok=False, error=f"AT-SPI inspection failed: {exc}")
+
+        with _ATSPI_SNAPSHOT_LOCK:
+            _ATSPI_SNAPSHOTS.clear()
+            _ATSPI_SNAPSHOTS[snap_id] = cached_nodes
+
+        return make_result(req_id, ok=True, text=f"Inspected {len(elements)} AT-SPI element(s) ({snap_id}).", metadata={"snapshot_id": snap_id, "element_count": len(elements), "elements": elements})
+
+    # gui.click_element / gui.type_element
+    snap_id = args.get("snapshot_id")
+    elem_id = args.get("element_id")
+    selector = args.get("selector") or {}
+    target_tuple = None
+    with _ATSPI_SNAPSHOT_LOCK:
+        snap_map = _ATSPI_SNAPSHOTS.get(snap_id) if snap_id else (next(iter(_ATSPI_SNAPSHOTS.values()), None))
+        if snap_map:
+            if elem_id and elem_id in snap_map:
+                target_tuple = snap_map[elem_id]
+            elif selector:
+                idx_wanted = int(selector.get("index") or 0)
+                matches = []
+                for tup in snap_map.values():
+                    rec = tup[1]
+                    if selector.get("role") and selector["role"].lower() not in rec["role"].lower():
+                        continue
+                    if selector.get("title_contains") and selector["title_contains"].lower() not in rec["title"].lower():
+                        continue
+                    if selector.get("label_contains") and selector["label_contains"].lower() not in rec["label"].lower():
+                        continue
+                    matches.append(tup)
+                if 0 <= idx_wanted < len(matches):
+                    target_tuple = matches[idx_wanted]
+
+    if target_tuple is None:
+        return make_result(req_id, ok=False, error="ELEMENT_NOT_FOUND: Run gui.inspect first or provide a matching selector.")
+
+    node, rec = target_tuple
+    if method == "gui.click_element":
+        did = False
+        try:
+            ai = node.queryAction()
+            if ai.nActions > 0:
+                did = bool(ai.doAction(0))
+        except Exception:
+            pass
+        if not did and rec.get("bounds"):
+            b = rec["bounds"]
+            cx = b["x"] + b["width"] / 2.0
+            cy = b["y"] + b["height"] / 2.0
+            return handle_gui_action(req_id, "gui.click", {"x": cx, "y": cy, "button": args.get("button") or "left"}, ctx)
+        return make_result(req_id, ok=did, text=f"Activated element {rec['element_id']}." if did else None, error=None if did else "AT-SPI doAction failed.")
+
+    if method == "gui.type_element":
+        text = args.get("text") or ""
+        try:
+            node.queryComponent().grabFocus()
+        except Exception:
+            pass
+        if rec.get("bounds"):
+            b = rec["bounds"]
+            handle_gui_action(req_id, "gui.click", {"x": b["x"] + b["width"] / 2.0, "y": b["y"] + b["height"] / 2.0, "button": "left"}, ctx)
+        return handle_gui_action(req_id, "gui.type", {"text": text, "press_enter": bool(args.get("press_enter", False))}, ctx)
+
+    return make_result(req_id, ok=False, error=f"Unsupported AT-SPI method: {method}")
+
+
 def handle_gui_action(req_id: str, method: str, args: dict, ctx=None) -> dict:
     ctx = ctx or resolve_display_context("existing")
     ctx, gate_err = attempt_dpms_wake_if_needed(ctx)
@@ -4403,12 +5349,31 @@ def handle_gui_action(req_id: str, method: str, args: dict, ctx=None) -> dict:
             if FAST_X11_INPUT.click(env, ix, iy, button):
                 return make_result(req_id, ok=True, text=f"Clicked ({ix}, {iy}) [{button}] via XTest.", metadata={"logical_width": logical_w, "logical_height": logical_h})
     elif method == "gui.drag":
-        sx, sy, ex, ey = args.get("start_x"), args.get("start_y"), args.get("end_x"), args.get("end_y")
-        if None not in (sx, sy, ex, ey):
+        button = str(args.get("button") or "left").lower()
+        pts = args.get("points")
+        if isinstance(pts, list) and len(pts) >= 2:
+            if FAST_X11_INPUT.drag_points(env, pts, button):
+                return make_result(req_id, ok=True, text=f"Dragged across {len(pts)} points [{button}] via XTest.", metadata={"logical_width": logical_w, "logical_height": logical_h})
+        else:
+            sx, sy, ex, ey = args.get("start_x"), args.get("start_y"), args.get("end_x"), args.get("end_y")
+            if None not in (sx, sy, ex, ey):
+                isx, isy, iex, iey = int(round(float(sx))), int(round(float(sy))), int(round(float(ex))), int(round(float(ey)))
+                if FAST_X11_INPUT.drag(env, isx, isy, iex, iey, button):
+                    return make_result(req_id, ok=True, text=f"Dragged ({isx}, {isy}) -> ({iex}, {iey}) [{button}] via XTest.", metadata={"logical_width": logical_w, "logical_height": logical_h})
+    elif method == "gui.move":
+        x, y = args.get("x"), args.get("y")
+        if x is not None and y is not None:
+            ix, iy = int(round(float(x))), int(round(float(y)))
+            dwell = int(args.get("dwell_ms") or 0)
+            if FAST_X11_INPUT.move(env, ix, iy, dwell):
+                return make_result(req_id, ok=True, text=f"Moved cursor to ({ix}, {iy}) via XTest.", metadata={"logical_width": logical_w, "logical_height": logical_h})
+    elif method in ("gui.mouse_down", "gui.mouse_up"):
+        x, y = args.get("x"), args.get("y")
+        if x is not None and y is not None:
             button = str(args.get("button") or "left").lower()
-            isx, isy, iex, iey = int(round(float(sx))), int(round(float(sy))), int(round(float(ex))), int(round(float(ey)))
-            if FAST_X11_INPUT.drag(env, isx, isy, iex, iey, button):
-                return make_result(req_id, ok=True, text=f"Dragged ({isx}, {isy}) -> ({iex}, {iey}) [{button}] via XTest.", metadata={"logical_width": logical_w, "logical_height": logical_h})
+            ix, iy = int(round(float(x))), int(round(float(y)))
+            if FAST_X11_INPUT.mouse_transition(env, ix, iy, button, method == "gui.mouse_down"):
+                return make_result(req_id, ok=True, text=f"{method} at ({ix}, {iy}) [{button}] via XTest.", metadata={"logical_width": logical_w, "logical_height": logical_h})
     elif method == "gui.scroll":
         x, y = args.get("x"), args.get("y")
         if x is not None and y is not None:
@@ -4453,14 +5418,43 @@ def handle_gui_action(req_id: str, method: str, args: dict, ctx=None) -> dict:
         ix, iy = int(round(float(x))), int(round(float(y)))
         if button == "right":
             cmd = [xdotool, "mousemove", "--sync", str(ix), str(iy), "click", "3"]
+        elif button == "middle":
+            cmd = [xdotool, "mousemove", "--sync", str(ix), str(iy), "click", "2"]
         elif button == "double":
             cmd = [xdotool, "mousemove", "--sync", str(ix), str(iy), "click", "--repeat", "2", "--delay", "60", "1"]
+        elif button == "triple":
+            cmd = [xdotool, "mousemove", "--sync", str(ix), str(iy), "click", "--repeat", "3", "--delay", "55", "1"]
         else:
             cmd = [xdotool, "mousemove", "--sync", str(ix), str(iy), "click", "1"]
         proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=5)
         if proc.returncode != 0:
             return make_result(req_id, ok=False, error=proc.stderr.strip() or "xdotool click failed.")
         return make_result(req_id, ok=True, text=f"Clicked ({ix}, {iy}) [{button}].", metadata={"logical_width": logical_w, "logical_height": logical_h})
+
+    if method == "gui.move":
+        x, y = args.get("x"), args.get("y")
+        if x is None or y is None:
+            return make_result(req_id, ok=False, error="gui.move requires numeric x and y.")
+        ix, iy = int(round(float(x))), int(round(float(y)))
+        proc = subprocess.run([xdotool, "mousemove", "--sync", str(ix), str(iy)], env=env, capture_output=True, text=True, timeout=5)
+        if proc.returncode != 0:
+            return make_result(req_id, ok=False, error=proc.stderr.strip() or "xdotool move failed.")
+        dwell = int(args.get("dwell_ms") or 0)
+        if dwell > 0:
+            time.sleep(min(dwell, 3000) / 1000.0)
+        return make_result(req_id, ok=True, text=f"Moved pointer to ({ix}, {iy}).", metadata={"logical_width": logical_w, "logical_height": logical_h})
+
+    if method == "gui.cursor":
+        proc = subprocess.run([xdotool, "getmouselocation", "--shell"], env=env, capture_output=True, text=True, timeout=4)
+        if proc.returncode != 0:
+            return make_result(req_id, ok=False, error=proc.stderr.strip() or "xdotool getmouselocation failed.")
+        cx, cy = 0, 0
+        for line in proc.stdout.splitlines():
+            if line.startswith("X="):
+                cx = int(line.split("=", 1)[1])
+            elif line.startswith("Y="):
+                cy = int(line.split("=", 1)[1])
+        return make_result(req_id, ok=True, text=f"Cursor at ({cx}, {cy})", metadata={"x": cx, "y": cy})
 
     if method == "gui.drag":
         sx, sy = args.get("start_x"), args.get("start_y")
@@ -5101,7 +6095,33 @@ def run_self_test() -> int:
             c2.close()
             c1.close()
 
-            print("PASS: shermanst-guest-agent.py self-test succeeded (17 checks).")
+            # 18. Phase 7 Linux AT-SPI redaction, wmctrl parsing & Windows registry guardrail
+            red = filter_atspi_element_record(
+                "el-1",
+                "password text",
+                "super-secret",
+                "my-password",
+                {"x": 10, "y": 20, "width": 100, "height": 24},
+                ["activate"],
+                True,
+            )
+            assert red["title"] == "<redacted>" and red["value"] == "<redacted>", "AT-SPI password fields must be redacted"
+            w_parsed = parse_wmctrl_line("0x02a00003  0 4242   100  200  800  600  linuxhost Mozilla Firefox")
+            assert w_parsed is not None and w_parsed["window_id"] == 0x02a00003 and w_parsed["pid"] == 4242 and w_parsed["title"] == "Mozilla Firefox"
+            reg_res = rpc_roundtrip("t-reg-linux", "windows.registry_read", {"hive": "HKLM", "subkey": "SOFTWARE"})
+            assert reg_res["ok"] is False and "UNSUPPORTED_ON_TARGET" in (reg_res.get("errorMessage") or "")
+
+            # 19. Post-live-test polish: clean app.list filtering (exclude pid<=0 & 'unknown', deduplicate)
+            cleaned_apps = filter_clean_app_entries([
+                {"pid": 0, "name": "unknown", "bundle_identifier": "unknown"},
+                {"pid": -1, "name": "phantom", "bundle_identifier": "phantom"},
+                {"pid": 100, "name": "", "bundle_identifier": "empty"},
+                {"pid": 200, "name": "firefox", "bundle_identifier": "firefox"},
+                {"pid": 200, "name": "firefox", "bundle_identifier": "firefox"},
+            ])
+            assert len(cleaned_apps) == 1 and cleaned_apps[0]["pid"] == 200 and cleaned_apps[0]["name"] == "firefox"
+
+            print("PASS: shermanst-guest-agent.py self-test succeeded (19 checks).")
             return 0
         finally:
             try:

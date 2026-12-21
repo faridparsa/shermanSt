@@ -5,7 +5,7 @@ import Foundation
 import ScreenCaptureKit
 import ShermanStCore
 
-struct ScreenCaptureOutput: Sendable {
+struct ScreenCaptureOutput: @unchecked Sendable {
     let base64Data: String
     let mimeType: String
     let displayID: UInt32
@@ -15,6 +15,8 @@ struct ScreenCaptureOutput: Sendable {
     let imageWidth: Int
     let imageHeight: Int
     let redactedWindowCount: Int
+    let regionRect: CGRect?
+    let cgImage: CGImage?
 }
 
 struct WindowInspectionResult: Sendable {
@@ -250,7 +252,11 @@ enum DarwinScreenAndGUIDriver {
         format: String,
         sensitivePolicy: SupervisedGUISensitiveAppPolicy,
         allowedBundleIdentifiers: [String] = [],
-        redactNonAllowlistedApps: Bool = false
+        redactNonAllowlistedApps: Bool = false,
+        region: ScreenRegion? = nil,
+        zoom: Double? = nil,
+        gridOverlay: Bool = false,
+        includeCGImage: Bool = false
     ) async -> Result<ScreenCaptureOutput, NSError> {
         guard hasScreenRecordingPermission else {
             return .failure(NSError(
@@ -310,17 +316,43 @@ enum DarwinScreenAndGUIDriver {
             let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
             let logicalWidth = max(1, display.width)
             let logicalHeight = max(1, display.height)
-            let clampedWidth = min(max(320, maxWidth), logicalWidth)
-            let targetHeight = max(1, Int(round(Double(logicalHeight) * Double(clampedWidth) / Double(logicalWidth))))
+            let fullBounds = CGRect(x: 0, y: 0, width: logicalWidth, height: logicalHeight)
 
             let config = SCStreamConfiguration()
-            config.width = clampedWidth
-            config.height = targetHeight
+            let capturedRegionRect: CGRect?
+            if let region {
+                let intersected = region.cgRect.intersection(fullBounds)
+                guard !intersected.isNull, intersected.width >= 1, intersected.height >= 1 else {
+                    return .failure(NSError(
+                        domain: "ShermanSt.ScreenCapture",
+                        code: 5,
+                        userInfo: [NSLocalizedDescriptionKey: "COORDINATES_OUT_OF_BOUNDS: Requested capture region falls outside display bounds (\(logicalWidth)x\(logicalHeight))."]
+                    ))
+                }
+                capturedRegionRect = intersected
+                config.sourceRect = intersected
+                let zoomFactor = min(max(zoom ?? 1.0, 1.0), 4.0)
+                let desiredWidth = min(maxWidth, max(16, Int(round(intersected.width * zoomFactor))))
+                let desiredHeight = max(16, Int(round(intersected.height * (Double(desiredWidth) / intersected.width))))
+                config.width = desiredWidth
+                config.height = desiredHeight
+            } else {
+                capturedRegionRect = nil
+                let clampedWidth = min(max(320, maxWidth), logicalWidth)
+                let targetHeight = max(1, Int(round(Double(logicalHeight) * Double(clampedWidth) / Double(logicalWidth))))
+                config.width = clampedWidth
+                config.height = targetHeight
+            }
             config.showsCursor = true
             config.capturesAudio = false
 
             let selectedDisplayID = display.displayID
-            let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            var cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            let overlayRect = capturedRegionRect ?? fullBounds
+            if gridOverlay, let annotated = drawCoordinateGridOverlay(on: cgImage, logicalOriginRect: overlayRect) {
+                cgImage = annotated
+            }
+
             let scaleFactor = await MainActor.run {
                 NSScreen.screens.first {
                     ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == selectedDisplayID
@@ -344,7 +376,9 @@ enum DarwinScreenAndGUIDriver {
                 scaleFactor: Double(scaleFactor),
                 imageWidth: encoded.width,
                 imageHeight: encoded.height,
-                redactedWindowCount: excludedWindows.count
+                redactedWindowCount: excludedWindows.count,
+                regionRect: capturedRegionRect,
+                cgImage: includeCGImage ? cgImage : nil
             ))
         } catch {
             return .failure(NSError(
@@ -353,6 +387,256 @@ enum DarwinScreenAndGUIDriver {
                 userInfo: [NSLocalizedDescriptionKey: "Screen capture failed: \(error.localizedDescription)"]
             ))
         }
+    }
+
+    /// Captures a raw redacted CGImage (for Vision OCR or pixel-delta comparisons) without base64 overhead.
+    static func captureRedactedCGImage(
+        displayID: Int?,
+        maxWidth: Int = 1280,
+        sensitivePolicy: SupervisedGUISensitiveAppPolicy,
+        allowedBundleIdentifiers: [String] = [],
+        redactNonAllowlistedApps: Bool = false,
+        region: ScreenRegion? = nil
+    ) async -> Result<(cgImage: CGImage, displayID: UInt32, logicalBounds: CGRect, regionRect: CGRect?), NSError> {
+        guard hasScreenRecordingPermission else {
+            return .failure(NSError(
+                domain: "ShermanSt.ScreenCapture",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Screen Recording permission is not granted for Sherman St."]
+            ))
+        }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let chosenDisplay: SCDisplay? = displayID.flatMap { id in
+                content.displays.first { $0.displayID == CGDirectDisplayID(id) }
+            } ?? content.displays.first
+            guard let display = chosenDisplay else {
+                return .failure(NSError(domain: "ShermanSt.ScreenCapture", code: 2, userInfo: [NSLocalizedDescriptionKey: "Display not found."]))
+            }
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            let ownBundle = Bundle.main.bundleIdentifier?.lowercased()
+            let allowedSet = Set(allowedBundleIdentifiers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+            let excluded = content.windows.filter { window in
+                guard let app = window.owningApplication else { return false }
+                if app.processID == ownPID { return true }
+                let bundle = app.bundleIdentifier.lowercased()
+                if let ownBundle, bundle == ownBundle { return true }
+                if AntiSelfApprovalEvaluator.protectedSystemBundleIdentifiers.contains(bundle) { return true }
+                if sensitivePolicy.denylistedBundleIdentifiers.contains(bundle) { return true }
+                let title = (window.title ?? "").lowercased()
+                if !title.isEmpty && sensitivePolicy.sensitiveTitleKeywords.contains(where: { title.contains($0) }) { return true }
+                if redactNonAllowlistedApps && !bundle.isEmpty && bundle != "com.apple.dock" && bundle != "com.apple.windowmanager" && !allowedSet.contains(bundle) {
+                    return true
+                }
+                return false
+            }
+            let filter = SCContentFilter(display: display, excludingWindows: excluded)
+            let logicalWidth = max(1, display.width)
+            let logicalHeight = max(1, display.height)
+            let fullBounds = CGRect(x: 0, y: 0, width: logicalWidth, height: logicalHeight)
+            let config = SCStreamConfiguration()
+            let regionRect: CGRect?
+            if let region {
+                let intersected = region.cgRect.intersection(fullBounds)
+                guard !intersected.isNull, intersected.width >= 1, intersected.height >= 1 else {
+                    return .failure(NSError(domain: "ShermanSt.ScreenCapture", code: 5, userInfo: [NSLocalizedDescriptionKey: "COORDINATES_OUT_OF_BOUNDS: Region is outside display bounds."]))
+                }
+                regionRect = intersected
+                config.sourceRect = intersected
+                let w = min(maxWidth, max(16, Int(round(intersected.width))))
+                let h = max(16, Int(round(intersected.height * (Double(w) / intersected.width))))
+                config.width = w
+                config.height = h
+            } else {
+                regionRect = nil
+                let w = min(max(320, maxWidth), logicalWidth)
+                let h = max(1, Int(round(Double(logicalHeight) * Double(w) / Double(logicalWidth))))
+                config.width = w
+                config.height = h
+            }
+            config.showsCursor = false
+            config.capturesAudio = false
+            let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            return .success((cgImage, display.displayID, fullBounds, regionRect))
+        } catch {
+            return .failure(NSError(domain: "ShermanSt.ScreenCapture", code: 4, userInfo: [NSLocalizedDescriptionKey: error.localizedDescription]))
+        }
+    }
+
+    static func drawCoordinateGridOverlay(on image: CGImage, logicalOriginRect: CGRect) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        guard width >= 32, height >= 32,
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return nil
+        }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        let logicalW = max(1.0, Double(logicalOriginRect.width))
+        let logicalH = max(1.0, Double(logicalOriginRect.height))
+        let stepLogical: Double = (max(logicalW, logicalH) <= 500) ? 50.0 : ((max(logicalW, logicalH) <= 1000) ? 100.0 : 200.0)
+        let sx = Double(width) / logicalW
+        let sy = Double(height) / logicalH
+
+        ctx.setLineWidth(1.0)
+        ctx.setStrokeColor(CGColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 0.42))
+
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold),
+            .foregroundColor: NSColor(calibratedRed: 0.72, green: 0.94, blue: 1.0, alpha: 0.95),
+            .backgroundColor: NSColor(calibratedWhite: 0.04, alpha: 0.72)
+        ]
+
+        var gx = ceil(Double(logicalOriginRect.minX) / stepLogical) * stepLogical
+        while gx < Double(logicalOriginRect.maxX) {
+            let px = (gx - Double(logicalOriginRect.minX)) * sx
+            ctx.move(to: CGPoint(x: px, y: 0))
+            ctx.addLine(to: CGPoint(x: px, y: Double(height)))
+            ctx.strokePath()
+            let label = "\(Int(gx.rounded()))" as NSString
+            label.draw(at: NSPoint(x: min(Double(width) - 34, px + 3), y: Double(height) - 16), withAttributes: attrs)
+            gx += stepLogical
+        }
+
+        var gy = ceil(Double(logicalOriginRect.minY) / stepLogical) * stepLogical
+        while gy < Double(logicalOriginRect.maxY) {
+            let pyFromTop = (gy - Double(logicalOriginRect.minY)) * sy
+            let cgY = Double(height) - pyFromTop
+            ctx.move(to: CGPoint(x: 0, y: cgY))
+            ctx.addLine(to: CGPoint(x: Double(width), y: cgY))
+            ctx.strokePath()
+            let label = "\(Int(gy.rounded()))" as NSString
+            label.draw(at: NSPoint(x: 4, y: max(4, cgY - 14)), withAttributes: attrs)
+            gy += stepLogical
+        }
+
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage()
+    }
+
+    static func computePixelDeltaRatio(before: CGImage?, after: CGImage?) -> Double? {
+        guard let before, let after else { return nil }
+        let sampleSize = 24
+        guard let bBytes = sampleGrayscaleOrRGBA(image: before, width: sampleSize, height: sampleSize),
+              let aBytes = sampleGrayscaleOrRGBA(image: after, width: sampleSize, height: sampleSize),
+              bBytes.count == aBytes.count, !bBytes.isEmpty else {
+            return nil
+        }
+        var changedPixels = 0
+        let totalPixels = sampleSize * sampleSize
+        for pixelIndex in 0..<totalPixels {
+            let offset = pixelIndex * 4
+            let dr = abs(Int(bBytes[offset]) - Int(aBytes[offset]))
+            let dg = abs(Int(bBytes[offset + 1]) - Int(aBytes[offset + 1]))
+            let db = abs(Int(bBytes[offset + 2]) - Int(aBytes[offset + 2]))
+            if (dr + dg + db) > 18 {
+                changedPixels += 1
+            }
+        }
+        return Double(changedPixels) / Double(totalPixels)
+    }
+
+    private static func sampleGrayscaleOrRGBA(image: CGImage, width: Int, height: Int) -> [UInt8]? {
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: &bytes,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return bytes
+    }
+
+    static func captureActionPatch(
+        displayID: CGDirectDisplayID?,
+        logicalLocalPoint: CGPoint,
+        boundWindowID: CGWindowID?,
+        patchSize: Int = 96
+    ) async -> CGImage? {
+        guard hasScreenRecordingPermission else { return nil }
+        if let boundWindowID, boundWindowID != 0 {
+            return await SkyLightSPI.shared.captureWindowCGImage(windowID: boundWindowID)
+        }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let targetID = displayID ?? CGMainDisplayID()
+            guard let display = content.displays.first(where: { $0.displayID == targetID }) ?? content.displays.first else {
+                return nil
+            }
+            let half = Double(patchSize) / 2.0
+            let full = CGRect(x: 0, y: 0, width: display.width, height: display.height)
+            let desired = CGRect(
+                x: logicalLocalPoint.x - half,
+                y: logicalLocalPoint.y - half,
+                width: Double(patchSize),
+                height: Double(patchSize)
+            ).intersection(full)
+            guard !desired.isNull, desired.width >= 4, desired.height >= 4 else { return nil }
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let cfg = SCStreamConfiguration()
+            cfg.sourceRect = desired
+            cfg.width = 48
+            cfg.height = 48
+            cfg.showsCursor = false
+            cfg.capturesAudio = false
+            return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        } catch {
+            return nil
+        }
+    }
+
+    static func encodeScreenCaptureOutput(
+        cgImage: CGImage,
+        displayID: CGDirectDisplayID,
+        logicalBounds: CGRect,
+        regionRect: CGRect?,
+        maxWidth: Int,
+        format: String,
+        zoom: Double?,
+        gridOverlay: Bool,
+        includeCGImage: Bool
+    ) -> ScreenCaptureOutput? {
+        var workingImage = cgImage
+        if gridOverlay, let annotated = drawCoordinateGridOverlay(on: workingImage, logicalOriginRect: regionRect ?? logicalBounds) {
+            workingImage = annotated
+        }
+        guard let encoded = encodeBoundedImage(cgImage: workingImage, preferredFormat: format) else {
+            return nil
+        }
+        return ScreenCaptureOutput(
+            base64Data: encoded.data.base64EncodedString(),
+            mimeType: encoded.mimeType,
+            displayID: displayID,
+            logicalWidth: max(1, Int(logicalBounds.width)),
+            logicalHeight: max(1, Int(logicalBounds.height)),
+            scaleFactor: 1.0,
+            imageWidth: encoded.width,
+            imageHeight: encoded.height,
+            redactedWindowCount: 0,
+            regionRect: regionRect,
+            cgImage: includeCGImage ? workingImage : nil
+        )
     }
 
     private static func encodeBoundedImage(
@@ -423,28 +707,37 @@ enum DarwinScreenAndGUIDriver {
         }
         let point = CGPoint(x: x, y: y)
         let flags = eventFlags(for: modifiers)
+        let source = CGEventSource(stateID: .hidSystemState)
+        source?.localEventsSuppressionInterval = 0.0
 
-        guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) else {
+        guard let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) else {
             return "Unable to construct mouse move event."
         }
         move.post(tap: .cghidEventTap)
         usleep(12_000)
 
-        let (downType, upType, cgButton, clicks): (CGEventType, CGEventType, CGMouseButton, Int) = {
-            switch button {
-            case "right": return (.rightMouseDown, .rightMouseUp, .right, 1)
-            case "double": return (.leftMouseDown, .leftMouseUp, .left, 2)
-            default: return (.leftMouseDown, .leftMouseUp, .left, 1)
+        let lowerButton = button.lowercased()
+        let (downType, upType, cgButton, clicks, buttonNumber): (CGEventType, CGEventType, CGMouseButton, Int, Int64?) = {
+            switch lowerButton {
+            case "right": return (.rightMouseDown, .rightMouseUp, .right, 1, nil)
+            case "middle": return (.otherMouseDown, .otherMouseUp, .center, 1, 2)
+            case "double": return (.leftMouseDown, .leftMouseUp, .left, 2, nil)
+            case "triple": return (.leftMouseDown, .leftMouseUp, .left, 3, nil)
+            default: return (.leftMouseDown, .leftMouseUp, .left, 1, nil)
             }
         }()
 
         for clickIndex in 1...clicks {
-            guard let down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: point, mouseButton: cgButton),
-                  let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: point, mouseButton: cgButton) else {
+            guard let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: point, mouseButton: cgButton),
+                  let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: point, mouseButton: cgButton) else {
                 return "Unable to construct mouse click event."
             }
             down.flags = flags
             up.flags = flags
+            if let buttonNumber {
+                down.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+                up.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+            }
             down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
             up.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
             down.post(tap: .cghidEventTap)
@@ -455,11 +748,125 @@ enum DarwinScreenAndGUIDriver {
         return nil
     }
 
+    static func performMove(x: Double, y: Double, dwellMs: Int = 0) -> String? {
+        guard hasAccessibilityPermission else {
+            return "Accessibility permission is not granted for Sherman St. Open System Settings → Privacy & Security → Accessibility and enable Sherman St."
+        }
+        guard isPointWithinDisplayBounds(x: x, y: y) else {
+            return "Target coordinates (\(Int(x)), \(Int(y))) are outside active display bounds."
+        }
+        let point = CGPoint(x: x, y: y)
+        let source = CGEventSource(stateID: .hidSystemState)
+        source?.localEventsSuppressionInterval = 0.0
+        guard let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) else {
+            return "Unable to construct mouse move event."
+        }
+        move.post(tap: .cghidEventTap)
+        if dwellMs > 0 {
+            usleep(useconds_t(min(dwellMs, 3_000) * 1_000))
+        }
+        return nil
+    }
+
+    static func performMouseButtonTransition(
+        x: Double,
+        y: Double,
+        button: String,
+        modifiers: [String],
+        isDown: Bool
+    ) -> String? {
+        guard hasAccessibilityPermission else {
+            return "Accessibility permission is not granted for Sherman St."
+        }
+        guard isPointWithinDisplayBounds(x: x, y: y) else {
+            return "Target coordinates (\(Int(x)), \(Int(y))) are outside active display bounds."
+        }
+        let point = CGPoint(x: x, y: y)
+        let flags = eventFlags(for: modifiers)
+        let source = CGEventSource(stateID: .hidSystemState)
+        source?.localEventsSuppressionInterval = 0.0
+        if isDown, let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
+            move.post(tap: .cghidEventTap)
+            usleep(8_000)
+        }
+        let lower = button.lowercased()
+        let (eventType, cgButton, buttonNumber): (CGEventType, CGMouseButton, Int64?) = {
+            switch lower {
+            case "right": return (isDown ? .rightMouseDown : .rightMouseUp, .right, nil)
+            case "middle": return (isDown ? .otherMouseDown : .otherMouseUp, .center, 2)
+            default: return (isDown ? .leftMouseDown : .leftMouseUp, .left, nil)
+            }
+        }()
+        guard let ev = CGEvent(mouseEventSource: source, mouseType: eventType, mouseCursorPosition: point, mouseButton: cgButton) else {
+            return "Unable to construct mouse button event."
+        }
+        ev.flags = flags
+        if let buttonNumber {
+            ev.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+        }
+        ev.post(tap: .cghidEventTap)
+        return nil
+    }
+
+    static func performKeyTransition(key: String, isDown: Bool) -> String? {
+        guard hasAccessibilityPermission else {
+            return "Accessibility permission is not granted for Sherman St."
+        }
+        let norm = GUIDestructiveShortcutClassifier.normalizeKey(key)
+        let source = CGEventSource(stateID: .hidSystemState)
+        source?.localEventsSuppressionInterval = 0.0
+        if let modFlag = modifierFlag(for: norm),
+           let modKeyCode = modifierKeyCode(for: norm) {
+            guard let ev = CGEvent(keyboardEventSource: source, virtualKey: modKeyCode, keyDown: isDown) else {
+                return "Unable to construct modifier key event."
+            }
+            ev.type = .flagsChanged
+            ev.flags = isDown ? modFlag : []
+            ev.post(tap: .cghidEventTap)
+            return nil
+        }
+        guard let keyCode = virtualKeyCode(for: norm),
+              let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: isDown) else {
+            return "Unsupported key '\(key)' for key transition."
+        }
+        ev.post(tap: .cghidEventTap)
+        return nil
+    }
+
+    @MainActor
     static func performType(text: String, pressEnter: Bool) -> String? {
         guard hasAccessibilityPermission else {
             return "Accessibility permission is not granted for Sherman St. Open System Settings → Privacy & Security → Accessibility and enable Sherman St."
         }
         let source = CGEventSource(stateID: .hidSystemState)
+        // For text > 256 chars or containing newlines, use a transient isolated pasteboard + Cmd+V
+        // and immediately restore the user's host clipboard contents.
+        if text.count > 256 || text.contains("\n") {
+            let chunkSize = 16_384
+            var offset = text.startIndex
+            while offset < text.endIndex {
+                let end = text.index(offset, offsetBy: chunkSize, limitedBy: text.endIndex) ?? text.endIndex
+                let chunk = String(text[offset..<end])
+                if let err = pasteViaTransientPasteboardOnMain(chunk: chunk) {
+                    return err
+                }
+                offset = end
+                if offset < text.endIndex {
+                    usleep(40_000)
+                }
+            }
+            if pressEnter {
+                if let down = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: true),
+                   let up = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: false) {
+                    down.flags = []
+                    up.flags = []
+                    down.post(tap: .cghidEventTap)
+                    usleep(4_000)
+                    up.post(tap: .cghidEventTap)
+                }
+            }
+            return nil
+        }
         if text.count > 200 {
             let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
             for (lineIndex, line) in lines.enumerated() {
@@ -556,6 +963,36 @@ enum DarwinScreenAndGUIDriver {
         return nil
     }
 
+    @MainActor
+    private static func pasteViaTransientPasteboardOnMain(chunk: String) -> String? {
+        let pb = NSPasteboard.general
+        let savedItems: [[(NSPasteboard.PasteboardType, Data)]] = (pb.pasteboardItems ?? []).map { item in
+            item.types.compactMap { type in
+                item.data(forType: type).map { (type, $0) }
+            }
+        }
+        pb.prepareForNewContents(with: .currentHostOnly)
+        pb.setString(chunk, forType: .string)
+        pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.AutoGeneratedType"))
+        defer {
+            usleep(65_000)
+            pb.prepareForNewContents(with: .currentHostOnly)
+            if !savedItems.isEmpty {
+                let restoredObjects: [NSPasteboardItem] = savedItems.map { pairs in
+                    let item = NSPasteboardItem()
+                    for (t, d) in pairs {
+                        item.setData(d, forType: t)
+                    }
+                    return item
+                }
+                pb.writeObjects(restoredObjects)
+            }
+        }
+        return performHotkey(keys: ["cmd", "v"])
+    }
+
     static func performHotkey(keys: [String]) -> String? {
         guard hasAccessibilityPermission else {
             return "Accessibility permission is not granted for Sherman St. Open System Settings → Privacy & Security → Accessibility and enable Sherman St."
@@ -622,44 +1059,93 @@ enum DarwinScreenAndGUIDriver {
         button: String,
         durationMs: Int
     ) -> String? {
+        performDragPolyline(
+            waypoints: [GUIWaypoint(x: startX, y: startY), GUIWaypoint(x: endX, y: endY)],
+            button: button,
+            durationMs: durationMs,
+            interpolation: "linear"
+        )
+    }
+
+    static func performDragPolyline(
+        waypoints: [GUIWaypoint],
+        button: String,
+        durationMs: Int,
+        interpolation: String
+    ) -> String? {
         guard hasAccessibilityPermission else {
             return "Accessibility permission is not granted for Sherman St. Open System Settings → Privacy & Security → Accessibility and enable Sherman St."
         }
-        guard isPointWithinDisplayBounds(x: startX, y: startY),
-              isPointWithinDisplayBounds(x: endX, y: endY) else {
-            return "Target drag coordinates (\(Int(startX)), \(Int(startY))) -> (\(Int(endX)), \(Int(endY))) are outside active display bounds."
+        guard waypoints.count >= 2 else {
+            return "gui.drag requires at least 2 waypoints."
         }
-        let startPt = CGPoint(x: startX, y: startY)
-        let endPt = CGPoint(x: endX, y: endY)
+        for wp in waypoints {
+            guard isPointWithinDisplayBounds(x: wp.x, y: wp.y) else {
+                return "Target drag coordinates (\(Int(wp.x)), \(Int(wp.y))) are outside active display bounds."
+            }
+        }
+        let sampled = GUIDragSplineInterpolator.interpolate(
+            waypoints: waypoints,
+            interpolation: interpolation,
+            durationMs: durationMs
+        )
+        let startPt = waypoints[0].cgPoint
+        let endPt = (sampled.last ?? waypoints[waypoints.count - 1]).cgPoint
         let isRight = button == "right"
         let downType: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
         let dragType: CGEventType = isRight ? .rightMouseDragged : .leftMouseDragged
         let upType: CGEventType = isRight ? .rightMouseUp : .leftMouseUp
         let cgButton: CGMouseButton = isRight ? .right : .left
+        let source = CGEventSource(stateID: .hidSystemState)
+        source?.localEventsSuppressionInterval = 0.0
 
-        if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: startPt, mouseButton: cgButton) {
+        if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: startPt, mouseButton: cgButton) {
             move.post(tap: .cghidEventTap)
             usleep(8_000)
         }
-        guard let down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: startPt, mouseButton: cgButton) else {
+        guard let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: startPt, mouseButton: cgButton) else {
             return "Unable to construct mouse drag start event."
         }
         down.post(tap: .cghidEventTap)
-        let steps = min(20, max(8, durationMs / 20))
+        // Guarantee >= 12ms between mouseDown and first mouseDragged so short/first strokes never drop.
+        usleep(12_000)
+        let steps = max(GUIDragSplineInterpolator.minimumSteps, sampled.count)
         let stepMicros = useconds_t(max(4_000, (durationMs * 1_000) / steps))
-        for step in 1...steps {
-            let t = Double(step) / Double(steps)
-            let pt = CGPoint(x: startX + (endX - startX) * t, y: startY + (endY - startY) * t)
-            if let drag = CGEvent(mouseEventSource: nil, mouseType: dragType, mouseCursorPosition: pt, mouseButton: cgButton) {
+        for wp in sampled {
+            if let drag = CGEvent(mouseEventSource: source, mouseType: dragType, mouseCursorPosition: wp.cgPoint, mouseButton: cgButton) {
                 drag.post(tap: .cghidEventTap)
             }
             usleep(stepMicros)
         }
-        guard let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: endPt, mouseButton: cgButton) else {
+        // Settle >= 15ms before mouseUp so stroke endpoints register cleanly.
+        usleep(15_000)
+        guard let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: endPt, mouseButton: cgButton) else {
             return "Unable to construct mouse drag end event."
         }
         up.post(tap: .cghidEventTap)
         return nil
+    }
+
+    private static func modifierFlag(for key: String) -> CGEventFlags? {
+        switch key {
+        case "cmd", "command", "⌘": return .maskCommand
+        case "shift", "⇧": return .maskShift
+        case "alt", "opt", "option", "⌥": return .maskAlternate
+        case "ctrl", "control", "⌃": return .maskControl
+        case "fn": return .maskSecondaryFn
+        default: return nil
+        }
+    }
+
+    private static func modifierKeyCode(for key: String) -> CGKeyCode? {
+        switch key {
+        case "cmd", "command", "⌘": return 55
+        case "shift", "⇧": return 56
+        case "alt", "opt", "option", "⌥": return 58
+        case "ctrl", "control", "⌃": return 59
+        case "fn": return 63
+        default: return nil
+        }
     }
 
     private static func eventFlags(for modifiers: [String]) -> CGEventFlags {

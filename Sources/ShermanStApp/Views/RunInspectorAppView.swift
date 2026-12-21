@@ -42,6 +42,8 @@ final class RunInspectorSessionModel: ObservableObject {
     @Published var notesOutcomeDraft: ShermanRunOutcome? = nil
     @Published var notesHighlightsDraft: String = ""
     @Published var presentedExport: PresentedRunExportSheet?
+    @Published var auditBundleStatusMessage: String?
+    @Published var exportedAuditBundleURL: URL?
 
     init(runRef: DesktopRunReference? = nil) {
         self.activeRunRef = runRef
@@ -153,6 +155,32 @@ struct RunInspectorAppView: View {
     var body: some View {
         VStack(spacing: 0) {
             headerBar
+            headerBar
+            if let auditStatus = model.auditBundleStatusMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.caption)
+                        .foregroundStyle(ObsidianPalette.emerald)
+                    Text(auditStatus)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer()
+                    if let zipURL = model.exportedAuditBundleURL {
+                        Button("Reveal in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([zipURL])
+                        }
+                        .buttonStyle(.obsidian(tint: ObsidianPalette.emerald, compact: true))
+                    }
+                    Button("Dismiss") {
+                        model.auditBundleStatusMessage = nil
+                    }
+                    .buttonStyle(.obsidian(tint: .secondary, compact: true))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(ObsidianPalette.emerald.opacity(0.10))
+            }
             Divider().overlay(ObsidianPalette.cyan.opacity(0.22))
 
             if let ref = model.activeRunRef {
@@ -233,6 +261,30 @@ struct RunInspectorAppView: View {
                 }
                 .buttonStyle(.obsidian(tint: ObsidianPalette.teal, compact: true))
                 .help("Export this run as PDF, DOCX, HTML ZIP, Markdown, or JSON")
+
+                Button {
+                    if let run = model.loadedRun ?? workspaceManager.run(withID: ref.runID, projectSlug: ref.projectSlug),
+                       let project = workspaceManager.project(withSlug: ref.projectSlug) ?? Optional(workspaceManager.activeProject) {
+                        RunAuditBundleExporter.presentSavePanelAndExport(
+                            project: project,
+                            run: run,
+                            workspaceManager: workspaceManager
+                        ) { result in
+                            switch result {
+                            case let .success(exported):
+                                model.exportedAuditBundleURL = exported.zipURL
+                                model.auditBundleStatusMessage = "Audit Bundle ready: \(exported.zipURL.lastPathComponent) (\(exported.assetCount) assets)."
+                            case let .failure(err):
+                                model.exportedAuditBundleURL = nil
+                                model.auditBundleStatusMessage = err.localizedDescription
+                            }
+                        }
+                    }
+                } label: {
+                    Label("Export Audit Bundle", systemImage: "shippingbox.fill")
+                }
+                .buttonStyle(.obsidian(tint: ObsidianPalette.emerald, compact: true))
+                .help("Export self-contained offline Run Audit Bundle (.zip with index.html, manifest.json SHA-256, trace.json, screenshots & recordings)")
 
                 Button {
                     workspaceManager.revealInFinder(relativePath: "projects/\(ref.projectSlug)/runs/\(ref.runFolderName)")

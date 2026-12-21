@@ -358,6 +358,7 @@ final class ExecutionTelemetryModel: ObservableObject {
     ) {
         guard !isHumanTakeoverActive else { return }
         isHumanTakeoverActive = true
+        IsolatedInputHoldReleaser.shared.releaseAllHolds(for: nil)
         _ = authority.pauseGUISession(now: Date())
         hudController.syncWithAuthority(actionSummary: "Human takeover active")
         recordMarker(

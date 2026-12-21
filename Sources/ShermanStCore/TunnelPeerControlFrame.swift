@@ -12,7 +12,7 @@ public enum TunnelPeerControlFrameKind: UInt8, Equatable, Sendable {
 public struct TunnelPeerControlFrame: Equatable, Sendable {
     public static let protocolVersion: UInt8 = 1
     public static let headerByteCount = 14
-    public static let maximumPayloadBytes = 1_048_576
+    public static let maximumPayloadBytes = 8 * 1_048_576
 
     public let kind: TunnelPeerControlFrameKind
     public let sequence: UInt64

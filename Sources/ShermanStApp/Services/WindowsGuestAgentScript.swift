@@ -51,6 +51,7 @@ using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace ShermanStWinAgent
 {
@@ -148,6 +149,122 @@ namespace ShermanStWinAgent
         [DllImport("user32.dll")]
         public static extern bool SetProcessDPIAware();
 
+        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT
+        {
+            public int Left, Top, Right, Bottom;
+        }
+
+        public static List<Dictionary<string, object>> ListWindows(string appFilter, bool includeMinimized)
+        {
+            var list = new List<Dictionary<string, object>>();
+            EnumWindows((hWnd, lParam) =>
+            {
+                if (!IsWindowVisible(hWnd)) return true;
+                if (!includeMinimized && IsIconic(hWnd)) return true;
+                var sb = new StringBuilder(512);
+                GetWindowTextW(hWnd, sb, sb.Capacity);
+                string title = sb.ToString().Trim();
+                if (string.IsNullOrEmpty(title)) return true;
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                string procName = "";
+                try { procName = Process.GetProcessById((int)pid).ProcessName; } catch { }
+                if (!string.IsNullOrEmpty(appFilter) &&
+                    procName.IndexOf(appFilter, StringComparison.OrdinalIgnoreCase) < 0 &&
+                    title.IndexOf(appFilter, StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    return true;
+                }
+                RECT r;
+                GetWindowRect(hWnd, out r);
+                list.Add(new Dictionary<string, object>
+                {
+                    { "window_id", hWnd.ToInt64() },
+                    { "pid", (int)pid },
+                    { "title", title },
+                    { "app_name", procName },
+                    { "app_bundle_id", procName },
+                    { "bounds", new Dictionary<string, object> { { "x", r.Left }, { "y", r.Top }, { "width", Math.Max(0, r.Right - r.Left) }, { "height", Math.Max(0, r.Bottom - r.Top) } } }
+                });
+                return list.Count < 80;
+            }, IntPtr.Zero);
+            return list;
+        }
+
+        public static List<Dictionary<string, object>> InspectForegroundControls(int maxElements)
+        {
+            var elements = new List<Dictionary<string, object>>();
+            IntPtr fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero) return elements;
+            EnumChildWindows(fg, (hChild, lParam) =>
+            {
+                if (!IsWindowVisible(hChild)) return true;
+                var clsSb = new StringBuilder(128);
+                GetClassNameW(hChild, clsSb, clsSb.Capacity);
+                string cls = clsSb.ToString();
+                var txtSb = new StringBuilder(256);
+                GetWindowTextW(hChild, txtSb, txtSb.Capacity);
+                int style = GetWindowLong(hChild, -16);
+                bool isPassword = (cls.IndexOf("edit", StringComparison.OrdinalIgnoreCase) >= 0) && ((style & 0x0020) != 0);
+                string safeText = isPassword ? "<redacted>" : txtSb.ToString();
+                RECT r;
+                GetWindowRect(hChild, out r);
+                elements.Add(new Dictionary<string, object>
+                {
+                    { "element_id", "win-" + hChild.ToInt64() },
+                    { "role", cls },
+                    { "title", safeText },
+                    { "label", safeText },
+                    { "enabled", true },
+                    { "bounds", new Dictionary<string, object> { { "x", r.Left }, { "y", r.Top }, { "width", Math.Max(0, r.Right - r.Left) }, { "height", Math.Max(0, r.Bottom - r.Top) } } }
+                });
+                return elements.Count < maxElements;
+            }, IntPtr.Zero);
+            return elements;
+        }
+
         public static Rectangle GetPrimaryBounds()
         {
             try { SetProcessDPIAware(); } catch { }
@@ -186,7 +303,7 @@ namespace ShermanStWinAgent
             uint down = MOUSEEVENTF_LEFTDOWN, up = MOUSEEVENTF_LEFTUP;
             if (button == "right") { down = MOUSEEVENTF_RIGHTDOWN; up = MOUSEEVENTF_RIGHTUP; }
             else if (button == "middle") { down = MOUSEEVENTF_MIDDLEDOWN; up = MOUSEEVENTF_MIDDLEUP; }
-            int reps = button == "double" ? 2 : 1;
+            int reps = button == "triple" ? 3 : (button == "double" ? 2 : 1);
             SendMouse(x, y, MOUSEEVENTF_MOVE);
             for (int i = 0; i < reps; i++)
             {
@@ -194,6 +311,12 @@ namespace ShermanStWinAgent
                 SendMouse(x, y, MOUSEEVENTF_MOVE | up);
                 if (i + 1 < reps) Thread.Sleep(45);
             }
+        }
+
+        public static void Move(int x, int y, int dwellMs)
+        {
+            SendMouse(x, y, MOUSEEVENTF_MOVE);
+            if (dwellMs > 0) Thread.Sleep(Math.Min(dwellMs, 3000));
         }
 
         public static void Drag(int sx, int sy, int ex, int ey, string button)
@@ -433,7 +556,7 @@ namespace ShermanStWinAgent
         public const byte KIND_FILE_CHUNK = 0x10;
         public const byte KIND_FILE_ACK = 0x11;
         public const byte KIND_VIDEO_FRAME = 0x20;
-        public const int MAX_PAYLOAD = 1048576;
+        public const int MAX_PAYLOAD = 8388608;
 
         private readonly Stream _inStream;
         private readonly Stream _outStream;
@@ -1139,18 +1262,90 @@ namespace ShermanStWinAgent
                 {
                     string target = ResolvePinnedPath(args["path"] as string);
                     byte[] bytes = File.ReadAllBytes(target);
-                    string b64 = Convert.ToBase64String(bytes);
-                    resp = MakeResult(reqId, true, b64, null, new Dictionary<string, object> { { "size", bytes.Length }, { "content_base64", b64 } });
+                    long offset = args.ContainsKey("offset") ? Convert.ToInt64(args["offset"]) : 0L;
+                    int length = args.ContainsKey("length") ? Convert.ToInt32(args["length"]) : bytes.Length;
+                    if (offset < 0) offset = 0;
+                    if (length <= 0) length = 1048576;
+                    if (offset >= bytes.Length)
+                    {
+                        resp = MakeResult(reqId, true, "", null, new Dictionary<string, object> {
+                            { "size_bytes", 0 }, { "total_size", bytes.Length }, { "offset", offset }, { "eof", true }, { "content_base64", "" }
+                        });
+                    }
+                    else
+                    {
+                        int count = (int)Math.Min((long)length, (long)bytes.Length - offset);
+                        byte[] slice = new byte[count];
+                        Buffer.BlockCopy(bytes, (int)offset, slice, 0, count);
+                        string b64 = Convert.ToBase64String(slice);
+                        bool eof = (offset + count) >= bytes.Length;
+                        resp = MakeResult(reqId, true, b64, null, new Dictionary<string, object> {
+                            { "size", count }, { "size_bytes", count }, { "total_size", bytes.Length }, { "offset", offset }, { "eof", eof }, { "content_base64", b64 }
+                        });
+                    }
                 }
                 else if (method == "file.write")
                 {
                     string target = ResolvePinnedPath(args["path"] as string);
                     Directory.CreateDirectory(Path.GetDirectoryName(target));
+                    string mode = args.ContainsKey("mode") ? (args["mode"] as string ?? "overwrite") : "overwrite";
                     byte[] bytes = args.ContainsKey("content_base64")
                         ? Convert.FromBase64String(args["content_base64"] as string ?? "")
                         : Encoding.UTF8.GetBytes(args["content"] as string ?? "");
-                    File.WriteAllBytes(target, bytes);
-                    resp = MakeResult(reqId, true, "Wrote " + bytes.Length + " bytes.", null, new Dictionary<string, object> { { "size", bytes.Length } });
+                    if (mode == "create_exclusive" && File.Exists(target))
+                    {
+                        resp = MakeResult(reqId, false, null, "TARGET_ALREADY_EXISTS: File already exists.");
+                    }
+                    else if (mode == "append")
+                    {
+                        using (var fs = new FileStream(target, FileMode.Append, FileAccess.Write)) fs.Write(bytes, 0, bytes.Length);
+                        long total = new FileInfo(target).Length;
+                        resp = MakeResult(reqId, true, "Appended " + bytes.Length + " bytes.", null, new Dictionary<string, object> { { "bytes_written", bytes.Length }, { "total_size", total } });
+                    }
+                    else
+                    {
+                        File.WriteAllBytes(target, bytes);
+                        resp = MakeResult(reqId, true, "Wrote " + bytes.Length + " bytes.", null, new Dictionary<string, object> { { "size", bytes.Length }, { "bytes_written", bytes.Length }, { "total_size", bytes.Length } });
+                    }
+                }
+                else if (method == "file.stat")
+                {
+                    string target = ResolvePinnedPath(args.ContainsKey("path") ? args["path"] as string : ".");
+                    var res = new Dictionary<string, object> { { "status", "ok" }, { "is_read_only_root", false } };
+                    if (Directory.Exists(target))
+                    {
+                        res["exists"] = true; res["kind"] = "directory"; res["size_bytes"] = 0;
+                    }
+                    else if (File.Exists(target))
+                    {
+                        var info = new FileInfo(target);
+                        res["exists"] = true; res["kind"] = "file"; res["size_bytes"] = info.Length;
+                    }
+                    else
+                    {
+                        res["exists"] = false; res["kind"] = "missing"; res["size_bytes"] = 0;
+                    }
+                    resp = MakeResult(reqId, true, new JavaScriptSerializer().Serialize(res), null, res);
+                }
+                else if (method == "file.copy")
+                {
+                    string src = ResolvePinnedPath(args["source_path"] as string);
+                    string dst = ResolvePinnedPath(args["destination_path"] as string);
+                    bool overwrite = args.ContainsKey("overwrite") && Convert.ToBoolean(args["overwrite"]);
+                    Directory.CreateDirectory(Path.GetDirectoryName(dst));
+                    File.Copy(src, dst, overwrite);
+                    resp = MakeResult(reqId, true, new JavaScriptSerializer().Serialize(new Dictionary<string, object> { { "status", "ok" } }));
+                }
+                else if (method == "file.rename")
+                {
+                    string src = ResolvePinnedPath(args["source_path"] as string);
+                    string dst = ResolvePinnedPath(args["destination_path"] as string);
+                    bool overwrite = args.ContainsKey("overwrite") && Convert.ToBoolean(args["overwrite"]);
+                    Directory.CreateDirectory(Path.GetDirectoryName(dst));
+                    if (overwrite && File.Exists(dst)) File.Delete(dst);
+                    if (Directory.Exists(src)) Directory.Move(src, dst);
+                    else File.Move(src, dst);
+                    resp = MakeResult(reqId, true, new JavaScriptSerializer().Serialize(new Dictionary<string, object> { { "status", "ok" } }));
                 }
                 else if (method == "file.mkdir")
                 {
@@ -1233,9 +1428,64 @@ namespace ShermanStWinAgent
                     }, sid);
                     return;
                 }
+                else if (method == "windows.registry_read")
+                {
+                    string hiveRaw = (args.ContainsKey("hive") ? args["hive"] as string : null ?? "").Trim().ToUpperInvariant();
+                    string subkey = (args.ContainsKey("subkey") ? args["subkey"] as string : null ?? "").Replace('/', '\\').Trim('\\', ' ');
+                    string valueName = args.ContainsKey("value_name") ? args["value_name"] as string : null;
+                    if (hiveRaw == "HKLM" && (subkey.Equals("SAM", StringComparison.OrdinalIgnoreCase) || subkey.StartsWith("SAM\\", StringComparison.OrdinalIgnoreCase) || subkey.Equals("SECURITY", StringComparison.OrdinalIgnoreCase) || subkey.StartsWith("SECURITY\\", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        resp = MakeResult(reqId, false, null, "SECURITY_BLOCK: Access to HKLM\\SAM and HKLM\\SECURITY is blocked.");
+                    }
+                    else
+                    {
+                        RegistryKey rootKey = hiveRaw == "HKLM" ? Registry.LocalMachine
+                            : hiveRaw == "HKCU" ? Registry.CurrentUser
+                            : hiveRaw == "HKCR" ? Registry.ClassesRoot
+                            : hiveRaw == "HKU" ? Registry.Users
+                            : hiveRaw == "HKCC" ? Registry.CurrentConfig : null;
+                        if (rootKey == null || string.IsNullOrEmpty(subkey))
+                        {
+                            resp = MakeResult(reqId, false, null, "Invalid registry hive or subkey.");
+                        }
+                        else
+                        {
+                            using (var key = rootKey.OpenSubKey(subkey, false))
+                            {
+                                if (key == null)
+                                {
+                                    resp = MakeResult(reqId, false, null, "PATH_NOT_FOUND: Registry subkey not found.");
+                                }
+                                else if (!string.IsNullOrEmpty(valueName))
+                                {
+                                    object val = key.GetValue(valueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                                    if (val == null)
+                                    {
+                                        resp = MakeResult(reqId, false, null, "PATH_NOT_FOUND: Registry value not found.");
+                                    }
+                                    else
+                                    {
+                                        string kindStr = key.GetValueKind(valueName).ToString();
+                                        string displayVal = (val is byte[] b) ? BitConverter.ToString(b, 0, Math.Min(b.Length, 256)) : Convert.ToString(val);
+                                        resp = MakeResult(reqId, true, displayVal, null, new Dictionary<string, object> { { "hive", hiveRaw }, { "subkey", subkey }, { "value_name", valueName }, { "kind", kindStr }, { "value", displayVal } });
+                                    }
+                                }
+                                else
+                                {
+                                    var valNames = key.GetValueNames();
+                                    var subNames = key.GetSubKeyNames();
+                                    resp = MakeResult(reqId, true, "Read registry key " + hiveRaw + "\\" + subkey, null, new Dictionary<string, object> { { "hive", hiveRaw }, { "subkey", subkey }, { "value_names", valNames }, { "subkeys", subNames } });
+                                }
+                            }
+                        }
+                    }
+                }
                 else if (method == "screen.capture" || method == "screen.stream_start" || method == "screen.stream_stop" ||
                          method == "gui.click" || method == "gui.drag" || method == "gui.scroll" || method == "gui.type" || method == "gui.hotkey" ||
-                         method == "clipboard.get" || method == "clipboard.set" || method == "app.open")
+                         method == "gui.move" || method == "clipboard.get" || method == "clipboard.set" || method == "app.open" ||
+                         method == "app.list" || method == "app.quit" ||
+                         method == "window.list" || method == "window.focus" || method == "window.move" || method == "window.resize" || method == "window.minimize" ||
+                         method == "gui.inspect" || method == "gui.click_element" || method == "gui.type_element")
                 {
                     if (Process.GetCurrentProcess().SessionId != 0)
                     {
@@ -1644,6 +1894,14 @@ namespace ShermanStWinAgent
                     NativeWin32.Click(x, y, btn);
                     return new Dictionary<string, object> { { "id", reqId }, { "kind", "result" }, { "ok", true }, { "text", "Clicked" } };
                 }
+                if (method == "gui.move")
+                {
+                    int x = (int)Math.Round(Convert.ToDouble(args["x"]));
+                    int y = (int)Math.Round(Convert.ToDouble(args["y"]));
+                    int dwell = args.ContainsKey("dwell_ms") ? Convert.ToInt32(args["dwell_ms"]) : 0;
+                    NativeWin32.Move(x, y, dwell);
+                    return new Dictionary<string, object> { { "id", reqId }, { "kind", "result" }, { "ok", true }, { "text", "Moved" } };
+                }
                 if (method == "gui.drag")
                 {
                     int sx = (int)Math.Round(Convert.ToDouble(args["start_x"]));
@@ -1698,6 +1956,100 @@ namespace ShermanStWinAgent
                     if (string.IsNullOrWhiteSpace(target)) return new Dictionary<string, object> { { "id", reqId }, { "kind", "error" }, { "ok", false }, { "errorMessage", "Missing app name." } };
                     Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
                     return new Dictionary<string, object> { { "id", reqId }, { "kind", "result" }, { "ok", true }, { "text", "Launched " + target } };
+                }
+                if (method == "app.list")
+                {
+                    var wins = NativeWin32.ListWindows(null, true);
+                    var apps = new List<Dictionary<string, object>>();
+                    var seen = new HashSet<int>();
+                    foreach (var w in wins)
+                    {
+                        int pid = Convert.ToInt32(w["pid"]);
+                        if (seen.Add(pid))
+                        {
+                            apps.Add(new Dictionary<string, object> { { "bundle_identifier", w["app_bundle_id"] }, { "name", w["app_name"] }, { "pid", pid }, { "is_active", false } });
+                        }
+                    }
+                    return new Dictionary<string, object> { { "id", reqId }, { "kind", "result" }, { "ok", true }, { "text", "Listed " + apps.Count + " app(s)." }, { "metadata", new Dictionary<string, object> { { "app_count", apps.Count }, { "applications", apps } } } };
+                }
+                if (method == "app.quit")
+                {
+                    string target = args.ContainsKey("bundle_identifier") ? (args["bundle_identifier"] as string ?? "") : "";
+                    bool force = args.ContainsKey("force") && Convert.ToBoolean(args["force"]);
+                    int count = 0;
+                    foreach (var p in Process.GetProcessesByName(target.Replace(".exe", "")))
+                    {
+                        try { if (force) p.Kill(); else p.CloseMainWindow(); count++; } catch { }
+                    }
+                    return new Dictionary<string, object> { { "id", reqId }, { "kind", count > 0 ? "result" : "error" }, { "ok", count > 0 }, { count > 0 ? "text" : "errorMessage", count > 0 ? "Signaled " + target : "No matching Windows process found." } };
+                }
+                if (method == "window.list")
+                {
+                    string filter = args.ContainsKey("app_bundle_id") ? args["app_bundle_id"] as string : null;
+                    bool incMin = args.ContainsKey("include_minimized") && Convert.ToBoolean(args["include_minimized"]);
+                    var wins = NativeWin32.ListWindows(filter, incMin);
+                    return new Dictionary<string, object> { { "id", reqId }, { "kind", "result" }, { "ok", true }, { "text", "Listed " + wins.Count + " window(s)." }, { "metadata", new Dictionary<string, object> { { "window_count", wins.Count }, { "windows", wins } } } };
+                }
+                if (method == "window.focus" || method == "window.move" || method == "window.resize" || method == "window.minimize")
+                {
+                    string filter = args.ContainsKey("app_bundle_id") ? args["app_bundle_id"] as string : null;
+                    string titleFilter = args.ContainsKey("title_contains") ? args["title_contains"] as string : null;
+                    long widWanted = args.ContainsKey("window_id") ? Convert.ToInt64(args["window_id"]) : 0;
+                    var wins = NativeWin32.ListWindows(filter, true);
+                    Dictionary<string, object> match = null;
+                    foreach (var w in wins)
+                    {
+                        if (widWanted != 0 && Convert.ToInt64(w["window_id"]) == widWanted) { match = w; break; }
+                        if (!string.IsNullOrEmpty(titleFilter) && Convert.ToString(w["title"]).IndexOf(titleFilter, StringComparison.OrdinalIgnoreCase) >= 0) { match = w; break; }
+                        if (match == null && !string.IsNullOrEmpty(filter)) { match = w; }
+                    }
+                    if (match == null) return new Dictionary<string, object> { { "id", reqId }, { "kind", "error" }, { "ok", false }, { "errorMessage", "WINDOW_NOT_FOUND" } };
+                    IntPtr hWnd = new IntPtr(Convert.ToInt64(match["window_id"]));
+                    if (method == "window.focus") { NativeWin32.ShowWindow(hWnd, 9); NativeWin32.SetForegroundWindow(hWnd); }
+                    else if (method == "window.minimize") { NativeWin32.ShowWindow(hWnd, 6); }
+                    else
+                    {
+                        NativeWin32.RECT r; NativeWin32.GetWindowRect(hWnd, out r);
+                        int nx = args.ContainsKey("x") ? Convert.ToInt32(args["x"]) : r.Left;
+                        int ny = args.ContainsKey("y") ? Convert.ToInt32(args["y"]) : r.Top;
+                        int nw = args.ContainsKey("width") ? Convert.ToInt32(args["width"]) : Math.Max(100, r.Right - r.Left);
+                        int nh = args.ContainsKey("height") ? Convert.ToInt32(args["height"]) : Math.Max(100, r.Bottom - r.Top);
+                        NativeWin32.MoveWindow(hWnd, nx, ny, nw, nh, true);
+                    }
+                    return new Dictionary<string, object> { { "id", reqId }, { "kind", "result" }, { "ok", true }, { "text", "Applied " + method + " on Windows target." } };
+                }
+                if (method == "gui.inspect")
+                {
+                    int maxE = args.ContainsKey("max_elements") ? Convert.ToInt32(args["max_elements"]) : 120;
+                    var els = NativeWin32.InspectForegroundControls(Math.Max(1, Math.Min(300, maxE)));
+                    string snapId = "winui-" + Guid.NewGuid().ToString("N").Substring(0, 10);
+                    return new Dictionary<string, object> { { "id", reqId }, { "kind", "result" }, { "ok", true }, { "text", "Inspected " + els.Count + " Windows control(s)." }, { "metadata", new Dictionary<string, object> { { "snapshot_id", snapId }, { "element_count", els.Count }, { "elements", els } } } };
+                }
+                if (method == "gui.click_element" || method == "gui.type_element")
+                {
+                    var els = NativeWin32.InspectForegroundControls(200);
+                    string eid = args.ContainsKey("element_id") ? args["element_id"] as string : null;
+                    var sel = args.ContainsKey("selector") ? args["selector"] as Dictionary<string, object> : null;
+                    Dictionary<string, object> target = null;
+                    foreach (var el in els)
+                    {
+                        if (!string.IsNullOrEmpty(eid) && Convert.ToString(el["element_id"]) == eid) { target = el; break; }
+                        if (sel != null)
+                        {
+                            string t = sel.ContainsKey("title_contains") ? Convert.ToString(sel["title_contains"]) : null;
+                            if (!string.IsNullOrEmpty(t) && Convert.ToString(el["title"]).IndexOf(t, StringComparison.OrdinalIgnoreCase) >= 0) { target = el; break; }
+                        }
+                    }
+                    if (target == null) return new Dictionary<string, object> { { "id", reqId }, { "kind", "error" }, { "ok", false }, { "errorMessage", "ELEMENT_NOT_FOUND on Windows target." } };
+                    var b = target["bounds"] as Dictionary<string, object>;
+                    int cx = Convert.ToInt32(b["x"]) + Convert.ToInt32(b["width"]) / 2;
+                    int cy = Convert.ToInt32(b["y"]) + Convert.ToInt32(b["height"]) / 2;
+                    NativeWin32.Click(cx, cy, method == "gui.click_element" && args.ContainsKey("button") ? Convert.ToString(args["button"]) : "left");
+                    if (method == "gui.type_element")
+                    {
+                        NativeWin32.TypeText(args.ContainsKey("text") ? Convert.ToString(args["text"]) : "", args.ContainsKey("press_enter") && Convert.ToBoolean(args["press_enter"]));
+                    }
+                    return new Dictionary<string, object> { { "id", reqId }, { "kind", "result" }, { "ok", true }, { "text", "Executed " + method + " on " + target["element_id"] } };
                 }
             }
             catch (Exception ex)

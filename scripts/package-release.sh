@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="1.2.1"
+VERSION="1.3.0"
 ARCH="arm64"
 DMG_NAME="ShermanSt-v${VERSION}-${ARCH}.dmg"
 DIST_DIR="$ROOT_DIR/dist"

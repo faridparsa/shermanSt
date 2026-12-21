@@ -280,7 +280,7 @@ public enum AgentVMVsockFrameCodec {
     public static let defaultPort: UInt32 = 5050
     public static let headerByteCount = 4
     public static let v2SubheaderByteCount = 5
-    public static let maximumPayloadBytes = 1_048_576
+    public static let maximumPayloadBytes = 8 * 1_048_576
     public static let maximumFileChunkBytes = 262_144
     public static let maximumV2BodyBytes = v2SubheaderByteCount + maximumPayloadBytes
 
@@ -434,16 +434,44 @@ public enum AgentVMRoutingPolicy {
         .guiType,
         .guiHotkey,
         .guiScroll,
+        .guiMove,
+        .guiMouseDown,
+        .guiMouseUp,
+        .guiKeyDown,
+        .guiKeyUp,
+        .guiCursor,
+        .guiInspect,
+        .guiClickElement,
+        .guiTypeElement,
+        .screenOCR,
+        .screenWaitFor,
         .appOpen,
+        .appList,
+        .appQuit,
+        .windowList,
+        .windowFocus,
+        .windowMove,
+        .windowResize,
+        .windowMinimize,
+        .clipboardRead,
+        .clipboardWrite,
         .terminalRun,
-        .terminalCancel
+        .terminalCancel,
+        .windowsRegistryRead
     ]
 
     public static let vmTargetScopedFileOperations: Set<RemoteOperation> = [
         .fileList,
         .fileRead,
         .fileWrite,
-        .fileMoveToTrash
+        .fileMoveToTrash,
+        .fileStat,
+        .fileMkdir,
+        .fileCopy,
+        .fileRename,
+        .fileEdit,
+        .fileSearch,
+        .fileGrep
     ]
 
     public static let virtualDisplayForwardedOperations: Set<RemoteOperation> = [
@@ -453,7 +481,29 @@ public enum AgentVMRoutingPolicy {
         .guiType,
         .guiHotkey,
         .guiScroll,
-        .appOpen
+        .guiMove,
+        .guiMouseDown,
+        .guiMouseUp,
+        .guiKeyDown,
+        .guiKeyUp,
+        .guiCursor,
+        .guiInspect,
+        .guiClickElement,
+        .guiTypeElement,
+        .screenOCR,
+        .screenWaitFor,
+        .appOpen,
+        .appQuit,
+        .windowList,
+        .windowFocus,
+        .windowMove,
+        .windowResize,
+        .windowMinimize,
+        .browserNavigate,
+        .browserReadDOM,
+        .browserClick,
+        .browserFill,
+        .browserEvalJS
     ]
 
     public static let remoteSSHForwardedOperations: Set<RemoteOperation> = [
@@ -461,15 +511,43 @@ public enum AgentVMRoutingPolicy {
         .fileRead,
         .fileWrite,
         .fileMoveToTrash,
+        .fileStat,
+        .fileMkdir,
+        .fileCopy,
+        .fileRename,
+        .fileEdit,
+        .fileSearch,
+        .fileGrep,
         .screenCapture,
         .guiClick,
         .guiDrag,
         .guiType,
         .guiHotkey,
         .guiScroll,
+        .guiMove,
+        .guiMouseDown,
+        .guiMouseUp,
+        .guiKeyDown,
+        .guiKeyUp,
+        .guiCursor,
+        .guiInspect,
+        .guiClickElement,
+        .guiTypeElement,
+        .screenOCR,
+        .screenWaitFor,
         .appOpen,
+        .appList,
+        .appQuit,
+        .windowList,
+        .windowFocus,
+        .windowMove,
+        .windowResize,
+        .windowMinimize,
+        .clipboardRead,
+        .clipboardWrite,
         .terminalRun,
-        .terminalCancel
+        .terminalCancel,
+        .windowsRegistryRead
     ]
 
     public static func evaluate(

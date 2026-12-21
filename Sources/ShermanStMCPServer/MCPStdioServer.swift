@@ -15,7 +15,7 @@ struct MCPStdioServer {
 
     static let protocolVersion = ShermanStMCPCatalog.protocolVersion
     static let supportedLocalProtocolVersions = ShermanStMCPCatalog.supportedLocalProtocolVersions
-    static let maximumMessageBytes = 1_048_576
+    static let maximumMessageBytes = 8 * 1_048_576
 
     private let output = FileHandle.standardOutput
     private let diagnostics = FileHandle.standardError

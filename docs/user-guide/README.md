@@ -1,19 +1,29 @@
-# Sherman St User Guide
+# Sherman St user guide
 
-Beginner-friendly, task-focused documentation for **Sherman St** — your local, security-first macOS authorization control plane, per-`(Connection × Target)` permission firewall, and multi-transport MCP server.
+Documentation for Sherman St is split into two parts: task-focused help for everyday use and an advanced reference for technical users and reviewers.
 
-> All files in this folder are also bundled inside **Sherman St.app** (`Contents/Resources/Docs/`) so you can search and read the exact same guide directly inside **Help → Documentation Hub (`⌘?`)** or via Spotlight (`⌘K`).
+> All guides in this folder are bundled inside **Sherman St.app** (`Contents/Resources/Docs/`) so you can search and read them offline inside **Help → Documentation Hub** or via Spotlight Command Search.
 
----
+## Everyday help
 
-## Guides
+Start here if you want to install Sherman St, connect an AI app, and run tasks safely.
 
 | Order | Guide | Covers |
-|---|---|---|
-| 01 | [Quick Start](./01-quick-start.md) | 2-minute launch, System Readiness pop-up, connecting your first AI client, setting Allowed Destinations & Profile Scope, and running your first task. |
-| 02 | [First Launch, Gatekeeper & Permissions](./02-first-launch-gatekeeper-and-permissions.md) | Bypassing macOS Gatekeeper cleanly on unsigned/local builds, Accessibility, Screen Recording, and Folders & Drives. |
-| 03 | [Connecting AI Clients](./03-connecting-ai-clients.md) | 1-click setup for Claude Desktop, Claude Code, Codex, Gemini CLI, Cursor, VS Code, Windsurf, Local HTTP MCP, ChatGPT Web, and per-connection **Allowed Destinations** (Pinned vs Multi-Target). |
-| 04 | [Execution Modes (Local Mac, Virtual Display, Agent VM & Remote SSH)](./04-execution-modes.md) | All 4 execution tiers, zero-interruption background mouse/keyboard/clipboard, Remote SSH targets, Take Over (`⌘⇧H`), Emergency Kill Switch (`⌃⌥K` / `⌥Space`), and Mini HUD (`⌃⌥M`). |
-| 05 | [Linux & macOS Agent VMs](./05-linux-and-macos-vms.md) | Provisioning Apple Silicon macOS VMs and ARM64 Linux sandboxes (with link to the full [Linux Setup Guide](../LINUX_VM_SETUP.md)). |
-| 06 | [Security, Approvals & Privacy](./06-security-approvals-and-privacy.md) | Per-`(Connection × Target)` isolated profiles (`// PROFILE SCOPE`), `CanonicalCommitAuthority`, descriptor-pinned `folder:<id>` roots, two-stage sensitive grants, Anti-Self-Approval, recoverable Trash, and redacted traces. |
-| 07 | [Troubleshooting](./07-troubleshooting.md) | Fast fixes for Gatekeeper blocks, Screen Recording relaunches, MCP connection errors, HTTP `401`/`403`, Linux X11 tools, Remote SSH, and external drives. |
+| :--- | :--- | :--- |
+| 01 | [Quick start](./01-quick-start.md) | 2-minute launch, System Readiness pop-up, connecting your first AI client, setting Allowed Destinations, and running your first task. |
+| 02 | [First launch, Gatekeeper, and permissions](./02-first-launch-gatekeeper-and-permissions.md) | Opening unsigned open-source builds on macOS and granting Accessibility, Screen Recording, and folder access. |
+| 03 | [Connecting AI clients](./03-connecting-ai-clients.md) | One-click setup for Claude Desktop, Claude Code, Codex, Gemini CLI, Cursor, VS Code, Windsurf, local HTTP models, and ChatGPT Web. |
+| 04 | [Execution modes](./04-execution-modes.md) | Local Mac, Virtual Display, Agent VM, and Remote SSH modes, plus Take Over, Emergency Kill Switch, and Mini HUD. |
+| 05 | [Linux and macOS Agent VMs](./05-linux-and-macos-vms.md) | Setting up Apple Silicon macOS VMs and ARM64 Linux sandboxes. |
+| 06 | [Security, approvals, and privacy](./06-security-approvals-and-privacy.md) | Per-client and per-machine rules, local approvals, sensitive file protection, recoverable Trash, and redacted traces. |
+| 07 | [Troubleshooting](./07-troubleshooting.md) | Fixes for Gatekeeper prompts, Screen Recording relaunches, MCP connection errors, HTTP `401`/`403`, Linux X11 tools, Remote SSH, and external drives. |
+
+## Advanced reference
+
+Use these guides for exact MCP tool definitions, security boundaries, and technical terminology.
+
+| Order | Guide | Covers |
+| :--- | :--- | :--- |
+| 08 | [Tool reference](./08-tool-reference.md) | All 62 active MCP tools, their policy and approval gates, and why `file.permanent_delete` stays disabled. |
+| 09 | [Architecture and technical glossary](./09-architecture-and-glossary.md) | Request lifecycle, `CanonicalCommitAuthority`, verified MCP transports, `O_NOFOLLOW` containment, anti-self-approval limits, verification suites, and an A–Z glossary. |
+| Appendix | [Linux Agent VM setup](../LINUX_VM_SETUP.md) | Full ARM64 Linux VM provisioning and guest agent setup instructions. |

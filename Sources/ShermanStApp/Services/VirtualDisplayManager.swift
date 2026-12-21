@@ -33,6 +33,7 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
     @Published private(set) var liveFPS: Double = 0
     @Published private(set) var statusDetail: String = "Virtual extended display is off."
     @Published private(set) var lastErrorMessage: String?
+    @Published private(set) var trackedVirtualCursorLocal: CGPoint?
 
     private let policyStore: SupervisedGUIPolicyStore
     private let activityLog: LocalActivityLog
@@ -43,6 +44,13 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
     private var activeStream: SCStream?
     private var streamOutputBridge: StreamOutputBridge?
     private var recentFrameTimestamps: [CFAbsoluteTime] = []
+
+    // Phase 1 A4: Cursor-flicker coalescing across rapid Virtual Display pointer bursts (~150ms)
+    private var deferredCursorRestoreAnchor: CGPoint?
+    private var deferredCursorRestoreWorkItem: DispatchWorkItem?
+    private var hostMouseGlobalMonitor: Any?
+    private var hostMouseLocalMonitor: Any?
+    private var isPostingSyntheticPointerEvent = false
 
     init(
         policyStore: SupervisedGUIPolicyStore = .shared,
@@ -60,7 +68,38 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
     }
 
     var isReady: Bool {
-        state == .active && virtualDisplayID != nil
+        (state == .active && virtualDisplayID != nil) || (retainedVirtualDisplay != nil && virtualDisplayID != nil && state != .inactive && state != .error)
+    }
+
+    var currentVirtualCursorLocalPoint: CGPoint {
+        if let trackedVirtualCursorLocal {
+            return CGPoint(
+                x: min(max(0.0, trackedVirtualCursorLocal.x), max(1.0, virtualBounds.width)),
+                y: min(max(0.0, trackedVirtualCursorLocal.y), max(1.0, virtualBounds.height))
+            )
+        }
+        return CGPoint(x: max(1.0, virtualBounds.width) / 2.0, y: max(1.0, virtualBounds.height) / 2.0)
+    }
+
+    private func recordVirtualCursorLocal(x: Double, y: Double) {
+        let clampedX = min(max(0.0, x), max(1.0, virtualBounds.width))
+        let clampedY = min(max(0.0, y), max(1.0, virtualBounds.height))
+        trackedVirtualCursorLocal = CGPoint(x: clampedX, y: clampedY)
+    }
+
+    nonisolated static func normalizeRectToVirtualBounds(_ rect: CGRect, virtualBounds: CGRect) -> CGRect {
+        CGRect(
+            x: rect.origin.x - virtualBounds.origin.x,
+            y: rect.origin.y - virtualBounds.origin.y,
+            width: rect.width,
+            height: rect.height
+        )
+    }
+
+    nonisolated static func normalizePointToVirtualBounds(_ point: CGPoint, virtualBounds: CGRect) -> CGPoint {
+        let relX = min(max(0.0, point.x - virtualBounds.origin.x), max(1.0, virtualBounds.width))
+        let relY = min(max(0.0, point.y - virtualBounds.origin.y), max(1.0, virtualBounds.height))
+        return CGPoint(x: relX, y: relY)
     }
 
     static var isRuntimeClassAvailable: Bool {
@@ -98,6 +137,7 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
 
             try await startLiveSCStream(for: created.displayID)
             virtualBounds = CGDisplayBounds(created.displayID)
+            trackedVirtualCursorLocal = CGPoint(x: virtualBounds.width / 2.0, y: virtualBounds.height / 2.0)
             _ = authority?.bumpDisplayGeneration(
                 dimensions: ExecutionDisplaySize(width: Int(virtualBounds.width), height: Int(virtualBounds.height))
             )
@@ -125,6 +165,7 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
     }
 
     func stopVirtualDisplay() async {
+        flushCursorRestoreNow()
         let previousDisplayID = virtualDisplayID
         let wasActive = (state == .active || state == .starting)
         if let stream = activeStream {
@@ -136,6 +177,7 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
         virtualDisplayID = nil
         liveFrameImage = nil
         liveFPS = 0
+        trackedVirtualCursorLocal = nil
         recentFrameTimestamps.removeAll()
         lastErrorMessage = nil
         state = .inactive
@@ -174,6 +216,7 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
     }
 
     func stopSynchronouslyOnAppTermination() {
+        flushCursorRestoreNow()
         activeStream?.stopCapture { _ in }
         activeStream = nil
         streamOutputBridge = nil
@@ -401,6 +444,7 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
 
         let normX = virtualBounds.width > 0 ? localX / Double(virtualBounds.width) : 0.5
         let normY = virtualBounds.height > 0 ? localY / Double(virtualBounds.height) : 0.5
+        recordVirtualCursorLocal(x: localX, y: localY)
         BackgroundAppSessionManager.shared.recordAgentCursor(
             normalizedX: normX,
             normalizedY: normY,
@@ -410,17 +454,11 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
         let hit = SkyLightSPI.windowInfo(at: targetPoint)
         let hitPID = hit?.pid
         let priorFrontmost = NSWorkspace.shared.frontmostApplication
-        let savedCursor = CGEvent(source: nil)?.location
         let source = CGEventSource(stateID: .privateState)
         source?.localEventsSuppressionInterval = 0.0
 
-        CGAssociateMouseAndMouseCursorPosition(0)
-        defer {
-            if let savedCursor {
-                CGWarpMouseCursorPosition(savedCursor)
-            }
-            CGAssociateMouseAndMouseCursorPosition(1)
-        }
+        beginCoalescedPointerSession()
+        defer { scheduleCoalescedCursorRestore() }
 
         // Position via CGEvent mouseMoved rather than CGWarpMouseCursorPosition before clicking,
         // because CGWarpMouseCursorPosition triggers macOS's 250ms local event suppression window.
@@ -431,11 +469,14 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
         usleep(12_000)
 
         let flags = eventFlags(for: modifiers)
-        let (downType, upType, cgButton, clicks): (CGEventType, CGEventType, CGMouseButton, Int) = {
-            switch button {
-            case "right": return (.rightMouseDown, .rightMouseUp, .right, 1)
-            case "double": return (.leftMouseDown, .leftMouseUp, .left, 2)
-            default: return (.leftMouseDown, .leftMouseUp, .left, 1)
+        let lowerButton = button.lowercased()
+        let (downType, upType, cgButton, clicks, buttonNumber): (CGEventType, CGEventType, CGMouseButton, Int, Int64?) = {
+            switch lowerButton {
+            case "right": return (.rightMouseDown, .rightMouseUp, .right, 1, nil)
+            case "middle": return (.otherMouseDown, .otherMouseUp, .center, 1, 2)
+            case "double": return (.leftMouseDown, .leftMouseUp, .left, 2, nil)
+            case "triple": return (.leftMouseDown, .leftMouseUp, .left, 3, nil)
+            default: return (.leftMouseDown, .leftMouseUp, .left, 1, nil)
             }
         }()
 
@@ -446,6 +487,10 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
             }
             down.flags = flags
             up.flags = flags
+            if let buttonNumber {
+                down.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+                up.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+            }
             down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
             up.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
             down.post(tap: .cghidEventTap)
@@ -457,6 +502,105 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
 
         restorePriorFocusIfStolen(priorFrontmost: priorFrontmost, clickedPID: hitPID)
         return nil
+    }
+
+    func performMoveWithCursorSnapBack(
+        localX: Double,
+        localY: Double,
+        dwellMs: Int = 0
+    ) -> String? {
+        guard DarwinScreenAndGUIDriver.hasAccessibilityPermission else {
+            return "Accessibility permission is not granted for Sherman St."
+        }
+        guard let targetPoint = globalQuartzPoint(localX: localX, localY: localY, clampAwayFromDock: false) else {
+            return "Virtual extended display is not active."
+        }
+        let normX = virtualBounds.width > 0 ? localX / Double(virtualBounds.width) : 0.5
+        let normY = virtualBounds.height > 0 ? localY / Double(virtualBounds.height) : 0.5
+        recordVirtualCursorLocal(x: localX, y: localY)
+        BackgroundAppSessionManager.shared.recordAgentCursor(
+            normalizedX: normX,
+            normalizedY: normY,
+            label: "Hover"
+        )
+        let source = CGEventSource(stateID: .privateState)
+        source?.localEventsSuppressionInterval = 0.0
+        beginCoalescedPointerSession()
+        defer { scheduleCoalescedCursorRestore() }
+        guard let moved = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: targetPoint, mouseButton: .left) else {
+            return "Unable to construct virtual display move event."
+        }
+        moved.flags = []
+        moved.post(tap: .cghidEventTap)
+        if dwellMs > 0 {
+            usleep(useconds_t(min(dwellMs, 3_000) * 1_000))
+        }
+        return nil
+    }
+
+    func performMouseTransitionWithCursorSnapBack(
+        localX: Double,
+        localY: Double,
+        button: String,
+        modifiers: [String],
+        isDown: Bool
+    ) -> String? {
+        guard DarwinScreenAndGUIDriver.hasAccessibilityPermission else {
+            return "Accessibility permission is not granted for Sherman St."
+        }
+        guard let targetPoint = globalQuartzPoint(localX: localX, localY: localY, clampAwayFromDock: false) else {
+            return "Virtual extended display is not active."
+        }
+        recordVirtualCursorLocal(x: localX, y: localY)
+        let source = CGEventSource(stateID: .privateState)
+        source?.localEventsSuppressionInterval = 0.0
+        beginCoalescedPointerSession()
+        defer { scheduleCoalescedCursorRestore() }
+        if isDown, let moved = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: targetPoint, mouseButton: .left) {
+            moved.flags = []
+            moved.post(tap: .cghidEventTap)
+            usleep(8_000)
+        }
+        let lower = button.lowercased()
+        let (eventType, cgButton, buttonNumber): (CGEventType, CGMouseButton, Int64?) = {
+            switch lower {
+            case "right": return (isDown ? .rightMouseDown : .rightMouseUp, .right, nil)
+            case "middle": return (isDown ? .otherMouseDown : .otherMouseUp, .center, 2)
+            default: return (isDown ? .leftMouseDown : .leftMouseUp, .left, nil)
+            }
+        }()
+        guard let ev = CGEvent(mouseEventSource: source, mouseType: eventType, mouseCursorPosition: targetPoint, mouseButton: cgButton) else {
+            return "Unable to construct virtual display mouse button event."
+        }
+        ev.flags = eventFlags(for: modifiers)
+        if let buttonNumber {
+            ev.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+        }
+        ev.post(tap: .cghidEventTap)
+        return nil
+    }
+
+    func performKeyTransitionOnVirtualDisplay(key: String, isDown: Bool) -> String? {
+        guard let target = frontmostWindowOnVirtualDisplay() else {
+            return "No application window is currently on the Virtual Extended Display."
+        }
+        if let block = BackgroundAppSessionManager.shared.checkBackgroundCompatibility(
+            pid: target.pid,
+            bundleID: target.bundleID,
+            displayName: target.ownerName
+        ) {
+            return block
+        }
+        if BackgroundAppSessionManager.shared.isOptedIntoSharedForeground(bundleID: target.bundleID) {
+            NSRunningApplication(processIdentifier: target.pid)?.activate(options: [])
+            return DarwinScreenAndGUIDriver.performKeyTransition(key: key, isDown: isDown)
+        }
+        return SkyLightSPI.shared.postBackgroundKeyTransition(
+            pid: target.pid,
+            windowID: target.windowID,
+            key: key,
+            isDown: isDown
+        )
     }
 
     func performScrollWithCursorSnapBack(
@@ -474,6 +618,7 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
 
         let normX = virtualBounds.width > 0 ? localX / Double(virtualBounds.width) : 0.5
         let normY = virtualBounds.height > 0 ? localY / Double(virtualBounds.height) : 0.5
+        recordVirtualCursorLocal(x: localX, y: localY)
         BackgroundAppSessionManager.shared.recordAgentCursor(
             normalizedX: normX,
             normalizedY: normY,
@@ -541,17 +686,11 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
         let hit = SkyLightSPI.windowInfo(at: startPoint)
         let hitPID = hit?.pid
         let priorFrontmost = NSWorkspace.shared.frontmostApplication
-        let savedCursor = CGEvent(source: nil)?.location
         let source = CGEventSource(stateID: .privateState)
         source?.localEventsSuppressionInterval = 0.0
 
-        CGAssociateMouseAndMouseCursorPosition(0)
-        defer {
-            if let savedCursor {
-                CGWarpMouseCursorPosition(savedCursor)
-            }
-            CGAssociateMouseAndMouseCursorPosition(1)
-        }
+        beginCoalescedPointerSession()
+        defer { scheduleCoalescedCursorRestore() }
 
         let isRight = button.lowercased() == "right"
         let downType: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
@@ -570,6 +709,7 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
         }
         down.flags = []
         down.post(tap: .cghidEventTap)
+        usleep(12_000)
         let steps = min(20, max(8, durationMs / 20))
         let stepMicros = useconds_t(max(4_000, (durationMs * 1_000) / steps))
         for step in 1...steps {
@@ -581,6 +721,91 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
             }
             usleep(stepMicros)
         }
+        usleep(15_000)
+        guard let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: endPoint, mouseButton: cgButton) else {
+            return "Unable to construct virtual display drag end event."
+        }
+        up.flags = []
+        up.post(tap: .cghidEventTap)
+        usleep(15_000)
+
+        restorePriorFocusIfStolen(priorFrontmost: priorFrontmost, clickedPID: hitPID)
+        return nil
+    }
+
+    func performDragPolylineWithCursorSnapBack(
+        localPoints: [GUIWaypoint],
+        button: String,
+        durationMs: Int,
+        interpolation: String
+    ) -> String? {
+        guard DarwinScreenAndGUIDriver.hasAccessibilityPermission else {
+            return "Accessibility permission is not granted for Sherman St."
+        }
+        guard localPoints.count >= 2 else {
+            return "gui.drag requires at least 2 waypoints."
+        }
+        var globalWaypoints: [GUIWaypoint] = []
+        globalWaypoints.reserveCapacity(localPoints.count)
+        for lp in localPoints {
+            guard let gp = globalQuartzPoint(localX: lp.x, localY: lp.y, clampAwayFromDock: true) else {
+                return "Virtual extended display is not active."
+            }
+            globalWaypoints.append(GUIWaypoint(x: Double(gp.x), y: Double(gp.y)))
+        }
+        if let lastLocal = localPoints.last {
+            let normX = virtualBounds.width > 0 ? lastLocal.x / Double(virtualBounds.width) : 0.5
+            let normY = virtualBounds.height > 0 ? lastLocal.y / Double(virtualBounds.height) : 0.5
+            recordVirtualCursorLocal(x: lastLocal.x, y: lastLocal.y)
+            BackgroundAppSessionManager.shared.recordAgentCursor(normalizedX: normX, normalizedY: normY, label: "Drag")
+        }
+
+        let sampled = GUIDragSplineInterpolator.interpolate(
+            waypoints: globalWaypoints,
+            interpolation: interpolation,
+            durationMs: durationMs
+        )
+        let startPoint = globalWaypoints[0].cgPoint
+        let endPoint = (sampled.last ?? globalWaypoints[globalWaypoints.count - 1]).cgPoint
+
+        let hit = SkyLightSPI.windowInfo(at: startPoint)
+        let hitPID = hit?.pid
+        let priorFrontmost = NSWorkspace.shared.frontmostApplication
+        let source = CGEventSource(stateID: .privateState)
+        source?.localEventsSuppressionInterval = 0.0
+
+        beginCoalescedPointerSession()
+        defer { scheduleCoalescedCursorRestore() }
+
+        let isRight = button.lowercased() == "right"
+        let downType: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
+        let dragType: CGEventType = isRight ? .rightMouseDragged : .leftMouseDragged
+        let upType: CGEventType = isRight ? .rightMouseUp : .leftMouseUp
+        let cgButton: CGMouseButton = isRight ? .right : .left
+
+        if let moved = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: startPoint, mouseButton: cgButton) {
+            moved.flags = []
+            moved.post(tap: .cghidEventTap)
+        }
+        usleep(12_000)
+
+        guard let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: startPoint, mouseButton: cgButton) else {
+            return "Unable to construct virtual display drag start event."
+        }
+        down.flags = []
+        down.post(tap: .cghidEventTap)
+        // Guarantee >= 12ms before first mouseDragged so short/first strokes never drop.
+        usleep(12_000)
+        let steps = max(GUIDragSplineInterpolator.minimumSteps, sampled.count)
+        let stepMicros = useconds_t(max(4_000, (durationMs * 1_000) / steps))
+        for pt in sampled {
+            if let drag = CGEvent(mouseEventSource: source, mouseType: dragType, mouseCursorPosition: pt.cgPoint, mouseButton: cgButton) {
+                drag.flags = []
+                drag.post(tap: .cghidEventTap)
+            }
+            usleep(stepMicros)
+        }
+        usleep(15_000)
         guard let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: endPoint, mouseButton: cgButton) else {
             return "Unable to construct virtual display drag end event."
         }
@@ -664,12 +889,68 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
             NSRunningApplication(processIdentifier: target.pid)?.activate(options: [])
             return DarwinScreenAndGUIDriver.performType(text: text, pressEnter: pressEnter)
         }
+        if text.count > 200 || text.contains("\n") {
+            if let pasteErr = Self.pasteChunksToBackgroundTargetOnMain(
+                pid: target.pid,
+                windowID: target.windowID,
+                text: text,
+                pressEnter: pressEnter
+            ), pasteErr == nil {
+                return nil
+            }
+        }
         return SkyLightSPI.shared.postBackgroundType(
             pid: target.pid,
             windowID: target.windowID,
             text: text,
             pressEnter: pressEnter
         )
+    }
+
+    private static func pasteChunksToBackgroundTargetOnMain(
+        pid: pid_t,
+        windowID: CGWindowID,
+        text: String,
+        pressEnter: Bool
+    ) -> String?? {
+        let pb = NSPasteboard.general
+        let savedItems: [[(NSPasteboard.PasteboardType, Data)]] = (pb.pasteboardItems ?? []).map { item in
+            item.types.compactMap { type in
+                item.data(forType: type).map { (type, $0) }
+            }
+        }
+        defer {
+            usleep(65_000)
+            pb.prepareForNewContents(with: .currentHostOnly)
+            if !savedItems.isEmpty {
+                let restoredObjects: [NSPasteboardItem] = savedItems.map { pairs in
+                    let item = NSPasteboardItem()
+                    for (t, d) in pairs { item.setData(d, forType: t) }
+                    return item
+                }
+                pb.writeObjects(restoredObjects)
+            }
+        }
+        let chunkSize = 16_384
+        var offset = text.startIndex
+        while offset < text.endIndex {
+            let end = text.index(offset, offsetBy: chunkSize, limitedBy: text.endIndex) ?? text.endIndex
+            let chunk = String(text[offset..<end])
+            pb.prepareForNewContents(with: .currentHostOnly)
+            pb.setString(chunk, forType: .string)
+            pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+            pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+            pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.AutoGeneratedType"))
+            if let err = SkyLightSPI.shared.postBackgroundHotkey(pid: pid, windowID: windowID, keys: ["cmd", "v"]) {
+                return .some(err)
+            }
+            offset = end
+            if offset < text.endIndex { usleep(40_000) }
+        }
+        if pressEnter {
+            _ = SkyLightSPI.shared.postBackgroundHotkey(pid: pid, windowID: windowID, keys: ["return"])
+        }
+        return .some(nil)
     }
 
     func performBackgroundHotkeyOnVirtualDisplay(keys: [String]) -> String? {
@@ -846,7 +1127,14 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
     }
 
     /// Captures a bounded single frame from the virtual display for `screen.capture`.
-    func captureSingleFrame(maxWidth: Int, format: String) async -> Result<ScreenCaptureOutput, NSError> {
+    func captureSingleFrame(
+        maxWidth: Int,
+        format: String,
+        region: ScreenRegion? = nil,
+        zoom: Double? = nil,
+        gridOverlay: Bool = false,
+        includeCGImage: Bool = false
+    ) async -> Result<ScreenCaptureOutput, NSError> {
         guard let displayID = virtualDisplayID else {
             return .failure(NSError(
                 domain: "ShermanSt.VirtualDisplay",
@@ -854,14 +1142,39 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
                 userInfo: [NSLocalizedDescriptionKey: "Virtual extended display is not active."]
             ))
         }
-        return await DarwinScreenAndGUIDriver.captureScreen(
+        let scResult = await DarwinScreenAndGUIDriver.captureScreen(
             displayID: Int(displayID),
             maxWidth: maxWidth,
             format: format,
             sensitivePolicy: policyStore.currentSensitivePolicy(),
             allowedBundleIdentifiers: AppAllowlistStore.shared.allowedBundleIdentifiers(),
-            redactNonAllowlistedApps: policyStore.redactNonAllowlistedAppsInScreenshots
+            redactNonAllowlistedApps: policyStore.redactNonAllowlistedAppsInScreenshots,
+            region: region,
+            zoom: zoom,
+            gridOverlay: gridOverlay,
+            includeCGImage: includeCGImage
         )
+        if case .success = scResult {
+            return scResult
+        }
+        // Fallback if ScreenCaptureKit single-shot is transiently contended while a recording SCStream holds the display:
+        // reuse live stream frame (when full display) or capture cleanly via liveFrameImage.
+        if let liveNSImage = liveFrameImage,
+           let cgImg = liveNSImage.cgImage(forProposedRect: nil, context: nil, hints: nil),
+           let encoded = DarwinScreenAndGUIDriver.encodeScreenCaptureOutput(
+                cgImage: cgImg,
+                displayID: displayID,
+                logicalBounds: CGRect(x: 0, y: 0, width: max(1, virtualBounds.width), height: max(1, virtualBounds.height)),
+                regionRect: region?.cgRect,
+                maxWidth: maxWidth,
+                format: format,
+                zoom: zoom,
+                gridOverlay: gridOverlay,
+                includeCGImage: includeCGImage
+           ) {
+            return .success(encoded)
+        }
+        return scResult
     }
 
     /// Focuses the topmost non-Sherman-St, non-protected application window currently
@@ -1051,12 +1364,24 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
         config.capturesAudio = false
         config.queueDepth = 4
 
-        let bridge = StreamOutputBridge { [weak self] cgImage in
-            Task { @MainActor [weak self] in
-                self?.recordStreamFrame(cgImage)
+        let bridge = StreamOutputBridge(
+            onFrame: { [weak self] cgImage in
+                Task { @MainActor [weak self] in
+                    self?.recordStreamFrame(cgImage)
+                }
+            },
+            onStopped: { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.state == .active, let did = self.virtualDisplayID else { return }
+                    self.activeStream = nil
+                    // Silently recover preview SCStream without deactivating the Virtual Display
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    guard self.state == .active, self.virtualDisplayID == did else { return }
+                    try? await self.startLiveSCStream(for: did)
+                }
             }
-        }
-        let stream = SCStream(filter: filter, configuration: config, delegate: nil)
+        )
+        let stream = SCStream(filter: filter, configuration: config, delegate: bridge)
         try stream.addStreamOutput(bridge, type: .screen, sampleHandlerQueue: streamQueue)
         try await stream.startCapture()
         self.streamOutputBridge = bridge
@@ -1069,6 +1394,78 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
         recentFrameTimestamps.removeAll { now - $0 > 1.0 }
         liveFPS = Double(recentFrameTimestamps.count)
         liveFrameImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+    }
+
+    // MARK: - Cursor-Flicker Coalescing (Phase 1 A4)
+
+    private func beginCoalescedPointerSession() {
+        deferredCursorRestoreWorkItem?.cancel()
+        deferredCursorRestoreWorkItem = nil
+        isPostingSyntheticPointerEvent = true
+        if deferredCursorRestoreAnchor == nil {
+            deferredCursorRestoreAnchor = CGEvent(source: nil)?.location
+            CGAssociateMouseAndMouseCursorPosition(0)
+            installHostMouseYieldMonitors()
+        }
+    }
+
+    private func scheduleCoalescedCursorRestore() {
+        isPostingSyntheticPointerEvent = false
+        deferredCursorRestoreWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.flushCursorRestoreNow()
+            }
+        }
+        deferredCursorRestoreWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    private func installHostMouseYieldMonitors() {
+        guard hostMouseGlobalMonitor == nil else { return }
+        hostMouseGlobalMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged]
+        ) { [weak self] event in
+            let dx = event.deltaX
+            let dy = event.deltaY
+            guard abs(dx) > 0.5 || abs(dy) > 0.5 else { return }
+            Task { @MainActor [weak self] in
+                guard let self, !self.isPostingSyntheticPointerEvent else { return }
+                self.flushCursorRestoreNow()
+            }
+        }
+        hostMouseLocalMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged]
+        ) { [weak self] event in
+            let dx = event.deltaX
+            let dy = event.deltaY
+            if abs(dx) > 0.5 || abs(dy) > 0.5 {
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isPostingSyntheticPointerEvent else { return }
+                    self.flushCursorRestoreNow()
+                }
+            }
+            return event
+        }
+    }
+
+    func flushCursorRestoreNow() {
+        deferredCursorRestoreWorkItem?.cancel()
+        deferredCursorRestoreWorkItem = nil
+        isPostingSyntheticPointerEvent = false
+        if let monitor = hostMouseGlobalMonitor {
+            NSEvent.removeMonitor(monitor)
+            hostMouseGlobalMonitor = nil
+        }
+        if let monitor = hostMouseLocalMonitor {
+            NSEvent.removeMonitor(monitor)
+            hostMouseLocalMonitor = nil
+        }
+        if let anchor = deferredCursorRestoreAnchor {
+            CGWarpMouseCursorPosition(anchor)
+            deferredCursorRestoreAnchor = nil
+        }
+        CGAssociateMouseAndMouseCursorPosition(1)
     }
 
     private func eventFlags(for modifiers: [String]) -> CGEventFlags {
@@ -1086,13 +1483,22 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
     }
 }
 
-private final class StreamOutputBridge: NSObject, SCStreamOutput, @unchecked Sendable {
+private final class StreamOutputBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let onFrame: @Sendable (CGImage) -> Void
+    private let onStopped: @Sendable (Error?) -> Void
 
-    init(onFrame: @escaping @Sendable (CGImage) -> Void) {
+    init(
+        onFrame: @escaping @Sendable (CGImage) -> Void,
+        onStopped: @escaping @Sendable (Error?) -> Void = { _ in }
+    ) {
         self.onFrame = onFrame
+        self.onStopped = onStopped
         super.init()
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        onStopped(error)
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {

@@ -39,11 +39,11 @@ Both **Settings → Terminal Supervision** and **Settings → GUI Supervision** 
 
 ## Essential Keyboard Shortcuts & HUD
 
-- **Take Over / Hand Back to AI (`⌘⇧H`)**: Immediately pauses the active supervised GUI session so you can log in, solve a CAPTCHA, or click a dialog yourself, then hands control back to the AI with one click.
-- **Emergency Kill Switch (`⌃⌥K` or `⌥Space`, configurable in Settings)**: Immediately halts all active supervised GUI and terminal sessions everywhere on macOS.
-- **Adaptive Mini HUD (`⌃⌥M`)**: Context-aware floating island (approvals, security alerts, live screen preview, live terminal tail, completion pulse) that auto-hides cleanly when idle.
-- **Spotlight Command Search (`⌘K`)**: Jump to any Sherman App, Run Replay/Inspector, Artifact, Execution Mode, Layout Preset, or Documentation topic.
-- **Documentation Hub (`⌘?`)**: Opens this searchable user guide directly inside Sherman OS.
+- **Take Over / Hand Back to AI**: Immediately pauses the active supervised GUI session so you can log in, solve a CAPTCHA, or click a dialog yourself, then hands control back to the AI with one click.
+- **Emergency Kill Switch** (available in the top bar or via a custom shortcut in Settings): Immediately halts all active supervised GUI and terminal sessions everywhere on macOS.
+- **Adaptive Mini HUD**: Context-aware floating island (approvals, security alerts, live screen preview, live terminal tail, completion pulse) that auto-hides cleanly when idle.
+- **Spotlight Command Search**: Jump to any Sherman App, Run Replay/Inspector, Artifact, Execution Mode, Layout Preset, or Documentation topic.
+- **Documentation Hub** (from the **Help** menu): Opens this searchable user guide directly inside Sherman OS.
 
 ---
 

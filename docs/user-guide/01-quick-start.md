@@ -17,7 +17,7 @@ Get **Sherman St** running, complete the first-launch System Readiness checklist
 
 ## 2. Connect Your AI Client (1 Click)
 
-1. Open **Settings (`⌘,`) → Connections & Tunnel** (or click the **Connection** pill in the top bar).
+1. Open **Settings → Connections & Tunnel** (or click the **Connection** pill in the top bar).
 2. Under **1-Click Local AI Apps & Coding Agents**, find your installed client (**Claude Desktop**, **Claude Code**, **OpenAI Codex**, **Gemini CLI**, **Cursor**, **VS Code**, or **Windsurf**) and click **Connect**.
    - Sherman St automatically creates a `.shermanst.bak` backup of your existing config and merges `sherman-st` cleanly without overwriting your other MCP servers.
 3. Alternatively, enable **Local Streamable HTTP MCP** (`http://127.0.0.1:48765/mcp`) with Bearer token auth for local SDKs, Ollama, LM Studio, or Python/TypeScript agents.

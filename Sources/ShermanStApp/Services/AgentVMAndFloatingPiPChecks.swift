@@ -940,9 +940,10 @@ func runAgentVMAndFloatingPiPChecks() -> String {
         backdropStore.trailSamples.isEmpty &&
         backdropStore.shockwaves.isEmpty &&
         ShermanAppKind.pinnedDockApps.contains(.atmosphere) &&
-        SettingsSection.allCases.count == 7 &&
+        SettingsSection.allCases.count == 8 &&
+        SettingsSection.allCases.contains(.updates) &&
         ExecutionTelemetryModel.maximumMetricSamples == 60,
-        "interaction model, BackdropStudioStore, Atmosphere dock item, 7 Settings categories & 60 telemetry samples verified"
+        "interaction model, BackdropStudioStore, Atmosphere dock item, 8 Settings categories & 60 telemetry samples verified"
     ) { return err }
 
     // checks: Dock hover vector magnification metrics + aligned Sherman Default preset

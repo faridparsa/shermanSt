@@ -175,10 +175,10 @@ func runDarwinTunnelPeerControlChannelChecks() -> String {
             TunnelPeerControlFrame(kind: .request, sequence: 1, payload: payload)
         ) else { preconditionFailure("length fixture must encode") }
         var header = Data(valid.prefix(TunnelPeerControlFrame.headerByteCount))
-        header[10] = 0
-        header[11] = 0x10
-        header[12] = 0
-        header[13] = 1
+        var overMaxBE = UInt32(TunnelPeerControlFrame.maximumPayloadBytes + 1).bigEndian
+        withUnsafeBytes(of: &overMaxBE) { raw in
+            for i in 0..<4 { header[10 + i] = raw[i] }
+        }
         check(writeAll(header, to: pair[1]), "oversized-header fixture is written")
         if case .failure(.invalidFrame(.invalidPayloadLength)) = channel.receive(expectedKind: .request) {
             check(true, "channel rejects oversized declared length before body allocation")

@@ -841,6 +841,7 @@ final class SSHGuestConnectionManager: ObservableObject {
         guard let resolvedID = targetID ?? resolvedSelectedProfileID() else {
             return
         }
+        ScopedPortForwardingManager.shared.closeAll(forTargetKey: resolvedID)
         let isFocused = (resolvedSelectedProfileID() == resolvedID)
         if isFocused {
             stopLivePreviewLoop()

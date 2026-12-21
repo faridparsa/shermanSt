@@ -3,6 +3,7 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 import ImageIO
+import ShermanStCore
 import UniformTypeIdentifiers
 
 /// Manages zero-interruption background control of a bound local macOS application across both
@@ -422,14 +423,124 @@ final class BackgroundAppSessionManager: ObservableObject {
         }
 
         SkyLightSPI.shared.primeAccessibilityIfNeeded(pid: target.pid, bundleIdentifier: target.bundleIdentifier)
-        return SkyLightSPI.shared.postBackgroundDrag(
+        return SkyLightSPI.shared.postBackgroundDragPolyline(
             pid: target.pid,
             windowID: target.windowID,
-            startGlobalPoint: startGlobal,
-            endGlobalPoint: endGlobal,
+            globalPoints: [startGlobal, endGlobal],
             button: button,
-            durationMs: durationMs
+            durationMs: durationMs,
+            interpolation: "linear"
         )
+    }
+
+    func performBoundMove(windowLocalX: Double, windowLocalY: Double, dwellMs: Int) -> String? {
+        guard let target = refreshBoundAppWindowMetadata() else {
+            return "No bound application is active."
+        }
+        if let block = checkBackgroundCompatibility(pid: target.pid, bundleID: target.bundleIdentifier, displayName: target.displayName) {
+            return block
+        }
+        let globalPoint = CGPoint(x: target.windowFrame.origin.x + windowLocalX, y: target.windowFrame.origin.y + windowLocalY)
+        recordAgentCursor(
+            normalizedX: target.windowFrame.width > 0 ? windowLocalX / target.windowFrame.width : 0.5,
+            normalizedY: target.windowFrame.height > 0 ? windowLocalY / target.windowFrame.height : 0.5,
+            label: "Hover"
+        )
+        if isOptedIntoSharedForeground(bundleID: target.bundleIdentifier) {
+            NSRunningApplication(processIdentifier: target.pid)?.activate(options: [])
+            return DarwinScreenAndGUIDriver.performMove(x: Double(globalPoint.x), y: Double(globalPoint.y), dwellMs: dwellMs)
+        }
+        return SkyLightSPI.shared.postBackgroundMove(pid: target.pid, windowID: target.windowID, globalPoint: globalPoint, dwellMs: dwellMs)
+    }
+
+    func performBoundDragPolyline(
+        windowLocalPoints: [GUIWaypoint],
+        button: String,
+        durationMs: Int,
+        interpolation: String
+    ) -> String? {
+        guard let target = refreshBoundAppWindowMetadata() else {
+            return "No bound application is active."
+        }
+        if let block = checkBackgroundCompatibility(pid: target.pid, bundleID: target.bundleIdentifier, displayName: target.displayName) {
+            return block
+        }
+        let globalWaypoints = windowLocalPoints.map {
+            GUIWaypoint(x: Double(target.windowFrame.origin.x) + $0.x, y: Double(target.windowFrame.origin.y) + $0.y)
+        }
+        if let last = windowLocalPoints.last {
+            recordAgentCursor(
+                normalizedX: target.windowFrame.width > 0 ? last.x / Double(target.windowFrame.width) : 0.5,
+                normalizedY: target.windowFrame.height > 0 ? last.y / Double(target.windowFrame.height) : 0.5,
+                label: "Drag"
+            )
+        }
+        if isOptedIntoSharedForeground(bundleID: target.bundleIdentifier) {
+            NSRunningApplication(processIdentifier: target.pid)?.activate(options: [])
+            return DarwinScreenAndGUIDriver.performDragPolyline(
+                waypoints: globalWaypoints,
+                button: button,
+                durationMs: durationMs,
+                interpolation: interpolation
+            )
+        }
+        SkyLightSPI.shared.primeAccessibilityIfNeeded(pid: target.pid, bundleIdentifier: target.bundleIdentifier)
+        return SkyLightSPI.shared.postBackgroundDragPolyline(
+            pid: target.pid,
+            windowID: target.windowID,
+            globalPoints: globalWaypoints.map(\.cgPoint),
+            button: button,
+            durationMs: durationMs,
+            interpolation: interpolation
+        )
+    }
+
+    func performBoundMouseTransition(
+        windowLocalX: Double,
+        windowLocalY: Double,
+        button: String,
+        modifiers: [String],
+        isDown: Bool
+    ) -> String? {
+        guard let target = refreshBoundAppWindowMetadata() else {
+            return "No bound application is active."
+        }
+        if let block = checkBackgroundCompatibility(pid: target.pid, bundleID: target.bundleIdentifier, displayName: target.displayName) {
+            return block
+        }
+        let globalPoint = CGPoint(x: target.windowFrame.origin.x + windowLocalX, y: target.windowFrame.origin.y + windowLocalY)
+        if isOptedIntoSharedForeground(bundleID: target.bundleIdentifier) {
+            NSRunningApplication(processIdentifier: target.pid)?.activate(options: [])
+            return DarwinScreenAndGUIDriver.performMouseButtonTransition(
+                x: Double(globalPoint.x),
+                y: Double(globalPoint.y),
+                button: button,
+                modifiers: modifiers,
+                isDown: isDown
+            )
+        }
+        return SkyLightSPI.shared.postBackgroundMouseTransition(
+            pid: target.pid,
+            windowID: target.windowID,
+            globalPoint: globalPoint,
+            button: button,
+            modifiers: modifiers,
+            isDown: isDown
+        )
+    }
+
+    func performBoundKeyTransition(key: String, isDown: Bool) -> String? {
+        guard let target = refreshBoundAppWindowMetadata() else {
+            return "No bound application is active."
+        }
+        if let block = checkBackgroundCompatibility(pid: target.pid, bundleID: target.bundleIdentifier, displayName: target.displayName) {
+            return block
+        }
+        if isOptedIntoSharedForeground(bundleID: target.bundleIdentifier) {
+            NSRunningApplication(processIdentifier: target.pid)?.activate(options: [])
+            return DarwinScreenAndGUIDriver.performKeyTransition(key: key, isDown: isDown)
+        }
+        return SkyLightSPI.shared.postBackgroundKeyTransition(pid: target.pid, windowID: target.windowID, key: key, isDown: isDown)
     }
 
     func performBoundType(text: String, pressEnter: Bool) -> String? {
@@ -525,7 +636,13 @@ final class BackgroundAppSessionManager: ObservableObject {
 
     // MARK: - Bound Window Capture
 
-    func captureBoundWindow(maxWidth: Int, format: String) async -> Result<ScreenCaptureOutput, NSError> {
+    func captureBoundWindow(
+        maxWidth: Int,
+        format: String,
+        region: ScreenRegion? = nil,
+        zoom: Double? = nil,
+        gridOverlay: Bool = false
+    ) async -> Result<ScreenCaptureOutput, NSError> {
         guard let target = refreshBoundAppWindowMetadata(), target.windowID != 0 else {
             return .failure(NSError(
                 domain: "ShermanSt.BackgroundApp",
@@ -533,7 +650,7 @@ final class BackgroundAppSessionManager: ObservableObject {
                 userInfo: [NSLocalizedDescriptionKey: "Bound application window is no longer available."]
             ))
         }
-        guard let cgImage = await SkyLightSPI.shared.captureWindowCGImage(windowID: target.windowID) else {
+        guard var cgImage = await SkyLightSPI.shared.captureWindowCGImage(windowID: target.windowID) else {
             return .failure(NSError(
                 domain: "ShermanSt.BackgroundApp",
                 code: 2,
@@ -543,13 +660,54 @@ final class BackgroundAppSessionManager: ObservableObject {
 
         let logicalW = max(1, Int(target.windowFrame.width))
         let logicalH = max(1, Int(target.windowFrame.height))
+        let fullBounds = CGRect(x: 0, y: 0, width: logicalW, height: logicalH)
+        let capturedRegionRect: CGRect?
+        if let region {
+            let intersected = region.cgRect.intersection(fullBounds)
+            guard !intersected.isNull, intersected.width >= 1, intersected.height >= 1 else {
+                return .failure(NSError(
+                    domain: "ShermanSt.BackgroundApp",
+                    code: 5,
+                    userInfo: [NSLocalizedDescriptionKey: "COORDINATES_OUT_OF_BOUNDS: Region is outside bound window dimensions (\(logicalW)x\(logicalH))."]
+                ))
+            }
+            capturedRegionRect = intersected
+            let pxScaleX = Double(cgImage.width) / Double(logicalW)
+            let pxScaleY = Double(cgImage.height) / Double(logicalH)
+            let pxRect = CGRect(
+                x: (intersected.origin.x * pxScaleX).rounded(),
+                y: (intersected.origin.y * pxScaleY).rounded(),
+                width: max(1, (intersected.width * pxScaleX).rounded()),
+                height: max(1, (intersected.height * pxScaleY).rounded())
+            )
+            if let cropped = cgImage.cropping(to: pxRect) {
+                cgImage = cropped
+            }
+        } else {
+            capturedRegionRect = nil
+        }
+
         let clampedMaxWidth = min(max(320, maxWidth), 1920)
-        let scaledImage: CGImage
-        if cgImage.width > clampedMaxWidth {
-            let scale = Double(clampedMaxWidth) / Double(cgImage.width)
+        var scaledImage: CGImage
+        let targetPixelWidth: Int
+        if let capturedRegionRect {
+            let z = min(max(zoom ?? 1.0, 1.0), 4.0)
+            targetPixelWidth = min(clampedMaxWidth, max(16, Int(round(capturedRegionRect.width * z))))
+        } else {
+            targetPixelWidth = clampedMaxWidth
+        }
+        if cgImage.width != targetPixelWidth && (cgImage.width > targetPixelWidth || zoom != nil) {
+            let scale = Double(targetPixelWidth) / Double(max(1, cgImage.width))
             scaledImage = Self.resizeCGImage(cgImage, scale: scale) ?? cgImage
         } else {
             scaledImage = cgImage
+        }
+
+        if gridOverlay, let annotated = DarwinScreenAndGUIDriver.drawCoordinateGridOverlay(
+            on: scaledImage,
+            logicalOriginRect: capturedRegionRect ?? fullBounds
+        ) {
+            scaledImage = annotated
         }
 
         let isPNG = format.lowercased() == "png"
@@ -582,7 +740,9 @@ final class BackgroundAppSessionManager: ObservableObject {
             scaleFactor: scaleFactor,
             imageWidth: scaledImage.width,
             imageHeight: scaledImage.height,
-            redactedWindowCount: 0
+            redactedWindowCount: 0,
+            regionRect: capturedRegionRect,
+            cgImage: scaledImage
         ))
     }
 

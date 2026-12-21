@@ -128,8 +128,10 @@ func runGUISupervisionPolicyChecks() async -> String {
     }
     check(oobLogged, "out-of-bounds gui.click is logged as blocked in LocalActivityLog")
 
-    // Kill-switch test via HUDController
+    // Kill-switch test via HUDController + IsolatedInputHoldTracker auto-release
     _ = authority.startLocalGUISession(duration: .fiveMinutes, now: Date())
+    _ = IsolatedInputHoldTracker.shared.recordMouseDown(scopeID: .defaultScope, button: "left", x: 100, y: 100, targetMode: .hostMac, maxHoldSeconds: 15.0)
+    _ = IsolatedInputHoldTracker.shared.recordKeyDown(scopeID: .defaultScope, key: "shift", targetMode: .hostMac, maxHoldSeconds: 15.0)
     await MainActor.run {
         hud.syncWithAuthority(actionSummary: "test")
     }
@@ -138,10 +140,75 @@ func runGUISupervisionPolicyChecks() async -> String {
         hud.triggerEmergencyKillSwitch()
     }
     check(authority.guiSessionSnapshot(now: Date()) == nil, "HUD emergency kill-switch revokes active session")
+    check(IsolatedInputHoldTracker.shared.activeHolds().isEmpty, "HUD emergency kill-switch releases all active input holds")
     let killLogged = await MainActor.run {
         activityLog.entries.contains { $0.operation == "gui.kill_switch" && $0.outcome == .blocked }
     }
     check(killLogged, "HUD emergency kill-switch records audit entry")
+
+    // WindowManagementService excludes Sherman St PID & hard-blocks quitting Sherman St / Finder
+    let windowList = await MainActor.run {
+        WindowManagementService.listWindows(
+            appBundleID: nil,
+            includeMinimized: true,
+            virtualDisplayID: nil,
+            virtualDisplayBounds: nil,
+            sensitivePolicy: SupervisedGUISensitiveAppPolicy()
+        )
+    }
+    check(!windowList.contains(where: { $0.pid == ownPID }), "WindowManagementService excludes Sherman St's own PID")
+    let finderQuitBlocked = await MainActor.run {
+        if case .failure = WindowManagementService.validateQuitTarget(bundleIdentifier: "com.apple.finder", profile: nil, allowlistStore: AppAllowlistStore.shared) {
+            return true
+        }
+        return false
+    }
+    check(finderQuitBlocked, "WindowManagementService hard-blocks quitting Finder")
+
+    // clipboard.read(scope: 'host') escalates for explicit one-use local approval even inside active session
+    _ = authority.startLocalGUISession(duration: .fiveMinutes, now: Date())
+    let scopedProfileStore = await MainActor.run {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("shermanst-clip-\(UUID().uuidString.lowercased())", isDirectory: true)
+        let s = ScopedProfileStore(baseDirectoryURL: dir, migrateLegacyDefaults: false)
+        s.applyPreset(.fullSupervisedDesktop, to: ProfileScopeID(connectionID: .genericDefault, targetID: .localMac))
+        return s
+    }
+    let clipDispatcher = CanonicalToolDispatcher(
+        authority: authority,
+        mountedVolumeService: nil,
+        approvalCenterModel: approvalModel,
+        activityLog: activityLog,
+        hudController: hud,
+        scopedProfileStore: scopedProfileStore
+    )
+    let declineTask = Task { @MainActor in
+        for _ in 0..<40 {
+            if let ch = approvalModel.pendingChallenges.first {
+                await approvalModel.decline(challengeID: ch.id)
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        return false
+    }
+    let hostClipReq: [String: Any] = [
+        "jsonrpc": "2.0",
+        "id": "clip-host-1",
+        "method": "tools/call",
+        "params": [
+            "_meta": [
+                "io.modelcontextprotocol/protocolVersion": CanonicalMCPRequestAdmission.protocolVersion,
+                "io.modelcontextprotocol/clientCapabilities": [String: Any]()
+            ],
+            "name": "clipboard.read",
+            "arguments": ["scope": "host"]
+        ]
+    ]
+    let hostClipData = (try? JSONSerialization.data(withJSONObject: hostClipReq)) ?? Data()
+    let hostClipResp = await clipDispatcher.dispatchRawToolCall(hostClipData, transport: .localStdio, connectionID: .genericDefault)
+    let declinedChallenge = await declineTask.value
+    check(declinedChallenge && hostClipResp.status == "tool_error", "clipboard.read(scope:'host') escalates for explicit local approval and fails closed on decline")
+    _ = authority.revokeGUISession()
 
     if failures.isEmpty {
         return "PASS: \(passed) GUI supervision policy checks"

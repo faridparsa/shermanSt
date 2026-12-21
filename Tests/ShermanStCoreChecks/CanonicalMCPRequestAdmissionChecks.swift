@@ -193,7 +193,7 @@ func runCanonicalMCPRequestAdmissionChecks() -> Int {
     check(CanonicalMCPRequestAdmission.validate(toolCall(name: "run.complete", arguments: ["summary": "Done", "outcome": "unknown"])) == .failure(.invalidArguments), "run.complete rejects unsupported outcome enum")
 
     if case let .success(click) = CanonicalMCPRequestAdmission.validate(toolCall(name: "gui.click", arguments: ["x": 640, "y": 420, "button": "double", "modifiers": ["cmd", "shift"]])) {
-        check(click.payload == .guiClick(x: 640, y: 420, button: "double", modifiers: ["cmd", "shift"], coordinateSpace: "logical", displayGeneration: nil), "gui.click decodes coordinates, button, and modifiers")
+        check(click.payload == .guiClick(x: 640, y: 420, button: "double", modifiers: ["cmd", "shift"], coordinateSpace: "logical", displayGeneration: nil, captureID: nil, autoClickThrough: false), "gui.click decodes coordinates, button, and modifiers")
     } else {
         check(false, "valid gui.click request validates")
     }
@@ -205,7 +205,12 @@ func runCanonicalMCPRequestAdmissionChecks() -> Int {
     } else {
         check(false, "valid gui.type request validates")
     }
-    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "gui.type", arguments: ["text": String(repeating: "a", count: 4_097)])) == .failure(.invalidArguments), "gui.type rejects text exceeding 4,096 chars")
+    if case let .success(longTyped) = CanonicalMCPRequestAdmission.validate(toolCall(name: "gui.type", arguments: ["text": String(repeating: "a", count: 8_192)])) {
+        check(longTyped.operation == .guiType, "gui.type accepts large text > 4,096 chars (up to 65,536 chars)")
+    } else {
+        check(false, "gui.type accepts > 4,096 chars")
+    }
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "gui.type", arguments: ["text": String(repeating: "a", count: 65_537)])) == .failure(.invalidArguments), "gui.type rejects text exceeding 65,536 chars")
 
     if case let .success(hotkey) = CanonicalMCPRequestAdmission.validate(toolCall(name: "gui.hotkey", arguments: ["keys": ["cmd", "l"]])) {
         check(hotkey.payload == .guiHotkey(keys: ["cmd", "l"]), "gui.hotkey decodes key array")
@@ -372,15 +377,22 @@ func runCanonicalMCPRequestAdmissionChecks() -> Int {
         if case let .success(scrollSpace) = CanonicalMCPRequestAdmission.validate(
             toolCall(name: "gui.scroll", arguments: ["x": 100, "y": 200, "delta_y": -50, "coordinate_space": space, "display_generation": 42])
         ) {
-            check(scrollSpace.payload == .guiScroll(x: 100, y: 200, deltaX: 0, deltaY: -50, coordinateSpace: space, displayGeneration: 42), "gui.scroll accepts coordinate_space=\(space) + display_generation")
+            check(scrollSpace.payload == .guiScroll(x: 100, y: 200, deltaX: 0, deltaY: -50, coordinateSpace: space, displayGeneration: 42, captureID: nil), "gui.scroll accepts coordinate_space=\(space) + display_generation")
         } else {
             check(false, "gui.scroll must accept coordinate_space=\(space) + display_generation")
         }
     }
+    if case let .success(scrollDir) = CanonicalMCPRequestAdmission.validate(
+        toolCall(name: "gui.scroll", arguments: ["x": 100, "y": 200, "direction": "down", "amount": 12])
+    ) {
+        check(scrollDir.payload == .guiScroll(x: 100, y: 200, deltaX: 0, deltaY: -12, coordinateSpace: "logical", displayGeneration: nil, captureID: nil), "gui.scroll direction='down' translates to negative deltaY")
+    } else {
+        check(false, "gui.scroll direction sugar must validate")
+    }
     if case let .success(clickGenOnly) = CanonicalMCPRequestAdmission.validate(
         toolCall(name: "gui.click", arguments: ["x": 10, "y": 20, "display_generation": 7])
     ) {
-        check(clickGenOnly.payload == .guiClick(x: 10, y: 20, button: "left", modifiers: [], coordinateSpace: "logical", displayGeneration: 7), "gui.click accepts display_generation alone")
+        check(clickGenOnly.payload == .guiClick(x: 10, y: 20, button: "left", modifiers: [], coordinateSpace: "logical", displayGeneration: 7, captureID: nil, autoClickThrough: false), "gui.click accepts display_generation alone")
     } else {
         check(false, "gui.click must accept display_generation alone")
     }
@@ -403,9 +415,20 @@ func runCanonicalMCPRequestAdmissionChecks() -> Int {
             "coordinate_space": "image", "display_generation": 5
         ])
     ) {
-        check(dragReq.payload == .guiDrag(startX: 100, startY: 150, endX: 400, endY: 350, button: "left", durationMs: 300, coordinateSpace: "image", displayGeneration: 5), "gui.drag validates all fields cleanly")
+        check(dragReq.payload == .guiDrag(points: [GUIWaypoint(x: 100, y: 150), GUIWaypoint(x: 400, y: 350)], button: "left", durationMs: 300, interpolation: "linear", coordinateSpace: "image", displayGeneration: 5, captureID: nil), "gui.drag validates all fields cleanly")
     } else {
         check(false, "valid gui.drag must validate")
+    }
+    if case let .success(polyDragReq) = CanonicalMCPRequestAdmission.validate(
+        toolCall(name: "gui.drag", arguments: [
+            "points": [["x": 10, "y": 10], ["x": 50, "y": 80], ["x": 100, "y": 20]],
+            "interpolation": "smooth",
+            "capture_id": "cap-abc123"
+        ])
+    ) {
+        check(polyDragReq.payload == .guiDrag(points: [GUIWaypoint(x: 10, y: 10), GUIWaypoint(x: 50, y: 80), GUIWaypoint(x: 100, y: 20)], button: "left", durationMs: 300, interpolation: "smooth", coordinateSpace: "logical", displayGeneration: nil, captureID: "cap-abc123"), "gui.drag accepts multi-waypoint points with smooth interpolation and capture_id")
+    } else {
+        check(false, "gui.drag points array must validate")
     }
     check(
         CanonicalMCPRequestAdmission.validate(
@@ -460,6 +483,55 @@ func runCanonicalMCPRequestAdmissionChecks() -> Int {
             toolCall(name: "target.select", arguments: ["target_id": "not-a-valid-target"])
         ) == .failure(.invalidArguments),
         "target.select rejects malformed target_id"
+    )
+
+    // v1.3 Wave 1 closed schemas: screen.capture(region/zoom/grid), gui.inspect, gui.click_element, screen.ocr, window.*, gui.move/mouse_down/key_down/cursor, clipboard.*
+    if case let .success(capRegion) = CanonicalMCPRequestAdmission.validate(
+        toolCall(name: "screen.capture", arguments: ["region": ["x": 10, "y": 20, "width": 300, "height": 200], "zoom": 2.0, "grid_overlay": true])
+    ) {
+        check(capRegion.operation == .screenCapture, "screen.capture validates region, zoom, and grid_overlay")
+    } else {
+        check(false, "screen.capture with region/zoom/grid_overlay must validate")
+    }
+    if case let .success(inspectReq) = CanonicalMCPRequestAdmission.validate(
+        toolCall(name: "gui.inspect", arguments: ["app_bundle_id": "com.apple.Safari", "max_depth": 6, "interactive_only": true])
+    ) {
+        check(inspectReq.operation == .guiInspect, "gui.inspect validates bounded parameters")
+    } else {
+        check(false, "gui.inspect must validate")
+    }
+    check(
+        CanonicalMCPRequestAdmission.validate(
+            toolCall(name: "gui.click_element", arguments: ["button": "left"])
+        ) == .failure(.invalidArguments),
+        "gui.click_element rejects missing element_id and selector"
+    )
+    if case let .success(waitReq) = CanonicalMCPRequestAdmission.validate(
+        toolCall(name: "screen.wait_for", arguments: ["condition": "text", "query": "Ready", "timeout_seconds": 5.0])
+    ) {
+        check(waitReq.operation == .screenWaitFor, "screen.wait_for validates text condition")
+    } else {
+        check(false, "screen.wait_for must validate")
+    }
+    if case let .success(winMoveReq) = CanonicalMCPRequestAdmission.validate(
+        toolCall(name: "window.move", arguments: ["app_bundle_id": "com.apple.TextEdit", "destination": "virtual_display"])
+    ) {
+        check(winMoveReq.operation == .windowMove, "window.move validates destination virtual_display")
+    } else {
+        check(false, "window.move must validate")
+    }
+    if case let .success(clipReq) = CanonicalMCPRequestAdmission.validate(
+        toolCall(name: "clipboard.write", arguments: ["text": "notes", "scope": "agent"])
+    ) {
+        check(clipReq.operation == .clipboardWrite && clipReq.payload == .clipboardWrite(text: "notes", scope: "agent"), "clipboard.write validates agent scope")
+    } else {
+        check(false, "clipboard.write must validate")
+    }
+    check(
+        CanonicalMCPRequestAdmission.validate(
+            toolCall(name: "clipboard.read", arguments: ["scope": "invalid"])
+        ) == .failure(.invalidArguments),
+        "clipboard.read rejects unknown scope"
     )
 
     return checks

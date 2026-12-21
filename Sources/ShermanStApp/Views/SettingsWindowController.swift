@@ -10,6 +10,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case miniHUDAndSecurity = "Mini HUD & Security"
     case terminalSupervision = "Terminal Supervision"
     case guiAndVM = "GUI Supervision"
+    case updates = "Updates"
 
     var id: String { rawValue }
 
@@ -22,6 +23,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .miniHUDAndSecurity: return "shield.lefthalf.filled"
         case .terminalSupervision: return "terminal"
         case .guiAndVM: return "display.2"
+        case .updates: return "arrow.down.circle"
         }
     }
 
@@ -34,6 +36,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .miniHUDAndSecurity: return ObsidianPalette.amber
         case .terminalSupervision: return ObsidianPalette.teal
         case .guiAndVM: return ObsidianPalette.cyan
+        case .updates: return ObsidianPalette.emerald
         }
     }
 }
@@ -212,6 +215,7 @@ struct SettingsAppContentView: View {
     @StateObject private var tunnelModel = TunnelConnectionSettingsModel()
     @StateObject private var securityModel = SecuritySettingsModel()
     @StateObject private var appsModel = AppsSettingsModel()
+    @ObservedObject private var updateChecker = GitHubReleaseUpdateChecker.shared
 
     var body: some View {
         HStack(spacing: 0) {
@@ -345,6 +349,8 @@ struct SettingsAppContentView: View {
                         terminalSupervisionContent
                     case .guiAndVM:
                         guiAndVMContent
+                    case .updates:
+                        updatesContent
                     }
                 }
                 .padding(24)
@@ -362,6 +368,108 @@ struct SettingsAppContentView: View {
             #if arch(arm64)
             agentVMManager.refreshInstallationStatus()
             #endif
+        }
+    }
+
+    // MARK: - 8. Updates
+
+    private var updatesContent: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            sectionHeader(
+                codeTag: "// SOFTWARE UPDATES",
+                title: "In-App Release Update Checker",
+                subtitle: "Compare your installed Sherman St version against published GitHub Releases (zero telemetry; automatic check is opt-in)."
+            )
+
+            ThemedSurfaceCard(themeStore: themeStore) {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 12) {
+                        TintedIconBadge(systemName: "arrow.down.circle.fill", color: ObsidianPalette.emerald, size: 30)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Sherman St v\(updateChecker.currentAppVersion)")
+                                .font(.headline)
+                            Text(updateChecker.lastCheckedAt.map { "Last checked \(RelativeDateTimeFormatter().localizedString(for: $0, relativeTo: Date()))" } ?? "Not checked in this session yet")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        ObsidianActionButton(
+                            title: updateChecker.isChecking ? "Checking..." : "Check for Updates",
+                            symbol: "arrow.clockwise",
+                            tint: ObsidianPalette.cyan,
+                            compact: true
+                        ) {
+                            Task { await updateChecker.checkNow() }
+                        }
+                        .disabled(updateChecker.isChecking)
+                    }
+
+                    Toggle("Check daily on launch (opt-in, GitHub Releases API only)", isOn: $updateChecker.autoCheckDailyEnabled)
+                        .font(.caption)
+                        .toggleStyle(.obsidian(tint: ObsidianPalette.emerald))
+
+                    if let err = updateChecker.errorMessage {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(ObsidianPalette.amber)
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(ObsidianPalette.amber)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    if let eval = updateChecker.evaluation {
+                        Divider().overlay(Color.white.opacity(0.08))
+                        HStack(spacing: 8) {
+                            Image(systemName: eval.status == .updateAvailable ? "sparkles" : "checkmark.seal.fill")
+                                .foregroundStyle(eval.status == .updateAvailable ? ObsidianPalette.cyan : ObsidianPalette.emerald)
+                            Text(eval.summary)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            ObsidianActionButton(title: "Open Release Page", symbol: "arrow.up.right.square", tint: ObsidianPalette.cyan, compact: true) {
+                                updateChecker.openReleasePage()
+                            }
+                        }
+
+                        if let dmg = updateChecker.recommendedDMGAsset {
+                            HStack(spacing: 8) {
+                                Text("ASSET: \(dmg.name)")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Spacer()
+                                if let sha = dmg.sha256 ?? eval.latestRelease.expectedSHA256 {
+                                    Text("SHA-256: \(String(sha.prefix(16)))…")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(ObsidianPalette.emerald)
+                                        .lineLimit(1)
+                                    ObsidianActionButton(title: "Copy SHA-256", symbol: "doc.on.doc", tint: ObsidianPalette.teal, compact: true) {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(sha, forType: .string)
+                                    }
+                                }
+                            }
+                        }
+
+                        if !eval.latestRelease.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("// RELEASE NOTES")
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(ObsidianPalette.cyan)
+                                Text(eval.latestRelease.body)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(10)
+                                    .background(ObsidianPalette.terminalBg, in: RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

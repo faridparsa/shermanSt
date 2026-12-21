@@ -180,6 +180,48 @@ assert tool_names == [
     "session.wait",
     "target.list",
     "target.select",
+    "gui.inspect",
+    "gui.click_element",
+    "gui.type_element",
+    "screen.ocr",
+    "screen.wait_for",
+    "app.list",
+    "app.quit",
+    "window.list",
+    "window.focus",
+    "window.move",
+    "window.resize",
+    "window.minimize",
+    "gui.move",
+    "gui.mouse_down",
+    "gui.mouse_up",
+    "gui.key_down",
+    "gui.key_up",
+    "gui.cursor",
+    "clipboard.read",
+    "clipboard.write",
+    "browser.navigate",
+    "browser.read_dom",
+    "browser.click",
+    "browser.fill",
+    "browser.eval_js",
+    "file.stat",
+    "file.mkdir",
+    "file.copy",
+    "file.rename",
+    "file.edit",
+    "file.search",
+    "file.grep",
+    "terminal.spawn",
+    "terminal.stdin",
+    "terminal.poll",
+    "macos.applescript",
+    "windows.registry_read",
+    "session.record_start",
+    "session.record_stop",
+    "target.forward_port",
+    "target.list_forwards",
+    "target.close_forward",
 ], tool_names
 assert "file.permanent_delete" not in tool_names
 assert by_id[4]["error"]["code"] == -32022
@@ -196,7 +238,7 @@ unterminated = run_with_peer('{"jsonrpc":"2.0"}')
 assert unterminated.returncode == 1
 assert unterminated.stdout == ""
 
-oversized = run_with_peer("x" * 1_048_577)
+oversized = run_with_peer("x" * (8 * 1_048_576 + 1))
 assert oversized.returncode == 1
 assert oversized.stdout == ""
 
@@ -263,5 +305,5 @@ for peer_mode, expected_code in (
     assert replay_response["error"]["code"] == expected_code, (peer_mode, replay_response)
     assert "result" not in replay_response, (peer_mode, replay_response)
 
-print("PASS: MCP stdio framing/discovery, 20-tool vocabulary (permanent_delete omitted), app peer handshake, framed tools/call forwarding, disabled/reserved/duplicate/reconciliation rejection, fail-closed peer loss/rejection, and inherited-key rejection")
+print("PASS: MCP stdio framing/discovery, 62-tool vocabulary (permanent_delete omitted), app peer handshake, framed tools/call forwarding, disabled/reserved/duplicate/reconciliation rejection, fail-closed peer loss/rejection, and inherited-key rejection")
 PYTEST

@@ -194,7 +194,7 @@ actor CanonicalLocalOperationPlanResolver {
         now: Date = Date()
     ) async -> Result<ResolvedCanonicalProtectedRead, CanonicalLocalPlanResolutionError> {
         guard request.operation == .fileRead,
-              case let .fileRead(rootIdentifier, relativePath) = request.payload else {
+              case let .fileRead(rootIdentifier, relativePath, _, _, _) = request.payload else {
             return .failure(.unsupportedOperation)
         }
         guard Self.isSHA256(request.requestDigest),
@@ -310,7 +310,16 @@ actor CanonicalLocalOperationPlanResolver {
              .screenCapture, .guiClick, .guiDrag, .guiType, .guiHotkey, .guiScroll,
              .runStart, .runComplete,
              .bridgePushToTarget, .bridgePullFromTarget, .sessionWait,
-             .targetList, .targetSelect:
+             .targetList, .targetSelect,
+             .guiInspect, .guiClickElement, .guiTypeElement, .screenOCR, .screenWaitFor,
+             .appList, .appQuit, .windowList, .windowFocus, .windowMove, .windowResize, .windowMinimize,
+             .guiMove, .guiMouseDown, .guiMouseUp, .guiKeyDown, .guiKeyUp, .guiCursor,
+             .clipboardRead, .clipboardWrite,
+             .browserNavigate, .browserReadDOM, .browserClick, .browserFill, .browserEvalJS,
+             .fileStat, .fileMkdir, .fileCopy, .fileRename, .fileEdit, .fileSearch, .fileGrep,
+             .terminalSpawn, .terminalStdin, .terminalPoll,
+             .macosApplescript, .windowsRegistryRead, .sessionRecordStart, .sessionRecordStop,
+             .targetForwardPort, .targetListForwards, .targetCloseForward:
             payloadValues = [request.operation.rawValue]
         }
         let values = [

@@ -87,6 +87,8 @@ final class ProjectsAndFilesViewModel: ObservableObject {
     @Published var notesOutcomeDraft: ShermanRunOutcome? = nil
     @Published var notesHighlightsDraft: String = ""
     @Published var presentedExport: PresentedRunExportSheet?
+    @Published var auditBundleStatusMessage: String?
+    @Published var exportedAuditBundleURL: URL?
     @Published var splitFractions: [ProjectsModuleTab: Double] = {
         var map: [ProjectsModuleTab: Double] = [:]
         for tab in ProjectsModuleTab.allCases {
@@ -1100,7 +1102,30 @@ struct ProjectsAndFilesModuleView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     Spacer(minLength: 6)
-                    if let run = targetRun {
+                    if let auditMsg = model.auditBundleStatusMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "shippingbox.fill")
+                            .font(.caption)
+                            .foregroundStyle(ObsidianPalette.emerald)
+                        Text(auditMsg)
+                            .font(.caption)
+                            .lineLimit(1)
+                        Spacer()
+                        if let url = model.exportedAuditBundleURL {
+                            ObsidianActionButton(title: "Reveal in Finder", symbol: "folder", tint: ObsidianPalette.emerald, compact: true) {
+                                NSWorkspace.shared.activateFileViewerSelecting([url])
+                            }
+                        }
+                        ObsidianActionButton(title: "Dismiss", tint: .secondary, compact: true) {
+                            model.auditBundleStatusMessage = nil
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(ObsidianPalette.emerald.opacity(0.10))
+                }
+
+                if let run = targetRun {
                         HStack(spacing: 5) {
                             ObsidianActionButton(title: "Edit Notes", symbol: "square.and.pencil", tint: ObsidianPalette.cyan, compact: true) {
                                 if model.editingNotesRunID == run.id {
@@ -1117,6 +1142,24 @@ struct ProjectsAndFilesModuleView: View {
                                 )
                             }
                             .help("Export this run as PDF, DOCX, HTML ZIP, Markdown, or JSON")
+
+                            ObsidianActionButton(title: "Export Audit Bundle", symbol: "shippingbox.fill", tint: ObsidianPalette.emerald, compact: true) {
+                                RunAuditBundleExporter.presentSavePanelAndExport(
+                                    project: workspaceManager.activeProject,
+                                    run: run,
+                                    workspaceManager: workspaceManager
+                                ) { result in
+                                    switch result {
+                                    case let .success(exported):
+                                        model.exportedAuditBundleURL = exported.zipURL
+                                        model.auditBundleStatusMessage = "Audit Bundle saved: \(exported.zipURL.lastPathComponent) (\(exported.assetCount) assets)"
+                                    case let .failure(err):
+                                        model.exportedAuditBundleURL = nil
+                                        model.auditBundleStatusMessage = err.localizedDescription
+                                    }
+                                }
+                            }
+                            .help("Create a standalone offline Run Audit Bundle (.zip with Obsidian HTML report, SVG reticles & SHA-256 manifest)")
 
                             Button {
                                 workspaceManager.openManagedEntryInDefaultApp(relativePath: "projects/\(workspaceManager.activeProject.slug)/runs/\(run.folderName)/trace.json")
@@ -1140,6 +1183,29 @@ struct ProjectsAndFilesModuleView: View {
                 .padding(.vertical, 6)
 
                 Divider().overlay(Color.white.opacity(0.06))
+
+                if let auditMsg = model.auditBundleStatusMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "shippingbox.fill")
+                            .font(.caption)
+                            .foregroundStyle(ObsidianPalette.emerald)
+                        Text(auditMsg)
+                            .font(.caption)
+                            .lineLimit(1)
+                        Spacer()
+                        if let url = model.exportedAuditBundleURL {
+                            ObsidianActionButton(title: "Reveal in Finder", symbol: "folder", tint: ObsidianPalette.emerald, compact: true) {
+                                NSWorkspace.shared.activateFileViewerSelecting([url])
+                            }
+                        }
+                        ObsidianActionButton(title: "Dismiss", tint: .secondary, compact: true) {
+                            model.auditBundleStatusMessage = nil
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(ObsidianPalette.emerald.opacity(0.10))
+                }
 
                 if let run = targetRun {
                     runBriefAndResultCard(for: run)

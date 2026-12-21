@@ -21,7 +21,7 @@ struct HTTPBearerClientBinding: Equatable, Sendable {
 final class LocalHTTPMCPServer: @unchecked Sendable {
     static let defaultPort: UInt16 = 48765
     static let validPortRange: ClosedRange<UInt16> = 48000...59999
-    static let maximumBodyBytes = 2_097_152
+    static let maximumBodyBytes = 8 * 1_048_576
     static let maximumHeaderBytes = 32_768
     static let tokenByteCount = 32
 

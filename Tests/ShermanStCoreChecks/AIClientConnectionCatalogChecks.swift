@@ -164,16 +164,23 @@ func runAIClientConnectionCatalogChecks() -> Int {
     // 6. Shared MCP catalog integrity & HTTP snippet
     let toolNames = ShermanStMCPCatalog.v1ToolDefinitions.compactMap { $0["name"] as? String }
     require(
-        toolNames.count == 20 &&
+        toolNames.count == 62 &&
             toolNames.contains("target.list") &&
             toolNames.contains("target.select") &&
             toolNames.contains("gui.drag") &&
+            toolNames.contains("gui.inspect") &&
+            toolNames.contains("screen.ocr") &&
+            toolNames.contains("window.list") &&
+            toolNames.contains("clipboard.read") &&
             toolNames.contains("terminal.cancel") &&
             toolNames.contains("bridge.push_to_target") &&
             toolNames.contains("bridge.pull_from_target") &&
             toolNames.contains("session.wait") &&
+            toolNames.contains("browser.navigate") &&
+            toolNames.contains("file.edit") &&
+            toolNames.contains("terminal.spawn") &&
             !toolNames.contains("file.permanent_delete"),
-        "ShermanStMCPCatalog exposes 20 active tools (including target.*, gui.drag, terminal.cancel, bridge.* and session.wait) and excludes file.permanent_delete"
+        "ShermanStMCPCatalog exposes 62 active tools (including Wave 3 audit, update, recording, port-forward & platform tools) and excludes file.permanent_delete"
     )
     let httpSnippet = AIClientConfigMerger.streamableHTTPSnippet(port: 48765, bearerToken: "abc123")
     require(httpSnippet.contains("http://127.0.0.1:48765/mcp") && httpSnippet.contains("Bearer abc123"), "streamableHTTPSnippet emits loopback URL and Bearer header")

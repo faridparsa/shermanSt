@@ -261,6 +261,14 @@ enum GuestAgentRuntime {
         }
     }
 
+    private static func jsonText(_ object: [String: Any]) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .prettyPrinted]),
+              let str = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return str
+    }
+
     static func buildHelloMetadata(session: GuestAgentSessionState) async -> [String: AgentVMJSONValue] {
         let displays = activeDisplayBounds()
         let primaryDisplay = displays.first
@@ -361,6 +369,25 @@ enum GuestAgentRuntime {
             guard let relPath = request.arguments["path"]?.stringValue else {
                 return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "file.read requires path.")
             }
+            if request.arguments["offset"] != nil || request.arguments["length"] != nil {
+                let offset = Int64(max(0, request.arguments["offset"]?.intValue ?? 0))
+                let length = min(max(1, request.arguments["length"]?.intValue ?? Wave2FileConstants.defaultChunkReadBytes), Wave2FileConstants.maxChunkReadBytes)
+                do {
+                    let chunk = try ProjectWorkspaceStore().readFileChunk(rootURL: session.pinnedFS.rootURL, relativePath: relPath, offset: offset, length: length)
+                    let b64 = chunk.data.base64EncodedString()
+                    let meta: [String: AgentVMJSONValue] = [
+                        "path": .string(relPath),
+                        "size_bytes": .int(chunk.data.count),
+                        "total_size": .int(Int(clamping: chunk.totalSize)),
+                        "offset": .int(Int(clamping: chunk.offset)),
+                        "eof": .bool(chunk.eof),
+                        "content_base64": .string(b64)
+                    ]
+                    return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: b64, metadata: meta)
+                } catch {
+                    return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: error.localizedDescription)
+                }
+            }
             do {
                 let res = try session.pinnedFS.readFile(relPath)
                 return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: res.base64, metadata: res.metadata)
@@ -369,13 +396,253 @@ enum GuestAgentRuntime {
             }
 
         case "file.write":
-            guard let relPath = request.arguments["path"]?.stringValue,
-                  let content = request.arguments["content"]?.stringValue else {
+            guard let relPath = request.arguments["path"]?.stringValue else {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "file.write requires path and content.")
+            }
+            if request.arguments["content_base64"] != nil || request.arguments["mode"] != nil {
+                let bytes: Data
+                if let b64 = request.arguments["content_base64"]?.stringValue {
+                    guard let decoded = Data(base64Encoded: b64) else {
+                        return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "Invalid base64 payload.")
+                    }
+                    bytes = decoded
+                } else if let txt = request.arguments["content"]?.stringValue {
+                    bytes = Data(txt.utf8)
+                } else {
+                    return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "file.write requires content.")
+                }
+                let modeRaw = request.arguments["mode"]?.stringValue ?? "overwrite"
+                let mode = FileWriteMode(rawValue: modeRaw) ?? .overwrite
+                do {
+                    let wr = try ProjectWorkspaceStore().writeFileWithMode(rootURL: session.pinnedFS.rootURL, relativePath: relPath, data: bytes, mode: mode, ensureDirectories: true)
+                    let meta: [String: AgentVMJSONValue] = [
+                        "path": .string(relPath),
+                        "bytes_written": .int(wr.bytesWritten),
+                        "total_size": .int(Int(clamping: wr.totalSize)),
+                        "sha256": .string(wr.sha256)
+                    ]
+                    return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: "written", metadata: meta)
+                } catch ProjectWorkspaceFSError.targetAlreadyExists {
+                    return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "TARGET_ALREADY_EXISTS: '\(relPath)' already exists.")
+                } catch {
+                    return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: error.localizedDescription)
+                }
+            }
+            guard let content = request.arguments["content"]?.stringValue else {
                 return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "file.write requires path and content.")
             }
             do {
                 let meta = try session.pinnedFS.writeFileAtomic(relPath, data: Data(content.utf8))
                 return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: "written", metadata: meta)
+            } catch {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: error.localizedDescription)
+            }
+
+        case "file.stat":
+            let relPath = request.arguments["path"]?.stringValue ?? "."
+            let includeSHA = request.arguments["include_sha256"]?.boolValue ?? false
+            do {
+                let st = try ProjectWorkspaceStore().statEntry(rootURL: session.pinnedFS.rootURL, relativePath: relPath, includeSHA256: includeSHA)
+                var obj: [String: Any] = [
+                    "status": "ok",
+                    "path": relPath,
+                    "exists": st.exists,
+                    "kind": st.kind,
+                    "size_bytes": st.sizeBytes,
+                    "is_read_only_root": false
+                ]
+                if let mod = st.modifiedAt { obj["modified_at"] = ISO8601DateFormatter().string(from: mod) }
+                if let oct = st.permissionsOctal { obj["permissions_octal"] = oct }
+                if let sha = st.sha256 { obj["sha256"] = sha }
+                let json = Self.jsonText(obj)
+                return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: json, metadata: nil)
+            } catch {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: error.localizedDescription)
+            }
+
+        case "file.mkdir":
+            guard let relPath = request.arguments["path"]?.stringValue else {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "file.mkdir requires path.")
+            }
+            let recursive = request.arguments["recursive"]?.boolValue ?? true
+            do {
+                try ProjectWorkspaceStore().makeDirectory(rootURL: session.pinnedFS.rootURL, relativePath: relPath, recursive: recursive)
+                return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: Self.jsonText(["status": "ok", "path": relPath, "recursive": recursive]), metadata: nil)
+            } catch {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: error.localizedDescription)
+            }
+
+        case "file.copy":
+            guard let src = request.arguments["source_path"]?.stringValue,
+                  let dst = request.arguments["destination_path"]?.stringValue else {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "file.copy requires source_path and destination_path.")
+            }
+            let overwrite = request.arguments["overwrite"]?.boolValue ?? false
+            do {
+                let store = ProjectWorkspaceStore()
+                let data = try store.readFile(rootURL: session.pinnedFS.rootURL, relativePath: src, maxBytes: Wave2FileConstants.maxSingleWriteBytes)
+                let wr = try store.writeFileWithMode(rootURL: session.pinnedFS.rootURL, relativePath: dst, data: data, mode: overwrite ? .overwrite : .createExclusive, ensureDirectories: true)
+                let json = Self.jsonText(["status": "ok", "source_path": src, "destination_path": dst, "bytes_copied": wr.bytesWritten, "sha256": wr.sha256])
+                return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: json, metadata: nil)
+            } catch ProjectWorkspaceFSError.targetAlreadyExists {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "TARGET_ALREADY_EXISTS: Destination already exists.")
+            } catch {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: error.localizedDescription)
+            }
+
+        case "file.rename":
+            guard let src = request.arguments["source_path"]?.stringValue,
+                  let dst = request.arguments["destination_path"]?.stringValue else {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "file.rename requires source_path and destination_path.")
+            }
+            let overwrite = request.arguments["overwrite"]?.boolValue ?? false
+            do {
+                try ProjectWorkspaceStore().renameOrMoveEntry(rootURL: session.pinnedFS.rootURL, sourceRelativePath: src, destinationRelativePath: dst, overwrite: overwrite)
+                return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: Self.jsonText(["status": "ok", "source_path": src, "destination_path": dst]), metadata: nil)
+            } catch ProjectWorkspaceFSError.targetAlreadyExists {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "TARGET_ALREADY_EXISTS: Destination already exists.")
+            } catch {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: error.localizedDescription)
+            }
+
+        case "file.edit":
+            guard let relPath = request.arguments["path"]?.stringValue else {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "file.edit requires path.")
+            }
+            let expectedSHA = request.arguments["expected_sha256"]?.stringValue
+            let mode: FileEditMode
+            if let oldText = request.arguments["old_text"]?.stringValue,
+               let newText = request.arguments["new_text"]?.stringValue {
+                mode = .exactMatch(oldText: oldText, newText: newText, replaceAll: request.arguments["replace_all"]?.boolValue ?? false)
+            } else if let sLine = request.arguments["start_line"]?.intValue,
+                      let eLine = request.arguments["end_line"]?.intValue,
+                      let rep = request.arguments["replacement"]?.stringValue {
+                mode = .lineRange(startLine: sLine, endLine: eLine, replacement: rep)
+            } else {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "Invalid file.edit arguments.")
+            }
+            do {
+                let outcome = try ProjectWorkspaceStore().editFileAtomic(rootURL: session.pinnedFS.rootURL, relativePath: relPath, expectedSHA256: expectedSHA, mode: mode)
+                let json = Self.jsonText([
+                    "status": "ok", "path": relPath, "replacements": outcome.replacements,
+                    "lines_before": outcome.linesBefore, "lines_after": outcome.linesAfter,
+                    "sha256": outcome.sha256After, "diff_preview": outcome.diffPreview
+                ])
+                return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: json, metadata: nil)
+            } catch ProjectWorkspaceFSError.editFailed(let err) {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: err.message)
+            } catch {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: error.localizedDescription)
+            }
+
+        case "file.search":
+            let relPath = request.arguments["path"]?.stringValue ?? "."
+            let pattern = request.arguments["pattern"]?.stringValue ?? "*"
+            let maxResults = min(max(1, request.arguments["max_results"]?.intValue ?? 100), 500)
+            let maxDepth = min(max(1, request.arguments["max_depth"]?.intValue ?? 8), 16)
+            do {
+                let res = try ProjectWorkspaceStore().searchEntries(rootURL: session.pinnedFS.rootURL, relativePath: relPath, pattern: pattern, maxResults: maxResults, maxDepth: maxDepth)
+                let matches = res.matches.map { ["path": $0.path, "kind": $0.kind, "size_bytes": $0.sizeBytes] as [String: Any] }
+                let json = Self.jsonText(["status": "ok", "pattern": pattern, "match_count": matches.count, "matches": matches, "truncated": res.truncated])
+                return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: json, metadata: nil)
+            } catch {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: error.localizedDescription)
+            }
+
+        case "file.grep":
+            guard let query = request.arguments["query"]?.stringValue else {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "file.grep requires query.")
+            }
+            let relPath = request.arguments["path"]?.stringValue ?? "."
+            let isRegex = request.arguments["is_regex"]?.boolValue ?? false
+            let caseInsensitive = request.arguments["case_insensitive"]?.boolValue ?? true
+            let filePattern = request.arguments["file_pattern"]?.stringValue
+            let maxMatches = min(max(1, request.arguments["max_matches"]?.intValue ?? 100), 500)
+            do {
+                let res = try ProjectWorkspaceStore().grepEntries(rootURL: session.pinnedFS.rootURL, relativePath: relPath, query: query, isRegex: isRegex, caseInsensitive: caseInsensitive, filePattern: filePattern, maxMatches: maxMatches)
+                let matches = res.matches.map { ["path": $0.path, "line_number": $0.lineNumber, "line_preview": $0.linePreview] as [String: Any] }
+                let json = Self.jsonText(["status": "ok", "match_count": matches.count, "matches": matches, "skipped_sensitive_files": res.skippedSensitiveFiles, "truncated": res.truncated])
+                return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: json, metadata: nil)
+            } catch {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: error.localizedDescription)
+            }
+
+        case "bridge.extract_archive":
+            guard let archiveRel = request.arguments["archive_path"]?.stringValue,
+                  let targetRel = request.arguments["target_path"]?.stringValue,
+                  let _ = try? GuestPinnedRootFS.validateRelativeComponents(archiveRel, allowRootDot: false),
+                  let targetComps = try? GuestPinnedRootFS.validateRelativeComponents(targetRel, allowRootDot: true) else {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "Invalid bridge.extract_archive paths.")
+            }
+            do {
+                let store = ProjectWorkspaceStore()
+                let archiveData = try store.readFile(rootURL: session.pinnedFS.rootURL, relativePath: archiveRel, maxBytes: Wave2FileConstants.maxBridgeSyncMaxBytes)
+                let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("guest-extract-\(request.id.prefix(10))", isDirectory: true)
+                try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: tmpDir) }
+                let tmpTar = tmpDir.appendingPathComponent("in.tar.gz")
+                try archiveData.write(to: tmpTar)
+                let unpack = tmpDir.appendingPathComponent("out", isDirectory: true)
+                try FileManager.default.createDirectory(at: unpack, withIntermediateDirectories: true)
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+                proc.arguments = ["-xzf", tmpTar.path, "--no-same-owner", "--no-same-permissions", "-C", unpack.path]
+                try proc.run()
+                proc.waitUntilExit()
+                guard proc.terminationStatus == 0 else {
+                    return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "Archive extraction failed.")
+                }
+                let found = try store.searchEntries(rootURL: unpack, relativePath: ".", pattern: "*", maxResults: 5_000, maxDepth: 16)
+                let prefix = targetComps.isEmpty ? "" : (targetComps.joined(separator: "/") + "/")
+                for item in found.matches where item.kind == "file" {
+                    let fileBytes = try store.readFile(rootURL: unpack, relativePath: item.path, maxBytes: Wave2FileConstants.maxBridgeSyncMaxBytes)
+                    try store.writeFileAtomic(rootURL: session.pinnedFS.rootURL, relativePath: prefix + item.path, data: fileBytes, ensureDirectories: true)
+                }
+                _ = try? session.pinnedFS.moveToTrash(archiveRel)
+                return AgentVMVsockResponse(id: request.id, kind: .result, ok: true, text: "extracted", metadata: ["status": .string("ok")])
+            } catch {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: error.localizedDescription)
+            }
+
+        case "bridge.pack_archive":
+            guard let targetRel = request.arguments["target_path"]?.stringValue,
+                  let targetComps = try? GuestPinnedRootFS.validateRelativeComponents(targetRel, allowRootDot: true) else {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "Invalid bridge.pack_archive path.")
+            }
+            let maxBytes = request.arguments["max_total_bytes"]?.intValue ?? Wave2FileConstants.defaultBridgeSyncMaxBytes
+            do {
+                let store = ProjectWorkspaceStore()
+                let res = try store.searchEntries(rootURL: session.pinnedFS.rootURL, relativePath: targetRel, pattern: "*", maxResults: 5_000, maxDepth: 16)
+                let fileItems = res.matches.filter { $0.kind == "file" }
+                var totalBytes = 0
+                for item in fileItems {
+                    totalBytes += Int(clamping: item.sizeBytes)
+                    if totalBytes > maxBytes {
+                        return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "PAYLOAD_TOO_LARGE: Directory exceeds max_total_bytes.")
+                    }
+                }
+                let srcURL = targetComps.reduce(session.pinnedFS.rootURL) { $0.appendingPathComponent($1, isDirectory: true) }
+                let tmpTar = FileManager.default.temporaryDirectory.appendingPathComponent("guest-pack-\(request.id.prefix(10)).tar.gz")
+                defer { try? FileManager.default.removeItem(at: tmpTar) }
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+                proc.arguments = ["-czf", tmpTar.path, "-C", srcURL.path, "."]
+                try proc.run()
+                proc.waitUntilExit()
+                let data = try Data(contentsOf: tmpTar)
+                let archiveRel = ".shermanst-tmp-pull-\(request.id.prefix(10)).tar.gz"
+                _ = try store.writeFileWithMode(rootURL: session.pinnedFS.rootURL, relativePath: archiveRel, data: data, mode: .overwrite, ensureDirectories: true)
+                return AgentVMVsockResponse(
+                    id: request.id,
+                    kind: .result,
+                    ok: true,
+                    text: archiveRel,
+                    metadata: [
+                        "archive_path": .string(archiveRel),
+                        "file_count": .int(fileItems.count),
+                        "total_bytes": .int(totalBytes)
+                    ]
+                )
             } catch {
                 return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: error.localizedDescription)
             }
@@ -579,14 +846,68 @@ enum GuestAgentRuntime {
             return await performClick(requestID: request.id, x: x, y: y, button: button, modifiers: modifiers)
 
         case "gui.drag":
+            let button = request.arguments["button"]?.stringValue ?? "left"
+            let durationMs = request.arguments["duration_ms"]?.intValue ?? 300
+            let interpolation = request.arguments["interpolation"]?.stringValue ?? "linear"
+            if let rawPts = request.arguments["points"]?.arrayValue, rawPts.count >= 2 {
+                var wps: [GUIWaypoint] = []
+                for item in rawPts {
+                    if case let .object(obj) = item,
+                       let px = obj["x"]?.doubleValue,
+                       let py = obj["y"]?.doubleValue {
+                        wps.append(GUIWaypoint(x: px, y: py))
+                    }
+                }
+                if wps.count >= 2 {
+                    return await performDragPolyline(requestID: request.id, waypoints: wps, button: button, durationMs: durationMs, interpolation: interpolation)
+                }
+            }
             guard let sx = request.arguments["start_x"]?.doubleValue,
                   let sy = request.arguments["start_y"]?.doubleValue,
                   let ex = request.arguments["end_x"]?.doubleValue,
                   let ey = request.arguments["end_y"]?.doubleValue else {
-                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "gui.drag requires start_x, start_y, end_x, and end_y.")
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "gui.drag requires start_x, start_y, end_x, and end_y or points.")
+            }
+            return await performDragPolyline(
+                requestID: request.id,
+                waypoints: [GUIWaypoint(x: sx, y: sy), GUIWaypoint(x: ex, y: ey)],
+                button: button,
+                durationMs: durationMs,
+                interpolation: interpolation
+            )
+
+        case "gui.move":
+            guard let x = request.arguments["x"]?.doubleValue,
+                  let y = request.arguments["y"]?.doubleValue else {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "gui.move requires numeric x and y.")
+            }
+            let dwellMs = request.arguments["dwell_ms"]?.intValue ?? 0
+            return await performMove(requestID: request.id, x: x, y: y, dwellMs: dwellMs)
+
+        case "gui.mouse_down", "gui.mouse_up":
+            guard let x = request.arguments["x"]?.doubleValue,
+                  let y = request.arguments["y"]?.doubleValue else {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "Mouse transition requires numeric x and y.")
             }
             let button = request.arguments["button"]?.stringValue ?? "left"
-            return await performDrag(requestID: request.id, startX: sx, startY: sy, endX: ex, endY: ey, button: button)
+            let modifiers = request.arguments["modifiers"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            return await performMouseTransition(requestID: request.id, x: x, y: y, button: button, modifiers: modifiers, isDown: request.method == "gui.mouse_down")
+
+        case "gui.key_down", "gui.key_up":
+            guard let key = request.arguments["key"]?.stringValue, !key.isEmpty else {
+                return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "Key transition requires key.")
+            }
+            return await performKeyTransition(requestID: request.id, key: key, isDown: request.method == "gui.key_down")
+
+        case "gui.cursor":
+            let loc = CGEvent(source: nil)?.location ?? .zero
+            return AgentVMVsockResponse(
+                id: request.id,
+                kind: .result,
+                ok: true,
+                text: "Cursor at (\(Int(loc.x)), \(Int(loc.y)))",
+                metadata: ["x": .double(Double(loc.x)), "y": .double(Double(loc.y)), "display_id": .int(Int(CGMainDisplayID()))]
+            )
 
         case "gui.type":
             guard let text = request.arguments["text"]?.stringValue else {
@@ -616,6 +937,36 @@ enum GuestAgentRuntime {
                 return AgentVMVsockResponse(id: request.id, kind: .error, ok: false, errorMessage: "app.open requires bundle_identifier.")
             }
             return await openApplication(requestID: request.id, bundleIdentifier: bundleID)
+
+        case "app.list":
+            let apps = await MainActor.run { () -> [AgentVMJSONValue] in
+                NSWorkspace.shared.runningApplications
+                    .filter { $0.activationPolicy == .regular }
+                    .compactMap { app -> AgentVMJSONValue? in
+                        guard let bid = app.bundleIdentifier else { return nil }
+                        return .object([
+                            "bundle_identifier": .string(bid),
+                            "name": .string(app.localizedName ?? bid),
+                            "pid": .int(Int(app.processIdentifier)),
+                            "is_active": .bool(app.isActive)
+                        ])
+                    }
+            }
+            return AgentVMVsockResponse(
+                id: request.id,
+                kind: .result,
+                ok: true,
+                text: "Listed \(apps.count) running app(s) inside macOS VM.",
+                metadata: ["app_count": .int(apps.count), "applications": .array(apps)]
+            )
+
+        case "windows.registry_read":
+            return AgentVMVsockResponse(
+                id: request.id,
+                kind: .error,
+                ok: false,
+                errorMessage: "UNSUPPORTED_ON_TARGET: windows.registry_read is only supported on Windows targets."
+            )
 
         case "clipboard.set":
             guard let text = request.arguments["text"]?.stringValue else {
@@ -684,10 +1035,11 @@ enum GuestAgentRuntime {
         if let point,
            let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
             for info in windowList {
-                if let layer = info[kCGWindowLayer as String] as? Int, layer < 0 { continue }
+                if let layer = info[kCGWindowLayer as String] as? Int, layer != 0 { continue }
                 if let alpha = info[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { continue }
                 guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
                       let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                      bounds.width >= 40, bounds.height >= 40,
                       bounds.contains(point) else {
                     continue
                 }
@@ -734,10 +1086,11 @@ enum GuestAgentRuntime {
         if let point,
            let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
             for info in windowList {
-                if let layer = info[kCGWindowLayer as String] as? Int, layer < 0 { continue }
+                if let layer = info[kCGWindowLayer as String] as? Int, layer != 0 { continue }
                 if let alpha = info[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { continue }
                 guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
                       let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                      bounds.width >= 40, bounds.height >= 40,
                       bounds.contains(point) else {
                     continue
                 }
@@ -927,11 +1280,13 @@ enum GuestAgentRuntime {
         move.post(tap: .cghidEventTap)
         usleep(12_000)
 
-        let (downType, upType, cgButton, clicks): (CGEventType, CGEventType, CGMouseButton, Int) = {
-            switch button {
-            case "right": return (.rightMouseDown, .rightMouseUp, .right, 1)
-            case "double": return (.leftMouseDown, .leftMouseUp, .left, 2)
-            default: return (.leftMouseDown, .leftMouseUp, .left, 1)
+        let (downType, upType, cgButton, clicks, buttonNumber): (CGEventType, CGEventType, CGMouseButton, Int, Int64?) = {
+            switch button.lowercased() {
+            case "right": return (.rightMouseDown, .rightMouseUp, .right, 1, nil)
+            case "middle": return (.otherMouseDown, .otherMouseUp, .center, 1, 2)
+            case "double": return (.leftMouseDown, .leftMouseUp, .left, 2, nil)
+            case "triple": return (.leftMouseDown, .leftMouseUp, .left, 3, nil)
+            default: return (.leftMouseDown, .leftMouseUp, .left, 1, nil)
             }
         }()
 
@@ -942,6 +1297,10 @@ enum GuestAgentRuntime {
             }
             down.flags = flags
             up.flags = flags
+            if let buttonNumber {
+                down.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+                up.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+            }
             down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
             up.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
             down.post(tap: .cghidEventTap)
@@ -1458,22 +1817,22 @@ enum GuestAgentRuntime {
         return table[key]
     }
 
-    private static func performDrag(
+    private static func performDragPolyline(
         requestID: String,
-        startX: Double,
-        startY: Double,
-        endX: Double,
-        endY: Double,
-        button: String
+        waypoints: [GUIWaypoint],
+        button: String,
+        durationMs: Int,
+        interpolation: String
     ) async -> AgentVMVsockResponse {
         guard AXIsProcessTrusted() else {
             return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: "Accessibility permission is not granted on the remote Mac.")
         }
-        let start = CGPoint(x: startX, y: startY)
-        let end = CGPoint(x: endX, y: endY)
+        let start = waypoints[0].cgPoint
         if let block = await MainActor.run(body: { inspectAntiSelfApproval(at: start) }) {
             return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: block)
         }
+        let sampled = GUIDragSplineInterpolator.interpolate(waypoints: waypoints, interpolation: interpolation, durationMs: durationMs)
+        let end = (sampled.last ?? waypoints[waypoints.count - 1]).cgPoint
         let (downType, dragType, upType, cgButton): (CGEventType, CGEventType, CGEventType, CGMouseButton) = {
             switch button.lowercased() {
             case "right": return (.rightMouseDown, .rightMouseDragged, .rightMouseUp, .right)
@@ -1484,16 +1843,83 @@ enum GuestAgentRuntime {
         CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: cgButton)?.post(tap: .cghidEventTap)
         usleep(12_000)
         CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: start, mouseButton: cgButton)?.post(tap: .cghidEventTap)
-        usleep(20_000)
-        let steps = 12
-        for step in 1...steps {
-            let t = Double(step) / Double(steps)
-            let pt = CGPoint(x: startX + (endX - startX) * t, y: startY + (endY - startY) * t)
-            CGEvent(mouseEventSource: nil, mouseType: dragType, mouseCursorPosition: pt, mouseButton: cgButton)?.post(tap: .cghidEventTap)
-            usleep(10_000)
+        usleep(12_000)
+        let steps = max(GUIDragSplineInterpolator.minimumSteps, sampled.count)
+        let stepMicros = useconds_t(max(4_000, (durationMs * 1_000) / steps))
+        for wp in sampled {
+            CGEvent(mouseEventSource: nil, mouseType: dragType, mouseCursorPosition: wp.cgPoint, mouseButton: cgButton)?.post(tap: .cghidEventTap)
+            usleep(stepMicros)
         }
+        usleep(15_000)
         CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: end, mouseButton: cgButton)?.post(tap: .cghidEventTap)
         return AgentVMVsockResponse(id: requestID, kind: .result, ok: true, metadata: ["status": .string("dragged")])
+    }
+
+    private static func performMove(requestID: String, x: Double, y: Double, dwellMs: Int) async -> AgentVMVsockResponse {
+        guard AXIsProcessTrusted() else {
+            return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: "Accessibility permission is not granted on the remote Mac.")
+        }
+        let point = CGPoint(x: x, y: y)
+        guard activeDisplayBounds().contains(where: { $0.bounds.contains(point) }) else {
+            return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: "Target coordinates (\(Int(x)), \(Int(y))) are outside VM display bounds.")
+        }
+        if let block = await MainActor.run(body: { inspectAntiSelfApproval(at: point) }) {
+            return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: block)
+        }
+        CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
+        if dwellMs > 0 { usleep(useconds_t(min(dwellMs, 3_000) * 1_000)) }
+        return AgentVMVsockResponse(id: requestID, kind: .result, ok: true, metadata: ["status": .string("moved")])
+    }
+
+    private static func performMouseTransition(
+        requestID: String,
+        x: Double,
+        y: Double,
+        button: String,
+        modifiers: [String],
+        isDown: Bool
+    ) async -> AgentVMVsockResponse {
+        guard AXIsProcessTrusted() else {
+            return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: "Accessibility permission is not granted on the remote Mac.")
+        }
+        let point = CGPoint(x: x, y: y)
+        if let block = await MainActor.run(body: { inspectAntiSelfApproval(at: point) }) {
+            return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: block)
+        }
+        let (evType, cgButton, buttonNumber): (CGEventType, CGMouseButton, Int64?) = {
+            switch button.lowercased() {
+            case "right": return (isDown ? .rightMouseDown : .rightMouseUp, .right, nil)
+            case "middle": return (isDown ? .otherMouseDown : .otherMouseUp, .center, 2)
+            default: return (isDown ? .leftMouseDown : .leftMouseUp, .left, nil)
+            }
+        }()
+        if isDown {
+            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: cgButton)?.post(tap: .cghidEventTap)
+            usleep(8_000)
+        }
+        guard let ev = CGEvent(mouseEventSource: nil, mouseType: evType, mouseCursorPosition: point, mouseButton: cgButton) else {
+            return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: "Unable to construct mouse transition event.")
+        }
+        ev.flags = eventFlags(for: modifiers)
+        if let buttonNumber { ev.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber) }
+        ev.post(tap: .cghidEventTap)
+        return AgentVMVsockResponse(id: requestID, kind: .result, ok: true, metadata: ["status": .string(isDown ? "mouse_down" : "mouse_up")])
+    }
+
+    private static func performKeyTransition(requestID: String, key: String, isDown: Bool) async -> AgentVMVsockResponse {
+        guard AXIsProcessTrusted() else {
+            return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: "Accessibility permission is not granted on the remote Mac.")
+        }
+        if let block = await MainActor.run(body: { inspectAntiSelfApproval(at: nil) }) {
+            return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: block)
+        }
+        let norm = GUIDestructiveShortcutClassifier.normalizeKey(key)
+        guard let keyCode = virtualKeyCode(for: norm),
+              let ev = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: isDown) else {
+            return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: "Unsupported key '\(key)'.")
+        }
+        ev.post(tap: .cghidEventTap)
+        return AgentVMVsockResponse(id: requestID, kind: .result, ok: true, metadata: ["status": .string(isDown ? "key_down" : "key_up")])
     }
 
     private static func wakeDisplay() async {

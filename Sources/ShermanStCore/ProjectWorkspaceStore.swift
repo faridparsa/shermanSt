@@ -244,6 +244,10 @@ public enum ProjectWorkspaceFSError: Error, Equatable, Sendable {
     case payloadTooLarge
     case encodingFailed
     case trashFailed(String)
+    case targetAlreadyExists(String)
+    case notDirectory(String)
+    case notRegularFile(String)
+    case editFailed(FileEditError)
 }
 
 public enum ProjectWorkspaceSecurity {
@@ -325,20 +329,48 @@ public enum ProjectWorkspaceSecurity {
         return "\(ts)_\(shortID)"
     }
 
-    /// Ensures `trace.json` never persists typed `gui.type` plaintext or secret-looking fields.
+    /// Ensures `trace.json` never persists typed `gui.type`, `browser.fill`, `file.write`, or secret-looking fields.
     public static func sanitizeTraceArguments(operation: String, rawArgumentsJSON: String?) -> String? {
         guard let rawArgumentsJSON, !rawArgumentsJSON.isEmpty else { return nil }
         guard let data = rawArgumentsJSON.data(using: .utf8),
               var dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            if operation == "gui.type" {
-                return "{\"text\": \"<redacted \(rawArgumentsJSON.count) chars>\"}"
+            if operation == "gui.type" || operation == "gui.type_element" || operation == "clipboard.write" || operation == "browser.fill" || operation == "macos.applescript" {
+                return "{\"redacted\": \"<redacted \(rawArgumentsJSON.count) chars>\"}"
             }
             return rawArgumentsJSON
         }
 
-        if operation == "gui.type", let textValue = dict["text"] as? String {
+        if (operation == "gui.type" || operation == "gui.type_element" || operation == "clipboard.write"),
+           let textValue = dict["text"] as? String {
             if !textValue.hasPrefix("<redacted ") {
                 dict["text"] = "<redacted \(textValue.count) chars>"
+            }
+        }
+        if operation == "macos.applescript", let scriptValue = dict["script"] as? String {
+            if !scriptValue.hasPrefix("<redacted ") {
+                dict["script"] = "<redacted \(scriptValue.count) chars>"
+            }
+        }
+        if operation == "browser.fill", let fillValue = dict["value"] as? String {
+            if !fillValue.hasPrefix("<redacted ") {
+                dict["value"] = "<redacted \(fillValue.count) chars>"
+            }
+        }
+        if operation == "file.write", let content = dict["content"] as? String {
+            if !content.hasPrefix("<redacted ") {
+                dict["content"] = "<redacted \(content.utf8.count) bytes>"
+            }
+        }
+        if operation == "file.edit" {
+            for key in ["old_text", "new_text", "replacement"] {
+                if let val = dict[key] as? String, !val.hasPrefix("<redacted ") {
+                    dict[key] = "<redacted \(val.utf8.count) bytes>"
+                }
+            }
+        }
+        if operation == "terminal.stdin", let input = dict["data"] as? String {
+            if !input.hasPrefix("<redacted ") {
+                dict["data"] = "<redacted \(input.count) chars>"
             }
         }
 
@@ -372,7 +404,7 @@ public final class ProjectWorkspaceStore: @unchecked Sendable {
     public static let defaultInboxSlug = "inbox"
     public static let defaultInboxName = "Inbox"
 
-    private let lock = NSLock()
+    let lock = NSLock()
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
@@ -948,7 +980,7 @@ public final class ProjectWorkspaceStore: @unchecked Sendable {
         )
     }
 
-    private func openPinnedRootDirectory(at rootURL: URL) throws -> Int32 {
+    func openPinnedRootDirectory(at rootURL: URL) throws -> Int32 {
         guard rootURL.isFileURL, !rootURL.path.isEmpty, !rootURL.path.contains("\0") else {
             throw ProjectWorkspaceFSError.invalidRootPath
         }
@@ -964,7 +996,7 @@ public final class ProjectWorkspaceStore: @unchecked Sendable {
         return fd
     }
 
-    private func openExistingDirectoryTreeLocked(rootFD: Int32, components: [String]) throws -> Int32 {
+    func openExistingDirectoryTreeLocked(rootFD: Int32, components: [String]) throws -> Int32 {
         var currentFD = dup(rootFD)
         guard currentFD >= 0 else { throw ProjectWorkspaceFSError.openRootFailed(errno) }
 
@@ -984,7 +1016,7 @@ public final class ProjectWorkspaceStore: @unchecked Sendable {
         return currentFD
     }
 
-    private func openOrCreateDirectoryTree(parentFD: Int32, components: [String]) throws -> Int32 {
+    func openOrCreateDirectoryTree(parentFD: Int32, components: [String]) throws -> Int32 {
         var currentFD = dup(parentFD)
         guard currentFD >= 0 else { throw ProjectWorkspaceFSError.openRootFailed(errno) }
 
@@ -1078,7 +1110,7 @@ public final class ProjectWorkspaceStore: @unchecked Sendable {
         }
     }
 
-    private func readFileLocked(rootFD: Int32, components: [String], maxBytes: Int) throws -> Data {
+    func readFileLocked(rootFD: Int32, components: [String], maxBytes: Int) throws -> Data {
         guard let filename = components.last, !filename.isEmpty else {
             throw ProjectWorkspaceFSError.invalidRelativePath
         }
@@ -1127,7 +1159,7 @@ public final class ProjectWorkspaceStore: @unchecked Sendable {
         return result
     }
 
-    private func writeFileAtomicLocked(
+    func writeFileAtomicLocked(
         rootFD: Int32,
         components: [String],
         data: Data,
