@@ -1,4 +1,180 @@
 (function () {
+  // 1. Pale '.'-only Atmosphere background (ported from Sherman St InteractiveDesktopBackgroundView)
+  (function initAtmosphere() {
+    const canvas = document.getElementById("atmosphere-canvas");
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const spacing = 26;
+    const brushRadius = 155;
+    const brushRadiusSq = brushRadius * brushRadius;
+    const trailRadius = brushRadius * 0.82;
+    const trailRadiusSq = trailRadius * trailRadius;
+    const trailDecay = 0.85;
+    const shockSpeed = 340;
+    const bandWidth = 72;
+    const waveSpeed = 0.75;
+
+    let width = 0;
+    let height = 0;
+    let dpr = 1;
+    let pointer = null;
+    const trailSamples = [];
+    const shockwaves = [];
+
+    function resize() {
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      width = window.innerWidth;
+      height = window.innerHeight;
+      canvas.width = Math.floor(width * dpr);
+      canvas.height = Math.floor(height * dpr);
+      canvas.style.width = width + "px";
+      canvas.style.height = height + "px";
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (reducedMotion) {
+        drawFrame(0);
+      }
+    }
+
+    function nowSec() {
+      return performance.now() * 0.001;
+    }
+
+    window.addEventListener("resize", resize, { passive: true });
+
+    if (!reducedMotion) {
+      let lastTrailTime = 0;
+      window.addEventListener("mousemove", (e) => {
+        pointer = { x: e.clientX, y: e.clientY };
+        const t = nowSec();
+        if (t - lastTrailTime > 0.032) {
+          lastTrailTime = t;
+          trailSamples.push({ x: e.clientX, y: e.clientY, t });
+          if (trailSamples.length > 26) trailSamples.shift();
+        }
+      }, { passive: true });
+
+      window.addEventListener("mouseleave", () => {
+        pointer = null;
+      }, { passive: true });
+
+      window.addEventListener("mousedown", (e) => {
+        shockwaves.push({ x: e.clientX, y: e.clientY, t: nowSec() });
+        if (shockwaves.length > 5) shockwaves.shift();
+      }, { passive: true });
+    }
+
+    function drawFrame(tSec) {
+      ctx.clearRect(0, 0, width, height);
+      ctx.font = '14px "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+
+      // Prune expired trail samples and shockwaves
+      while (trailSamples.length && tSec - trailSamples[0].t > trailDecay) {
+        trailSamples.shift();
+      }
+      while (shockwaves.length && tSec - shockwaves[0].t > 2.2) {
+        shockwaves.shift();
+      }
+
+      const cols = Math.ceil(width / spacing);
+      const rows = Math.ceil(height / spacing);
+      const startX = spacing * 0.5;
+      const startY = spacing * 0.5;
+      const phaseTime = tSec * waveSpeed;
+
+      for (let row = 0; row < rows; row++) {
+        const cy = startY + row * spacing;
+        const ny = cy / 140.0;
+
+        for (let col = 0; col < cols; col++) {
+          const cx = startX + col * spacing;
+          const nx = cx / 160.0;
+
+          // 1. Subtle ambient 3-wave interference
+          const waveA = Math.sin(nx * 1.45 + phaseTime * 0.85);
+          const waveB = Math.cos(ny * 1.35 - phaseTime * 0.65);
+          const waveC = Math.sin((nx + ny) * 0.95 + phaseTime * 0.45);
+          const waveNorm = ((waveA + waveB + waveC) / 3.0 + 1.0) * 0.5;
+
+          // Keep resting opacity very pale (0.045 .. 0.135)
+          let alpha = 0.045 + waveNorm * 0.09;
+          let accentMix = 0.0;
+
+          // 2. Hover radial glow
+          if (pointer) {
+            const dx = cx - pointer.x;
+            const dy = cy - pointer.y;
+            const distSq = dx * dx + dy * dy;
+            if (distSq < brushRadiusSq) {
+              const falloff = 1.0 - Math.sqrt(distSq) / brushRadius;
+              const boost = falloff * falloff * 0.22;
+              alpha += boost;
+              accentMix = Math.max(accentMix, falloff * falloff * 0.85);
+            }
+          }
+
+          // 3. Fading pointer trail
+          for (let i = 0; i < trailSamples.length; i++) {
+            const s = trailSamples[i];
+            const age = tSec - s.t;
+            if (age < 0 || age > trailDecay) continue;
+            const dx = cx - s.x;
+            const dy = cy - s.y;
+            const distSq = dx * dx + dy * dy;
+            if (distSq < trailRadiusSq) {
+              const ageFactor = 1.0 - age / trailDecay;
+              const radial = 1.0 - Math.sqrt(distSq) / trailRadius;
+              const boost = radial * radial * ageFactor * 0.16;
+              alpha += boost;
+              accentMix = Math.max(accentMix, boost * 2.4);
+            }
+          }
+
+          // 4. Expanding click shockwave ring
+          for (let i = 0; i < shockwaves.length; i++) {
+            const w = shockwaves[i];
+            const age = tSec - w.t;
+            if (age < 0 || age > 2.2) continue;
+            const dx = cx - w.x;
+            const dy = cy - w.y;
+            const dist = Math.sqrt(dx * dx + dy * dy);
+            const frontRadius = age * shockSpeed;
+            const delta = Math.abs(dist - frontRadius);
+            if (delta < bandWidth) {
+              const ringFalloff = 1.0 - delta / bandWidth;
+              const ageDecay = Math.max(0.0, 1.0 - age / 2.2);
+              const boost = ringFalloff * ringFalloff * ageDecay * 0.28;
+              alpha += boost;
+              accentMix = Math.max(accentMix, ringFalloff * ageDecay);
+            }
+          }
+
+          const clampedAlpha = Math.min(0.40, alpha);
+          if (accentMix > 0.28) {
+            ctx.fillStyle = "rgba(34, 211, 238, " + clampedAlpha.toFixed(3) + ")";
+          } else {
+            ctx.fillStyle = "rgba(147, 166, 189, " + clampedAlpha.toFixed(3) + ")";
+          }
+          ctx.fillText(".", cx, cy);
+        }
+      }
+    }
+
+    resize();
+    if (!reducedMotion) {
+      function tick() {
+        drawFrame(nowSec());
+        requestAnimationFrame(tick);
+      }
+      requestAnimationFrame(tick);
+    }
+  })();
+
+  // 2. Screenshot tabs, lightbox, and copy buttons
   const tabs = Array.from(document.querySelectorAll(".tab-btn"));
   const stageImg = document.getElementById("showcase-img");
   const captionEl = document.getElementById("showcase-caption");

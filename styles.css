@@ -42,11 +42,10 @@ body {
   line-height: 1.6;
   background-color: var(--bg);
   background-image:
-    radial-gradient(circle at 20% 0%, rgba(16, 185, 129, 0.08), transparent 42%),
-    radial-gradient(circle at 82% 8%, rgba(34, 211, 238, 0.07), transparent 38%),
-    radial-gradient(rgba(147, 166, 189, 0.1) 1px, transparent 1px);
-  background-size: 100% 100%, 100% 100%, 24px 24px;
-  background-position: 0 0, 0 0, 0 0;
+    radial-gradient(circle at 20% 0%, rgba(16, 185, 129, 0.08), transparent 44%),
+    radial-gradient(circle at 82% 8%, rgba(34, 211, 238, 0.07), transparent 40%);
+  background-size: 100% 100%, 100% 100%;
+  background-position: 0 0, 0 0;
 }
 
 a {
@@ -626,5 +625,107 @@ td:first-child {
   .showcase-caption-bar {
     flex-direction: column;
     align-items: flex-start;
+  }
+}
+
+
+/* Pale Atmosphere '.' canvas background */
+#atmosphere-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  z-index: 0;
+  pointer-events: none;
+}
+
+main,
+.site-footer {
+  position: relative;
+  z-index: 1;
+}
+
+/* First-focus Hero Banner */
+.hero-banner {
+  padding: 44px 0 40px;
+}
+
+.hero-panel {
+  position: relative;
+  padding: clamp(36px, 5vw, 64px) clamp(24px, 4.5vw, 56px);
+  border-radius: 22px;
+  border: 1px solid var(--border-strong);
+  background:
+    radial-gradient(circle at 12% 0%, rgba(16, 185, 129, 0.14), transparent 46%),
+    radial-gradient(circle at 88% 12%, rgba(34, 211, 238, 0.12), transparent 46%),
+    rgba(12, 18, 27, 0.78);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.45);
+  margin-bottom: 36px;
+}
+
+.hero-panel h1 {
+  font-size: clamp(2.45rem, 5.2vw, 4.15rem);
+  line-height: 1.07;
+  letter-spacing: -0.035em;
+  margin: 0 0 20px;
+  max-width: 17ch;
+}
+
+.hero-panel .hero-lead {
+  font-size: clamp(1.05rem, 1.5vw, 1.22rem);
+  line-height: 1.62;
+  color: var(--text-muted);
+  max-width: 64ch;
+  margin: 0 0 28px;
+}
+
+.btn-lg {
+  padding: 13px 22px;
+  font-size: 0.98rem;
+  border-radius: 11px;
+}
+
+.client-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 26px;
+  padding-top: 20px;
+  border-top: 1px solid rgba(39, 60, 86, 0.55);
+}
+
+.client-chip {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  background: rgba(15, 23, 34, 0.85);
+  border: 1px solid var(--border);
+  padding: 4px 10px;
+  border-radius: 999px;
+}
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+
+.card,
+.install-box,
+.table-wrap,
+.showcase-frame {
+  background: rgba(15, 23, 34, 0.82);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+@media (max-width: 780px) {
+  .grid-2 {
+    grid-template-columns: 1fr;
+  }
+  .hero-panel h1 {
+    max-width: none;
   }
 }

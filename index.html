@@ -3,12 +3,14 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Sherman St — Native macOS Authorization Control Plane &amp; MCP Host</title>
-  <meta name="description" content="Sherman St is a native macOS authorization control plane, per-(Connection x Target) permission firewall, and MCP host for supervising AI agents across your local Mac, a virtual display, isolated macOS or ARM64 Linux VMs, and Remote SSH hosts." />
+  <title>Sherman St—Let AI use your Mac without touching your screen</title>
+  <meta name="description" content="Connect Claude, ChatGPT, Codex, Gemini, and local AI models to your Mac, an off-screen Virtual Display, isolated VMs, or remote SSH machines with one local control plane." />
   <link rel="icon" type="image/png" href="img/app-icon.png" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
+  <canvas id="atmosphere-canvas" aria-hidden="true"></canvas>
+
   <header class="site-header">
     <div class="container nav-inner">
       <a class="brand" href="#">
@@ -17,9 +19,9 @@
         <span class="version-pill">v1.3.0</span>
       </a>
       <nav class="nav-links" aria-label="Primary navigation">
-        <a class="hide-sm" href="#security">Security</a>
-        <a class="hide-sm" href="#modes">Modes</a>
-        <a class="hide-sm" href="#tools">Tools</a>
+        <a class="hide-sm" href="#why">Why Sherman St</a>
+        <a class="hide-sm" href="#capabilities">Capabilities</a>
+        <a class="hide-sm" href="#security">Safety</a>
         <a class="hide-sm" href="#install">Install</a>
         <a href="https://github.com/faridparsa/shermanSt">GitHub</a>
         <a class="nav-cta" href="https://github.com/faridparsa/shermanSt/releases">Download v1.3.0</a>
@@ -28,239 +30,151 @@
   </header>
 
   <main>
-    <div class="container hero">
-      <div class="hero-badge">
-        <span class="hero-dot" aria-hidden="true"></span>
-        <span>macOS 14.0+ &middot; Apple Silicon &middot; Swift 6 &middot; Apache-2.0</span>
-      </div>
-      <h1>Supervise AI agents on macOS without giving away the keys.</h1>
-      <p class="hero-lead">
-        Sherman St is a native macOS authorization control plane, per-<code>(Connection &times; Target)</code> permission firewall, and MCP host. It lets AI models inspect files, edit documents, run terminal commands, and operate apps, virtual displays, isolated VMs, or Remote SSH machines while every tool call passes through one synchronized authority.
-      </p>
-      <div class="hero-actions">
-        <a class="btn btn-primary" href="https://github.com/faridparsa/shermanSt/releases">Download v1.3.0</a>
-        <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt">View source on GitHub</a>
-        <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">Read user guide</a>
-      </div>
-
-      <div class="showcase" aria-label="Sherman St interface screenshots">
-        <div class="showcase-tabs" role="tablist">
-          <button
-            class="tab-btn active"
-            role="tab"
-            aria-selected="true"
-            data-src="img/screen-telemetry.png"
-            data-alt="Sherman St live screen feed, terminal, and governance telemetry"
-            data-caption="Live screen feed, structured terminal, execution log, and real-time governance telemetry."
-          >Telemetry &amp; feed</button>
-          <button
-            class="tab-btn"
-            role="tab"
-            aria-selected="false"
-            data-src="img/screen-workspace.png"
-            data-alt="Sherman St live screen feed, terminal, and projects workspace"
-            data-caption="Live screen feed paired with the Projects &amp; Files workspace and run trace inspector."
-          >Projects workspace</button>
-          <button
-            class="tab-btn"
-            role="tab"
-            aria-selected="false"
-            data-src="img/screen-projects.png"
-            data-alt="Sherman St projects, runs, and structured terminal"
-            data-caption="Project runs, redacted action traces, shared artifacts, and live terminal output."
-          >Runs &amp; terminal</button>
-          <button
-            class="tab-btn"
-            role="tab"
-            aria-selected="false"
-            data-src="img/screen-security.png"
-            data-alt="Sherman St security monitor, approvals, activity log, and access control"
-            data-caption="Security monitor, pending local approvals, activity log, and application allowlist."
-          >Security &amp; approvals</button>
-          <button
-            class="tab-btn"
-            role="tab"
-            aria-selected="false"
-            data-src="img/screen-vm-connections.png"
-            data-alt="Sherman St VM and Display Studio and AI connections settings"
-            data-caption="VM &amp; Display Studio for macOS and ARM64 Linux VMs alongside one-click AI client connections."
-          >VMs &amp; AI clients</button>
-        </div>
-        <div class="showcase-stage" id="showcase-stage" title="Click to enlarge">
-          <img
-            id="showcase-img"
-            src="img/screen-telemetry.png"
-            alt="Sherman St live screen feed, terminal, and governance telemetry"
-            width="1920"
-            height="1080"
-          />
-        </div>
-        <div class="showcase-caption-bar">
-          <span id="showcase-caption">Live screen feed, structured terminal, execution log, and real-time governance telemetry.</span>
-          <span class="zoom-hint">Click image to expand</span>
-        </div>
-      </div>
-    </div>
-
-    <section id="security">
+    <section class="hero-banner">
       <div class="container">
-        <p class="section-label">Security model</p>
-        <h2>Enforced locally before any action runs</h2>
-        <p class="section-intro">
-          Built in Swift 6 with zero third-party runtime dependencies, Sherman St isolates authorization from the model and validates every target right before execution.
-        </p>
-        <div class="grid-3">
-          <article class="card">
-            <h3>Single authorization authority</h3>
-            <p>Approvals, 30-day in-memory folder grants, pinned root generations, replay checks, and execution commit through one synchronized decision point to stop check-then-act races.</p>
-          </article>
-          <article class="card">
-            <h3>Descriptor-pinned file access</h3>
-            <p>Every path resolves step by step from an open directory descriptor (<code>openat</code> with <code>O_NOFOLLOW</code>). This blocks symlinks, <code>..</code> traversal, and cross-mount escapes. Writes use atomic temporary files with <code>renameat</code>.</p>
-          </article>
-          <article class="card">
-            <h3>Two-stage secret protection</h3>
-            <p>Reading classified files such as PEM private keys or credentials requires both a locally created folder grant and a one-use approval bound to that exact file revision and purpose.</p>
-          </article>
-          <article class="card">
-            <h3>Per-(Connection &times; Target) firewall</h3>
-            <p>Each AI client and execution target pair gets its own isolated posture&mdash;folders, projects, mounted volumes, app allowlist, and budgets&mdash;with Pinned or Agent-Switchable target routing.</p>
-          </article>
-          <article class="card">
-            <h3>Zero-interruption GUI &amp; anti-self-approval</h3>
-            <p>Background per-PID input and Virtual Display isolation keep your mouse, keyboard, and clipboard free. Destructive shortcuts and sensitive apps escalate per action, and synthetic input cannot reach Sherman St or macOS security dialogs.</p>
-          </article>
-          <article class="card">
-            <h3>Verified MCP transports</h3>
-            <p>Local stdio uses a <code>0600</code> Unix socket checked by kernel UID. Local HTTP binds only to <code>127.0.0.1</code> with 256-bit Bearer tokens. Remote tunnels verify the pinned binary hash and pass Keychain credentials over a one-shot FIFO.</p>
-          </article>
+        <div class="hero-panel">
+          <div class="hero-badge">
+            <span class="hero-dot" aria-hidden="true"></span>
+            <span>v1.3.0 &middot; macOS 14.0+ &middot; Apple Silicon &middot; Free &amp; Open Source</span>
+          </div>
+          <h1>Let AI use your Mac without touching your screen.</h1>
+          <p class="hero-lead">
+            Connect Claude, ChatGPT, Codex, Gemini, and local models to your Mac, an off-screen Virtual Display, isolated VMs, or remote SSH servers. One native app handles the shared AI connector (MCP), keeps your mouse and keyboard free, and checks every action before it runs.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary btn-lg" href="https://github.com/faridparsa/shermanSt/releases">Download v1.3.0</a>
+            <a class="btn btn-secondary btn-lg" href="https://github.com/faridparsa/shermanSt">View on GitHub</a>
+            <a class="btn btn-secondary btn-lg" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">Read user guide</a>
+          </div>
+          <div class="client-strip" aria-label="Supported AI clients">
+            <span class="client-chip">Claude Desktop</span>
+            <span class="client-chip">ChatGPT Web</span>
+            <span class="client-chip">Claude Code</span>
+            <span class="client-chip">OpenAI Codex</span>
+            <span class="client-chip">Gemini CLI</span>
+            <span class="client-chip">Cursor &amp; VS Code</span>
+            <span class="client-chip">Ollama &amp; LM Studio</span>
+          </div>
+        </div>
+
+        <div class="showcase" aria-label="Application screenshots">
+          <div class="showcase-tabs" role="tablist">
+            <button class="tab-btn active" role="tab" aria-selected="true" data-src="img/screen-telemetry.png" data-alt="Sherman St live screen feed, terminal, and governance telemetry" data-caption="Watch AI work on an off-screen Virtual Display while your main monitor stays free.">Live workspace</button>
+            <button class="tab-btn" role="tab" aria-selected="false" data-src="img/screen-workspace.png" data-alt="Sherman St screen feed, terminal, and projects workspace" data-caption="Organize work into project folders with saved screenshots and traces.">Projects &amp; runs</button>
+            <button class="tab-btn" role="tab" aria-selected="false" data-src="img/screen-projects.png" data-alt="Sherman St projects, runs, and structured terminal" data-caption="Inspect every command, file edit, and step outcome from one timeline.">Structured terminal</button>
+            <button class="tab-btn" role="tab" aria-selected="false" data-src="img/screen-security.png" data-alt="Sherman St security monitor, approvals, activity log, and access control" data-caption="Approve sensitive actions locally and set independent rules per AI client and machine.">Security &amp; approvals</button>
+            <button class="tab-btn" role="tab" aria-selected="false" data-src="img/screen-vm-connections.png" data-alt="Sherman St VM and Display Studio and AI connections settings" data-caption="Connect desktop clients, local HTTP models, VMs, and remote SSH hosts in one place.">Connections &amp; targets</button>
+          </div>
+          <figure class="showcase-frame">
+            <button class="showcase-stage" id="showcase-stage" type="button" aria-label="Open full-size screenshot">
+              <img id="showcase-img" src="img/screen-telemetry.png" alt="Sherman St live screen feed, terminal, and governance telemetry" />
+            </button>
+            <figcaption class="showcase-caption" id="showcase-caption">Watch AI work on an off-screen Virtual Display while your main monitor stays free.</figcaption>
+          </figure>
         </div>
       </div>
     </section>
 
-    <section id="modes">
+    <section id="why">
       <div class="container">
-        <p class="section-label">Execution modes &amp; clients</p>
-        <h2>Four execution targets, one control plane</h2>
+        <p class="section-label">Why Sherman St</p>
+        <h2>Hands-free AI work, on your terms</h2>
         <p class="section-intro">
-          Switch where an agent runs without changing your MCP client configuration. Every mode keeps the same approval rules, live supervision controls, takeover shortcut (<code>&#8984;&#8679;H</code>), and global kill-switch (default <code>&#8963;&#8997;K</code>).
+          Most AI desktop tools hijack your cursor or ask for blanket access to your computer. Sherman St gives assistants a dedicated place to work and puts clear local boundaries around every tool call.
         </p>
         <div class="grid-2">
           <article class="card">
-            <span class="mode-tag mode-local">LOCAL MAC</span>
-            <h3>Primary desktop (zero-interruption)</h3>
-            <p>Bind an app on your Mac with background per-PID keyboard and mouse dispatch, optional Hide Completely mode, per-action escalation on sensitive apps, and anti-self-approval blocks.</p>
+            <h3>Your screen and mouse stay free</h3>
+            <p>Run AI tasks in the background on your Mac or on a built-in Virtual Display. You keep working in your own windows while the assistant clicks, types, browses, and runs commands off-screen.</p>
           </article>
           <article class="card">
-            <span class="mode-tag mode-virtual">VIRTUAL DISPLAY</span>
-            <h3>Off-screen virtual monitor</h3>
-            <p>Creates a dedicated 1920&times;1080 off-screen virtual display with live 30&nbsp;FPS streaming, verified window placement, and decoupled cursor snap-back so your physical screen stays clear.</p>
+            <h3>One connector for every AI assistant</h3>
+            <p>Modern AI apps talk to computers through MCP (Model Context Protocol), a shared standard for local tools. Sherman St runs that bridge for you—connect Claude, ChatGPT, Codex, Gemini, Cursor, VS Code, Windsurf, or local models in one click.</p>
           </article>
           <article class="card">
-            <span class="mode-tag mode-vm">AGENT VM</span>
-            <h3>macOS &amp; ARM64 Linux VMs</h3>
-            <p>Runs terminal and GUI sessions inside isolated Apple Silicon macOS or Linux VMs over zero-network <code>AF_VSOCK</code> with APFS snapshots and manual host&ndash;VM clipboard controls.</p>
+            <h3>One app across four environments</h3>
+            <p>Point any AI client at your local Mac, an off-screen Virtual Display, an isolated macOS or ARM64 Linux VM, or a remote SSH machine running macOS, Linux, or Windows.</p>
           </article>
           <article class="card">
-            <span class="mode-tag mode-virtual">REMOTE SSH</span>
-            <h3>macOS, Linux &amp; Windows hosts</h3>
-            <p>Connects to remote machines over unified <code>GuestTransport</code> with Bonjour LAN discovery, Wake-on-LAN, live H.264 screen streaming, target-scoped files, and cross-target file bridging.</p>
+            <h3>Independent rules per client and machine</h3>
+            <p>Give Claude read-only access to one folder on your Mac while ChatGPT operates an isolated VM or remote server. Every client and target pair has its own folders, app allowlist, browser rules, and approval limits.</p>
           </article>
-        </div>
-
-        <div class="client-list" aria-label="Supported AI clients">
-          <span class="client-chip">Claude Desktop</span>
-          <span class="client-chip">Claude Code</span>
-          <span class="client-chip">OpenAI Codex / ChatGPT Desktop</span>
-          <span class="client-chip">Gemini CLI</span>
-          <span class="client-chip">Cursor</span>
-          <span class="client-chip">VS Code</span>
-          <span class="client-chip">Windsurf</span>
-          <span class="client-chip">Ollama / LM Studio / Cline (HTTP)</span>
-          <span class="client-chip">ChatGPT Web (Secure Tunnel)</span>
         </div>
       </div>
     </section>
 
-    <section id="tools">
+    <section id="capabilities">
       <div class="container">
-        <p class="section-label">Governed tools</p>
-        <h2>Explicit tool boundary</h2>
+        <p class="section-label">Capabilities</p>
+        <h2>62 governed tools, five clear lanes</h2>
         <p class="section-intro">
-          Models only see the 62 active MCP tools grouped below. Permanent deletion stays disabled in v1.x.
+          Every tool is bounded by local rules. Permanent deletion (<code>file.permanent_delete</code>) stays disabled in v1.x. See the <a href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">User Guide</a> for the full tool reference.
         </p>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>Tool</th>
-                <th>Gate</th>
-                <th>Behavior</th>
+                <th>Area</th>
+                <th>What AI can do</th>
+                <th>Local guardrails</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td><code>file.list</code>, <code>file.stat</code>, <code>file.search</code>, <code>file.grep</code></td>
-                <td><span class="gate-pill">Routine (pinned)</span></td>
-                <td>Descriptor-pinned (<code>O_NOFOLLOW</code>) directory inspection, metadata/SHA-256, and content search (skips sensitive files like <code>.env</code>).</td>
+                <td><strong>Files &amp; binary I/O</strong></td>
+                <td>List, stat, search, grep, copy, rename, edit, and read or write text and binary files.</td>
+                <td>Blocks symlink and path escapes (<code>O_NOFOLLOW</code>), verifies SHA-256 hashes on edits, skips <code>.env</code> files in grep, and requires approval for secrets.</td>
               </tr>
               <tr>
-                <td><code>file.read</code>, <code>file.write</code>, <code>file.edit</code>, <code>file.copy</code>, <code>file.rename</code>, <code>file.mkdir</code>, <code>file.move_to_trash</code></td>
-                <td><span class="gate-pill">Routine / Two-stage</span></td>
-                <td>Atomic text &amp; chunked base64 binary I/O, SHA-256 optimistic-locked edits with diff preview, and recoverable Trash removal. Secrets require a folder grant + one-use approval.</td>
+                <td><strong>Apps, screen &amp; input</strong></td>
+                <td>Open or quit apps, manage windows, capture screenshots, run Vision OCR, inspect Accessibility trees, and send clicks, drags, or keys.</td>
+                <td>Time-boxed supervision sessions. Synthetic input cannot reach Sherman St or macOS security dialogs. Agent clipboard stays isolated from yours.</td>
               </tr>
               <tr>
-                <td><code>app.list</code>, <code>app.open</code>, <code>app.quit</code>, <code>window.*</code> (5 tools)</td>
-                <td><span class="gate-pill">Allowlist &amp; supervised</span></td>
-                <td>Universal app/window discovery (filtering helper strips) and focus/move/resize/minimize controls across Local Mac, Virtual Display, Agent VM, and Remote SSH.</td>
+                <td><strong>Browser automation</strong></td>
+                <td>Navigate pages, read DOM elements, fill forms, click buttons, and run approved JavaScript.</td>
+                <td>Launches an isolated browser profile automatically or falls back to native Accessibility. Blocks sensitive domains and redacts passwords.</td>
               </tr>
               <tr>
-                <td><code>screen.capture</code>, <code>screen.ocr</code>, <code>screen.wait_for</code></td>
-                <td><span class="gate-pill">Supervised session</span></td>
-                <td>Bounded captures excluding Sherman St and sensitive apps, coordinate grids, zoomed region crops, native Vision OCR, and text wait.</td>
+                <td><strong>Terminal &amp; scripts</strong></td>
+                <td>Run shell commands, control interactive PTY sessions, and execute bounded AppleScript or read-only Windows Registry queries.</td>
+                <td>Scrubs environments, caps output, blocks destructive deletes, and prompts locally on mutating commands or scripts.</td>
               </tr>
               <tr>
-                <td><code>gui.*</code> (14 primitives &amp; AX tools)</td>
-                <td><span class="gate-pill">Supervised &amp; guarded</span></td>
-                <td>Display-bounded input, smooth multi-waypoint drags, virtual cursor tracking, native <code>AXUIElement</code> inspection/actions, and structured post-action feedback.</td>
-              </tr>
-              <tr>
-                <td><code>clipboard.read</code>, <code>clipboard.write</code></td>
-                <td><span class="gate-pill">Scoped / Approved</span></td>
-                <td>Isolated per-<code>(Connection &times; Target)</code> agent clipboard by default; host clipboard access requires explicit local approval.</td>
-              </tr>
-              <tr>
-                <td><code>browser.navigate</code>, <code>browser.read_dom</code>, <code>browser.click</code>, <code>browser.fill</code>, <code>browser.eval_js</code></td>
-                <td><span class="gate-pill">Domain firewall</span></td>
-                <td>Zero-config Managed Isolated Browser + <code>AXWebArea</code> fallback; blocks non-web schemes &amp; sensitive domains, redacts passwords, and gates <code>eval_js</code> behind approval.</td>
-              </tr>
-              <tr>
-                <td><code>terminal.run</code>, <code>terminal.cancel</code>, <code>terminal.spawn</code>..<code>close</code> (7 tools)</td>
-                <td><span class="gate-pill">Classified &amp; approved</span></td>
-                <td>Command classification and interactive PTY sessions with scrubbed environments, capped output, and cancellation.</td>
-              </tr>
-              <tr>
-                <td><code>macos.applescript</code>, <code>windows.registry_read</code></td>
-                <td><span class="gate-pill">Approved &amp; guarded</span></td>
-                <td>Bounded AppleScript/JXA with Anti-Self-Approval blocks on macOS; read-only Registry queries blocking <code>SAM</code>/<code>SECURITY</code> on Windows targets.</td>
-              </tr>
-              <tr>
-                <td><code>session.record_start</code>, <code>session.record_stop</code>, <code>session.wait</code>, <code>run.start</code>, <code>run.complete</code></td>
-                <td><span class="gate-pill">Project / Approved</span></td>
-                <td>Approval-gated MP4 session recording, structured run tracking, and offline SHA-256 Audit Bundle export.</td>
-              </tr>
-              <tr>
-                <td><code>target.list</code>, <code>target.select</code>, <code>target.forward_port</code>..<code>close_forward</code>, <code>bridge.*</code></td>
-                <td><span class="gate-pill">Routing &amp; scope-isolated</span></td>
-                <td>Multi-target switching, approval-gated loopback-only (<code>127.0.0.1</code>) SSH port forwarding with TTL, and host&harr;target file bridge.</td>
-              </tr>
-              <tr>
-                <td><code>file.permanent_delete</code></td>
-                <td><span class="gate-pill gate-disabled">Disabled</span></td>
-                <td>Disabled in v1.x; use <code>file.move_to_trash</code>.</td>
+                <td><strong>Remote targets &amp; audits</strong></td>
+                <td>Switch targets, sync files with VMs or SSH hosts, open loopback SSH port forwards, and record MP4 sessions.</td>
+                <td>Port forwards bind strictly to <code>127.0.0.1</code> with approval and TTL expiration. Any run exports as an offline HTML and SHA-256 audit bundle.</td>
               </tr>
             </tbody>
           </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="security">
+      <div class="container">
+        <p class="section-label">Safety</p>
+        <h2>Checked locally before anything runs</h2>
+        <p class="section-intro">
+          Built in Swift 6 with zero third-party runtime dependencies. All approvals, folder grants, and execution checks pass through one synchronized authority on your Mac.
+        </p>
+        <div class="grid-2">
+          <article class="card">
+            <h3>Two-stage secret protection</h3>
+            <p>Classified files such as SSH private keys and credentials require a local folder grant plus a one-use approval tied to that exact file revision.</p>
+          </article>
+          <article class="card">
+            <h3>Zero-config isolated browser</h3>
+            <p>Browser tasks run in a separate Sherman St profile on your Virtual Display with no access to your personal cookies or saved passwords.</p>
+          </article>
+          <article class="card">
+            <h3>Instant takeover and kill-switch</h3>
+            <p>Pause automation with <code>&#8984;&#8679;H</code>, cap actions with session budgets, or stop everything immediately with <code>&#8963;&#8997;K</code>.</p>
+          </article>
+          <article class="card">
+            <h3>Offline audit bundles</h3>
+            <p>Export any run as a self-contained folder with an HTML timeline, redacted trace, screenshots, and SHA-256 hashes for every file.</p>
+          </article>
         </div>
       </div>
     </section>
@@ -270,65 +184,54 @@
         <p class="section-label">Install</p>
         <h2>Get started on Apple Silicon</h2>
         <p class="section-intro">
-          Requires an Apple Silicon Mac on macOS 14.0 or later. Download the release disk image or build directly from source with Swift 6.
+          Requires macOS 14.0 or later on Apple Silicon. Download the disk image or build directly from source with Swift 6.
         </p>
-        <div class="grid-2">
-          <div class="card">
-            <h3>Download release archive</h3>
-            <p>Open <code>ShermanSt-v1.3.0-arm64.dmg</code>, drag <code>Sherman St.app</code> to <code>Applications</code>, and verify the download with SHA-256:</p>
-            <div class="code-block">
+        <div class="install-grid">
+          <div class="install-box">
+            <h3>Download release disk image</h3>
+            <p>Open <code>ShermanSt-v1.3.0-arm64.dmg</code>, drag <code>Sherman St.app</code> to <code>Applications</code>, and verify the checksum:</p>
+            <div class="code-row">
               <pre id="cmd-sha">shasum -a 256 ShermanSt-v1.3.0-arm64.dmg</pre>
-              <button class="copy-btn" data-copy="cmd-sha">Copy</button>
+              <button class="copy-btn" type="button" data-copy="cmd-sha">Copy</button>
             </div>
-            <p class="checksum-note">
-              Expected SHA-256: <code>bfc04993f24c8295e7838e55cabc13b5a93257e86c50cf9223c3a7df5a66d349</code>
-            </p>
+            <p>First launch uses macOS Privacy &amp; Security &rarr; Open Anyway for unsigned open-source builds.</p>
           </div>
-
-          <div class="card">
+          <div class="install-box">
             <h3>Build from source</h3>
-            <p>Clone the repository, compile with strict Swift 6 checks, and assemble the local macOS app bundle:</p>
-            <div class="code-block">
+            <p>Clone the repository and package the app bundle with the Swift 6 toolchain:</p>
+            <div class="code-row">
               <pre id="cmd-build">git clone https://github.com/faridparsa/shermanSt.git
 cd shermanSt
-swift build -Xswiftc -warnings-as-errors
-bash scripts/build-app.sh</pre>
-              <button class="copy-btn" data-copy="cmd-build">Copy</button>
+bash scripts/build-app.sh release</pre>
+              <button class="copy-btn" type="button" data-copy="cmd-build">Copy</button>
             </div>
           </div>
         </div>
-
-        <div class="doc-links">
-          <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">User Guide</a>
-          <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/02-first-launch-gatekeeper-and-permissions.md">First Launch &amp; Gatekeeper</a>
-          <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/blob/main/docs/LINUX_VM_SETUP.md">Linux Agent VM Setup</a>
-          <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/releases">Releases (v1.3.0)</a>
+        <div class="hero-actions" style="margin-top: 24px;">
+          <a class="btn btn-primary" href="https://github.com/faridparsa/shermanSt/releases">Download v1.3.0</a>
+          <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">User guide</a>
+          <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt">GitHub repository</a>
         </div>
       </div>
     </section>
   </main>
 
-  <div class="lightbox" id="lightbox" aria-hidden="true" role="dialog" aria-label="Expanded screenshot">
-    <div class="lightbox-inner">
-      <img id="lightbox-img" src="" alt="" />
-      <div class="lightbox-bar">
-        <span id="lightbox-caption"></span>
-        <button class="lightbox-close" id="lightbox-close">Close (Esc)</button>
-      </div>
-    </div>
-  </div>
-
   <footer class="site-footer">
     <div class="container footer-inner">
       <span>Sherman St v1.3.0 &middot; Apache License 2.0 &middot; Farid Parsa</span>
       <div class="footer-links">
-        <a href="https://github.com/faridparsa/shermanSt">Repository</a>
+        <a href="https://github.com/faridparsa/shermanSt">GitHub</a>
         <a href="https://github.com/faridparsa/shermanSt/releases">Releases</a>
-        <a href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">Documentation</a>
-        <a href="https://github.com/faridparsa/shermanSt/blob/main/LICENSE">License</a>
+        <a href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">User guide</a>
       </div>
     </div>
   </footer>
+
+  <div class="lightbox" id="lightbox" aria-hidden="true" role="dialog" aria-label="Full-size screenshot">
+    <button class="lightbox-close" id="lightbox-close" type="button" aria-label="Close">&times;</button>
+    <img id="lightbox-img" src="" alt="" />
+    <p class="lightbox-caption" id="lightbox-caption"></p>
+  </div>
 
   <script src="script.js"></script>
 </body>
