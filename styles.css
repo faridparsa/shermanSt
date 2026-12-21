@@ -737,3 +737,168 @@ main,
   color: var(--emerald);
   letter-spacing: 0.01em;
 }
+
+/* Showcase figure/button normalization */
+.showcase-frame {
+  margin: 0;
+}
+
+button.showcase-stage {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  text-align: left;
+  background: #05080c;
+  cursor: zoom-in;
+}
+
+.showcase-caption {
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elevated);
+  font-size: 0.86rem;
+  color: var(--text-muted);
+}
+
+/* Architecture diagram & verification scope note */
+.arch-diagram {
+  margin: 0 0 24px;
+  padding: 18px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: rgba(10, 16, 24, 0.86);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  overflow-x: auto;
+}
+
+.arch-diagram svg {
+  display: block;
+  min-width: 760px;
+  width: 100%;
+  height: auto;
+}
+
+.scope-note {
+  margin: 18px 0 0;
+  padding: 14px 18px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--cyan);
+  background: rgba(15, 23, 34, 0.78);
+  color: var(--text-muted);
+  font-size: 0.9rem;
+  line-height: 1.55;
+}
+
+/* Install grid & code rows */
+.install-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+
+.install-box {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 20px;
+}
+
+.install-box h3 {
+  margin: 0 0 8px;
+  font-size: 1.02rem;
+  color: #f0f6fc;
+}
+
+.install-box p {
+  margin: 0 0 12px;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+
+.install-box p:last-child {
+  margin-bottom: 0;
+}
+
+.code-row {
+  position: relative;
+  margin: 12px 0;
+  background: #060a0f;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px 72px 12px 14px;
+  overflow-x: auto;
+}
+
+.code-row pre {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  line-height: 1.55;
+  color: #d6e4f5;
+}
+
+/* Lightbox direct-child layout */
+.lightbox {
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lightbox img {
+  max-width: min(1280px, 92vw);
+  max-height: 80vh;
+  width: auto;
+  height: auto;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  display: block;
+}
+
+.lightbox .lightbox-close {
+  position: absolute;
+  top: 20px;
+  right: 24px;
+  font-size: 1.35rem;
+  line-height: 1;
+  padding: 6px 12px;
+}
+
+.lightbox-caption {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+  text-align: center;
+  max-width: 72ch;
+}
+
+/* Visible keyboard focus styles */
+a:focus-visible,
+button:focus-visible,
+.tab-btn:focus-visible,
+.btn:focus-visible,
+.nav-cta:focus-visible,
+.copy-btn:focus-visible,
+.lightbox-close:focus-visible,
+.showcase-stage:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 3px;
+}
+
+@media (max-width: 780px) {
+  .install-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.001ms !important;
+    animation-duration: 0.001ms !important;
+  }
+}

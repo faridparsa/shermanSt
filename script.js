@@ -197,18 +197,43 @@
       }
     }
 
+    let rafId = null;
+
+    function tick() {
+      rafId = null;
+      if (document.hidden) return;
+      drawFrame(nowSec());
+      rafId = requestAnimationFrame(tick);
+    }
+
+    function startLoop() {
+      if (reducedMotion || document.hidden || rafId !== null) return;
+      rafId = requestAnimationFrame(tick);
+    }
+
+    function stopLoop() {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    }
+
     resize();
     if (!reducedMotion) {
-      function tick() {
-        drawFrame(nowSec());
-        requestAnimationFrame(tick);
-      }
-      requestAnimationFrame(tick);
+      startLoop();
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          stopLoop();
+        } else {
+          startLoop();
+        }
+      });
     }
   })();
 
-  // 2. Screenshot tabs, lightbox, and copy buttons
+  // 2. Screenshot tabs (with ARIA keyboard navigation), lightbox, and copy buttons
   const tabs = Array.from(document.querySelectorAll(".tab-btn"));
+  const showcasePanel = document.getElementById("showcase-panel");
   const stageImg = document.getElementById("showcase-img");
   const captionEl = document.getElementById("showcase-caption");
   const stage = document.getElementById("showcase-stage");
@@ -217,19 +242,42 @@
   const lightboxCaption = document.getElementById("lightbox-caption");
   const lightboxClose = document.getElementById("lightbox-close");
 
-  function selectTab(btn) {
+  function selectTab(btn, moveFocus) {
     tabs.forEach((t) => {
       const isSelected = t === btn;
       t.classList.toggle("active", isSelected);
       t.setAttribute("aria-selected", isSelected ? "true" : "false");
+      t.setAttribute("tabindex", isSelected ? "0" : "-1");
     });
+    if (showcasePanel && btn.id) {
+      showcasePanel.setAttribute("aria-labelledby", btn.id);
+    }
     stageImg.src = btn.dataset.src;
     stageImg.alt = btn.dataset.alt;
     captionEl.textContent = btn.dataset.caption;
+    if (moveFocus) {
+      btn.focus();
+    }
   }
 
-  tabs.forEach((btn) => {
-    btn.addEventListener("click", () => selectTab(btn));
+  tabs.forEach((btn, idx) => {
+    btn.addEventListener("click", () => selectTab(btn, false));
+    btn.addEventListener("keydown", (event) => {
+      let nextIdx = null;
+      if (event.key === "ArrowRight") {
+        nextIdx = (idx + 1) % tabs.length;
+      } else if (event.key === "ArrowLeft") {
+        nextIdx = (idx - 1 + tabs.length) % tabs.length;
+      } else if (event.key === "Home") {
+        nextIdx = 0;
+      } else if (event.key === "End") {
+        nextIdx = tabs.length - 1;
+      }
+      if (nextIdx !== null) {
+        event.preventDefault();
+        selectTab(tabs[nextIdx], true);
+      }
+    });
   });
 
   if (stage) {
