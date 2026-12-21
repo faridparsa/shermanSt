@@ -11,374 +11,521 @@
 <body>
   <canvas id="atmosphere-canvas" aria-hidden="true"></canvas>
 
-  <header class="site-header">
-    <div class="container nav-inner">
-      <a class="brand" href="#">
-        <img src="img/app-icon.png" alt="Sherman St app icon" />
-        <span>Sherman St</span>
-      </a>
-      <nav class="nav-links" aria-label="Primary navigation">
-        <a class="hide-sm" href="#why">Why Sherman St</a>
-        <a class="hide-sm" href="#capabilities">Capabilities</a>
-        <a class="hide-sm" href="#architecture">Architecture</a>
-        <a class="hide-sm" href="#verification">Verification</a>
-        <a class="hide-sm" href="#install">Install</a>
-        <a href="https://github.com/faridparsa/shermanSt">GitHub</a>
-        <a class="nav-cta" href="https://github.com/faridparsa/shermanSt/releases/latest">Download</a>
-      </nav>
-    </div>
-  </header>
+  <input id="mobile-nav-drawer" type="checkbox" class="drawer-toggle" aria-hidden="true" />
 
-  <main>
-    <section class="hero-banner">
-      <div class="container">
-        <div class="hero-panel">
-          <h1>Let AI use your Mac without touching your screen.</h1>
-          <p class="hero-lead">
-            Connect Claude, ChatGPT, Codex, Gemini, and local models to your Mac, an off-screen Virtual Display, isolated VMs, or remote SSH servers. One native app runs the shared AI connector (MCP), keeps your mouse and keyboard free, evaluates every action against local policy before it runs, and prompts for your approval on sensitive operations.
-          </p>
-          <div class="hero-actions">
-            <a class="btn btn-primary btn-lg" href="https://github.com/faridparsa/shermanSt/releases/latest">Download</a>
-            <a class="btn btn-secondary btn-lg" href="https://github.com/faridparsa/shermanSt">View on GitHub</a>
-            <a class="btn btn-secondary btn-lg" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">Read user guide</a>
-          </div>
-          <p class="hero-subnote">Free &amp; Open Source</p>
-          <div class="client-strip" aria-label="Supported AI clients">
-            <span class="client-chip">Claude Desktop</span>
-            <span class="client-chip">ChatGPT Web</span>
-            <span class="client-chip">Claude Code</span>
-            <span class="client-chip">OpenAI Codex</span>
-            <span class="client-chip">Gemini CLI</span>
-            <span class="client-chip">Cursor &amp; VS Code</span>
-            <span class="client-chip">Ollama &amp; LM Studio</span>
-          </div>
+  <div class="site-shell">
+    <!-- Sticky Responsive Header -->
+    <header class="site-header">
+      <div class="container nav-inner">
+        <div class="nav-start">
+          <label for="mobile-nav-drawer" aria-label="Open navigation menu" class="menu-btn" tabindex="0">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 6h16M4 12h16M4 18h16" />
+            </svg>
+          </label>
+          <a class="brand" href="#">
+            <img src="img/app-icon.png" alt="Sherman St app icon" />
+            <span>Sherman St</span>
+          </a>
         </div>
 
-        <div class="showcase" aria-label="Application screenshots">
-          <div class="showcase-tabs" role="tablist" aria-label="Workspace screenshots">
-            <button id="tab-live" class="tab-btn active" role="tab" aria-selected="true" aria-controls="showcase-panel" tabindex="0" data-src="img/screen-telemetry.png" data-alt="Sherman St live screen feed, terminal, and governance telemetry" data-caption="Watch AI work on an off-screen Virtual Display while your main monitor stays free.">Live workspace</button>
-            <button id="tab-projects" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-src="img/screen-workspace.png" data-alt="Sherman St screen feed, terminal, and projects workspace" data-caption="Organize work into project folders with saved screenshots and traces.">Projects &amp; runs</button>
-            <button id="tab-terminal" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-src="img/screen-projects.png" data-alt="Sherman St projects, runs, and structured terminal" data-caption="Inspect every command, file edit, and step outcome from one timeline.">Structured terminal</button>
-            <button id="tab-security" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-src="img/screen-security.png" data-alt="Sherman St security monitor, approvals, activity log, and access control" data-caption="Approve sensitive actions locally and set independent rules per AI client and machine.">Security &amp; approvals</button>
-            <button id="tab-connections" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-src="img/screen-vm-connections.png" data-alt="Sherman St VM and Display Studio and AI connections settings" data-caption="Connect desktop clients, local HTTP models, VMs, and remote SSH hosts in one place.">Connections &amp; targets</button>
-          </div>
-          <figure class="showcase-frame" id="showcase-panel" role="tabpanel" aria-labelledby="tab-live">
-            <button class="showcase-stage" id="showcase-stage" type="button" aria-label="Open full-size screenshot">
-              <img id="showcase-img" src="img/screen-telemetry.png" alt="Sherman St live screen feed, terminal, and governance telemetry" />
-            </button>
-            <figcaption class="showcase-caption" id="showcase-caption">Watch AI work on an off-screen Virtual Display while your main monitor stays free.</figcaption>
-          </figure>
+        <nav class="nav-links" aria-label="Primary navigation">
+          <a href="#why">Why Sherman St</a>
+          <a href="#capabilities">Capabilities</a>
+          <a href="#architecture">Architecture</a>
+          <a href="#verification">Verification</a>
+          <a href="#install">Install</a>
+          <a href="https://github.com/faridparsa/shermanSt">GitHub</a>
+        </nav>
+
+        <div class="nav-end">
+          <a class="nav-cta" href="https://github.com/faridparsa/shermanSt/releases/latest">Download</a>
         </div>
       </div>
-    </section>
+    </header>
 
-    <section id="why">
-      <div class="container">
-        <p class="section-label">Why Sherman St</p>
-        <h2>Hands-free AI work, on your terms</h2>
-        <p class="section-intro">
-          Desktop automation tools often share your active cursor and screen or request broad system access. Sherman St gives assistants a dedicated place to work and enforces explicit local boundaries around every tool call.
-        </p>
-        <div class="grid-2">
-          <article class="card">
-            <h3>Your screen and mouse stay free</h3>
-            <p>Run AI tasks in the background on your Mac or on a built-in Virtual Display. You keep working in your own windows while the assistant clicks, types, browses, and runs commands off-screen.</p>
-          </article>
-          <article class="card">
-            <h3>One connector for every AI assistant</h3>
-            <p>Modern AI apps talk to computers through MCP (Model Context Protocol), a shared standard for local tools. Sherman St runs that bridge for you—connect Claude, ChatGPT, Codex, Gemini, Cursor, VS Code, Windsurf, or local models in one click.</p>
-          </article>
-          <article class="card">
-            <h3>One app across four environments</h3>
-            <p>Point any AI client at your local Mac, an off-screen Virtual Display, an isolated macOS or ARM64 Linux VM, or a remote SSH machine running macOS, Linux, or Windows.</p>
-          </article>
-          <article class="card">
-            <h3>Independent rules per client and machine</h3>
-            <p>Give Claude read-only access to one folder on your Mac while ChatGPT operates an isolated VM or remote server. Every client and target pair has its own folders, app allowlist, browser rules, and approval limits.</p>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <section id="capabilities">
-      <div class="container">
-        <p class="section-label">Capabilities</p>
-        <h2>62 governed tools, five clear lanes</h2>
-        <p class="section-intro">
-          Every tool is bounded by local policy. Permanent deletion (<code>file.permanent_delete</code>) stays disabled in v1.x. See the <a href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">User Guide</a> for the full tool reference.
-        </p>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Area</th>
-                <th>What AI can do</th>
-                <th>Local guardrails</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><strong>Files &amp; binary I/O</strong></td>
-                <td>List, stat, search, grep, copy, rename, edit, and read or write text and binary files.</td>
-                <td>Blocks symlink and path escapes (<code>O_NOFOLLOW</code>), checks SHA-256 hashes on edits, skips <code>.env</code> files in grep, and prompts for classified secrets.</td>
-              </tr>
-              <tr>
-                <td><strong>Apps, screen &amp; input</strong></td>
-                <td>Open or quit apps, manage windows, capture screenshots, run Vision OCR, inspect Accessibility trees, and send clicks, drags, or keys.</td>
-                <td>Runs inside time-boxed sessions. Window hit-testing and target checks block synthetic input on Sherman St windows and known macOS security dialogs. Agent clipboard stays isolated from yours.</td>
-              </tr>
-              <tr>
-                <td><strong>Browser automation</strong></td>
-                <td>Navigate pages, read DOM elements, fill forms, click buttons, and run approved JavaScript.</td>
-                <td>Launches an isolated browser profile automatically or falls back to native Accessibility. Blocks non-web schemes and sensitive domains and redacts passwords.</td>
-              </tr>
-              <tr>
-                <td><strong>Terminal &amp; scripts</strong></td>
-                <td>Run shell commands, control interactive PTY sessions, and execute bounded AppleScript or read-only Windows Registry queries.</td>
-                <td>Scrubs environments, caps output, blocks destructive deletes, and prompts locally on mutating commands or scripts.</td>
-              </tr>
-              <tr>
-                <td><strong>Remote targets &amp; audits</strong></td>
-                <td>Switch targets, sync files with VMs or SSH hosts, open loopback SSH port forwards, and record MP4 sessions.</td>
-                <td>Port forwards bind strictly to <code>127.0.0.1</code> with approval and TTL expiration. Any run exports as an offline HTML and SHA-256 audit bundle.</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <section id="security">
-      <div class="container">
-        <p class="section-label">Safety</p>
-        <h2>Policy first, approval when it matters</h2>
-        <p class="section-intro">
-          Built in Swift 6 with zero third-party runtime dependencies. Routine reads inside granted folders run directly against local policy, while sensitive actions pause for your local approval.
-        </p>
-        <div class="grid-2">
-          <article class="card">
-            <h3>Two-stage secret protection</h3>
-            <p>Classified files such as SSH private keys and credentials require a local folder grant plus a one-use approval tied to that exact file revision.</p>
-          </article>
-          <article class="card">
-            <h3>Zero-config isolated browser</h3>
-            <p>Browser tasks run in a separate Sherman St profile on your Virtual Display with no access to your personal cookies or saved passwords.</p>
-          </article>
-          <article class="card">
-            <h3>Instant takeover and kill-switch</h3>
-            <p>Pause automation at any time, cap actions with session budgets, or halt every active session immediately from the toolbar or your own configured shortcut.</p>
-          </article>
-          <article class="card">
-            <h3>Offline audit bundles</h3>
-            <p>Export any run as a self-contained folder with an HTML timeline, redacted trace, screenshots, and SHA-256 hashes for every file.</p>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <section id="architecture">
-      <div class="container">
-        <p class="section-label">Architecture &amp; research</p>
-        <h2>How the local control plane works</h2>
-        <p class="section-intro">
-          Sherman St separates transport ingress, policy evaluation, one-use approval commitment, and execution into distinct local layers. Asynchronous UI actors cannot race past kernel boundaries.
-        </p>
-
-        <div class="arch-diagram" role="img" aria-label="System architecture diagram showing AI clients connecting over three verified MCP transports into the single CanonicalCommitAuthority and per-(Connection x Target) firewall, which dispatches to Local Mac, Virtual Display, Agent VMs, or Remote SSH hosts and records redacted audit traces.">
-          <svg viewBox="0 0 980 286" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg">
-            <defs>
-              <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399" />
-              </marker>
-            </defs>
-
-            <!-- Col 1: AI Clients -->
-            <rect x="12" y="24" width="176" height="238" rx="12" fill="#0f1722" stroke="#273c56" stroke-width="1.2"/>
-            <text x="100" y="50" text-anchor="middle" fill="#93a6bd" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">AI CLIENTS</text>
-            <rect x="26" y="66" width="148" height="36" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
-            <text x="100" y="88" text-anchor="middle" fill="#e6eef8" font-size="12" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Claude / Codex / Gemini</text>
-            <rect x="26" y="114" width="148" height="36" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
-            <text x="100" y="136" text-anchor="middle" fill="#e6eef8" font-size="12" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Cursor / VS Code / CLI</text>
-            <rect x="26" y="162" width="148" height="36" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
-            <text x="100" y="184" text-anchor="middle" fill="#e6eef8" font-size="12" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Ollama / Local HTTP</text>
-            <rect x="26" y="210" width="148" height="36" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
-            <text x="100" y="232" text-anchor="middle" fill="#e6eef8" font-size="12" font-family="-apple-system, BlinkMacSystemFont, sans-serif">ChatGPT Web Tunnel</text>
-
-            <!-- Arrow 1 -> 2 -->
-            <line x1="188" y1="143" x2="218" y2="143" stroke="#34d399" stroke-width="1.6" marker-end="url(#arrow)"/>
-
-            <!-- Col 2: Verified MCP Ingress -->
-            <rect x="224" y="42" width="174" height="202" rx="12" fill="#0f1722" stroke="#22d3ee" stroke-opacity="0.45" stroke-width="1.2"/>
-            <text x="311" y="68" text-anchor="middle" fill="#22d3ee" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">VERIFIED MCP INGRESS</text>
-            <rect x="238" y="84" width="146" height="40" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
-            <text x="311" y="101" text-anchor="middle" fill="#e6eef8" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Stdio (0600 Unix Socket)</text>
-            <text x="311" y="116" text-anchor="middle" fill="#93a6bd" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">kernel UID check</text>
-            <rect x="238" y="134" width="146" height="40" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
-            <text x="311" y="151" text-anchor="middle" fill="#e6eef8" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Loopback HTTP</text>
-            <text x="311" y="166" text-anchor="middle" fill="#93a6bd" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">127.0.0.1 + 256-bit token</text>
-            <rect x="238" y="184" width="146" height="44" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
-            <text x="311" y="201" text-anchor="middle" fill="#e6eef8" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Pinned Tunnel Binary</text>
-            <text x="311" y="216" text-anchor="middle" fill="#93a6bd" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">SHA-256 + one-shot FIFO</text>
-
-            <!-- Arrow 2 -> 3 -->
-            <line x1="398" y1="143" x2="428" y2="143" stroke="#34d399" stroke-width="1.6" marker-end="url(#arrow)"/>
-
-            <!-- Col 3: Single Authorization Authority -->
-            <rect x="434" y="16" width="280" height="254" rx="14" fill="#0d1b1b" stroke="#10b981" stroke-width="1.6"/>
-            <text x="574" y="42" text-anchor="middle" fill="#34d399" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">SINGLE LOCAL AUTHORITY</text>
-            <text x="574" y="60" text-anchor="middle" fill="#e6eef8" font-size="13" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, sans-serif">CanonicalCommitAuthority</text>
-
-            <rect x="450" y="74" width="248" height="36" rx="8" fill="#0f1722" stroke="#1b2a3c"/>
-            <text x="574" y="96" text-anchor="middle" fill="#e6eef8" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Per-(Connection &times; Target) Firewall</text>
-
-            <rect x="450" y="118" width="248" height="36" rx="8" fill="#0f1722" stroke="#1b2a3c"/>
-            <text x="574" y="140" text-anchor="middle" fill="#e6eef8" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Policy Eval &amp; One-Use Approval Ledger</text>
-
-            <rect x="450" y="162" width="248" height="36" rx="8" fill="#0f1722" stroke="#1b2a3c"/>
-            <text x="574" y="184" text-anchor="middle" fill="#e6eef8" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif">O_NOFOLLOW Descriptors &amp; Replay Guard</text>
-
-            <rect x="450" y="206" width="248" height="44" rx="8" fill="#0f1722" stroke="#22d3ee" stroke-opacity="0.4"/>
-            <text x="574" y="225" text-anchor="middle" fill="#e6eef8" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Redacted Trace &amp; Audit Bundle</text>
-            <text x="574" y="240" text-anchor="middle" fill="#93a6bd" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">HTML timeline + SHA-256 manifest</text>
-
-            <!-- Arrow 3 -> 4 -->
-            <line x1="714" y1="143" x2="744" y2="143" stroke="#34d399" stroke-width="1.6" marker-end="url(#arrow)"/>
-
-            <!-- Col 4: Execution Targets -->
-            <rect x="750" y="24" width="218" height="238" rx="12" fill="#0f1722" stroke="#273c56" stroke-width="1.2"/>
-            <text x="859" y="50" text-anchor="middle" fill="#93a6bd" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">EXECUTION TARGETS</text>
-            <rect x="764" y="66" width="190" height="36" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
-            <text x="859" y="88" text-anchor="middle" fill="#e6eef8" font-size="12" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Local Mac (Background)</text>
-            <rect x="764" y="114" width="190" height="36" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
-            <text x="859" y="136" text-anchor="middle" fill="#e6eef8" font-size="12" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Off-Screen Virtual Display</text>
-            <rect x="764" y="162" width="190" height="36" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
-            <text x="859" y="184" text-anchor="middle" fill="#e6eef8" font-size="12" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Agent VMs (AF_VSOCK)</text>
-            <rect x="764" y="210" width="190" height="36" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
-            <text x="859" y="232" text-anchor="middle" fill="#e6eef8" font-size="12" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Remote SSH (macOS/Linux/Win)</text>
-          </svg>
-        </div>
-
-        <div class="grid-2">
-          <article class="card">
-            <h3>The (Connection &times; Target) boundary</h3>
-            <p>Each AI client paired with each target machine gets its own <code>ScopedConnectionTargetProfile</code>. Folder grants, app allowlists, browser domain rules, and terminal permissions never leak from a sandboxed VM or remote host onto your primary Mac.</p>
-          </article>
-          <article class="card">
-            <h3>Policy evaluation, approvals, and audit logs</h3>
-            <p><code>CanonicalCommitAuthority</code> serializes replay checks, policy evaluation, one-use approval consumption, and action staging in one lockstep decision point. Routine reads inside granted folders run directly; mutating commands, classified secrets, host clipboard access, and port forwards require local approval. Every step writes to a redacted trace.</p>
-          </article>
-          <article class="card">
-            <h3>Filesystem and kernel design decisions</h3>
-            <p>Paths resolve component by component from an open directory descriptor via <code>openat(..., O_NOFOLLOW)</code>, and writes use atomic temporary files with <code>renameat</code>. Permanent deletion (<code>file.permanent_delete</code>) stays disabled because public macOS APFS APIs lack an atomic expected-identity unlink primitive and report <code>st_gen == 0</code>.</p>
-          </article>
-          <article class="card">
-            <h3>Anti-self-approval mechanism and limits</h3>
-            <p>Before dispatching synthetic GUI input, Sherman St inspects window layers and targets via <code>CGWindowList</code> and Accessibility metadata to block interaction with Sherman St windows and known macOS security or TCC dialogs. This defense works within macOS Window Server and Accessibility boundaries. For full OS isolation, run tasks inside an Agent VM.</p>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <section id="verification">
-      <div class="container">
-        <p class="section-label">Testing &amp; verification</p>
-        <h2>Automated suites and scope of evidence</h2>
-        <p class="section-intro">
-          Sherman St compiles under Swift 6 strict concurrency with <code>-warnings-as-errors</code> and ships with executable invariant suites in the repository so anyone can re-run the checks locally.
-        </p>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Suite</th>
-                <th>Type</th>
-                <th>What it covers</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><strong>29 core invariant suites</strong></td>
-                <td>Automated unit &amp; concurrency checks</td>
-                <td><code>Tests/ShermanStCoreChecks</code> (<code>scripts/verify-core.sh</code>): commit-authority linearizability, replay protection, <code>O_NOFOLLOW</code> containment, profile isolation, browser domain firewall, and audit bundle hashing.</td>
-              </tr>
-              <tr>
-                <td><strong>163 Agent VM &amp; PiP invariants</strong></td>
-                <td>Automated app integration checks</td>
-                <td>Target routing, fail-closed VM/SSH isolation, SSH endpoint parsing, display state invariants, and strict-default posture resets.</td>
-              </tr>
-              <tr>
-                <td><strong>108 local MCP E2E checks + 62-tool stdio check</strong></td>
-                <td>End-to-end protocol checks</td>
-                <td><code>scripts/verify-mcp-stdio.sh</code> and local MCP E2E harness: JSON-RPC admission, 62-tool catalog (without <code>file.permanent_delete</code>), window filtering, Virtual Display coordinate normalization, and approval bindings.</td>
-              </tr>
-              <tr>
-                <td><strong>31 GUI + 21 app/terminal + 19 Linux guest checks</strong></td>
-                <td>Focused policy &amp; guest self-tests</td>
-                <td>Anti-self-approval rules, app allowlists, terminal command classification, and the Python Linux guest agent self-test suite.</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <p class="scope-note">
-          <strong>Scope and limits:</strong> These numbers report automated unit, invariant, and end-to-end integration checks alongside manual live-client regression runs (ChatGPT Web and Claude Desktop). They verify implementation invariants and catch regressions across releases. They are not a formal mathematical proof or an independent third-party security audit. Inspect the test code directly in <a href="https://github.com/faridparsa/shermanSt/tree/main/Tests/ShermanStCoreChecks">Tests/ShermanStCoreChecks</a> and <a href="https://github.com/faridparsa/shermanSt/tree/main/scripts">scripts/</a>.
-        </p>
-      </div>
-    </section>
-
-    <section id="install">
-      <div class="container">
-        <p class="section-label">Install</p>
-        <h2>Get started on Apple Silicon</h2>
-        <p class="section-intro">
-          Requires macOS 14.0 or later on Apple Silicon. Download the latest disk image or build directly from source with Swift 6.
-        </p>
-        <div class="install-grid">
-          <div class="install-box">
-            <h3>Download release disk image</h3>
-            <p>Open the downloaded <code>.dmg</code>, drag <code>Sherman St.app</code> to <code>Applications</code>, and verify the checksum:</p>
-            <div class="code-row">
-              <pre id="cmd-sha">shasum -a 256 ShermanSt-*-arm64.dmg</pre>
-              <button class="copy-btn" type="button" data-copy="cmd-sha">Copy</button>
+    <main>
+      <!-- Hero Banner & Screenshot Showcase -->
+      <section class="hero-banner">
+        <div class="container hero-stack">
+          <div class="hero-panel">
+            <h1>Let AI use your Mac without touching your screen.</h1>
+            <p class="hero-lead">
+              Connect Claude, ChatGPT, Codex, Gemini, and local models to your Mac, an off-screen Virtual Display, isolated VMs, or remote SSH servers. One native app runs the shared AI connector (MCP), keeps your mouse and keyboard free, evaluates every action against local policy before it runs, and prompts for your approval on sensitive operations.
+            </p>
+            <div class="hero-actions">
+              <a class="btn btn-primary btn-lg" href="https://github.com/faridparsa/shermanSt/releases/latest">Download</a>
+              <a class="btn btn-secondary btn-lg" href="https://github.com/faridparsa/shermanSt">View on GitHub</a>
+              <a class="btn btn-secondary btn-lg" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">Read user guide</a>
             </div>
-            <p>First launch uses macOS Privacy &amp; Security &rarr; Open Anyway for unsigned open-source builds.</p>
+            <p class="hero-subnote">Free &amp; Open Source</p>
+            <div class="client-strip" aria-label="Supported AI clients">
+              <span class="client-chip">Claude Desktop</span>
+              <span class="client-chip">ChatGPT Web</span>
+              <span class="client-chip">Claude Code</span>
+              <span class="client-chip">OpenAI Codex</span>
+              <span class="client-chip">Gemini CLI</span>
+              <span class="client-chip">Cursor &amp; VS Code</span>
+              <span class="client-chip">Ollama &amp; LM Studio</span>
+            </div>
           </div>
-          <div class="install-box">
-            <h3>Build from source</h3>
-            <p>Clone the repository and package the app bundle with the Swift 6 toolchain:</p>
-            <div class="code-row">
-              <pre id="cmd-build">git clone https://github.com/faridparsa/shermanSt.git
+
+          <div class="showcase" aria-label="Application screenshots">
+            <div class="showcase-tabs no-scrollbar" role="tablist" aria-label="Workspace screenshots">
+              <button id="tab-live" class="tab-btn active" role="tab" aria-selected="true" aria-controls="showcase-panel" tabindex="0" data-src="img/screen-telemetry.png" data-alt="Sherman St live screen feed, terminal, and governance telemetry" data-caption="Watch AI work on an off-screen Virtual Display while your main monitor stays free.">Live workspace</button>
+              <button id="tab-projects" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-src="img/screen-workspace.png" data-alt="Sherman St screen feed, terminal, and projects workspace" data-caption="Organize work into project folders with saved screenshots and traces.">Projects &amp; runs</button>
+              <button id="tab-terminal" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-src="img/screen-projects.png" data-alt="Sherman St projects, runs, and structured terminal" data-caption="Inspect every command, file edit, and step outcome from one timeline.">Structured terminal</button>
+              <button id="tab-security" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-src="img/screen-security.png" data-alt="Sherman St security monitor, approvals, activity log, and access control" data-caption="Approve sensitive actions locally and set independent rules per AI client and machine.">Security &amp; approvals</button>
+              <button id="tab-connections" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-src="img/screen-vm-connections.png" data-alt="Sherman St VM and Display Studio and AI connections settings" data-caption="Connect desktop clients, local HTTP models, VMs, and remote SSH hosts in one place.">Connections &amp; targets</button>
+            </div>
+            <figure class="showcase-frame" id="showcase-panel" role="tabpanel" aria-labelledby="tab-live">
+              <button class="showcase-stage" id="showcase-stage" type="button" aria-label="Open full-size screenshot">
+                <img id="showcase-img" src="img/screen-telemetry.png" alt="Sherman St live screen feed, terminal, and governance telemetry" />
+              </button>
+              <figcaption class="showcase-caption-bar">
+                <span id="showcase-caption">Watch AI work on an off-screen Virtual Display while your main monitor stays free.</span>
+                <span class="zoom-hint">Tap image to expand</span>
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+      </section>
+
+      <!-- Why Sherman St -->
+      <section id="why" class="content-section">
+        <div class="container">
+          <p class="section-label">Why Sherman St</p>
+          <h2>Hands-free AI work, on your terms</h2>
+          <p class="section-intro">
+            Desktop automation tools often share your active cursor and screen or request broad system access. Sherman St gives assistants a dedicated place to work and enforces explicit local boundaries around every tool call.
+          </p>
+          <div class="grid-2">
+            <article class="card">
+              <h3>Your screen and mouse stay free</h3>
+              <p>Run AI tasks in the background on your Mac or on a built-in Virtual Display. You keep working in your own windows while the assistant clicks, types, browses, and runs commands off-screen.</p>
+            </article>
+            <article class="card">
+              <h3>One connector for every AI assistant</h3>
+              <p>Modern AI apps talk to computers through MCP (Model Context Protocol), a shared standard for local tools. Sherman St runs that bridge for you—connect Claude, ChatGPT, Codex, Gemini, Cursor, VS Code, Windsurf, or local models in one click.</p>
+            </article>
+            <article class="card">
+              <h3>One app across four environments</h3>
+              <p>Point any AI client at your local Mac, an off-screen Virtual Display, an isolated macOS or ARM64 Linux VM, or a remote SSH machine running macOS, Linux, or Windows.</p>
+            </article>
+            <article class="card">
+              <h3>Independent rules per client and machine</h3>
+              <p>Give Claude read-only access to one folder on your Mac while ChatGPT operates an isolated VM or remote server. Every client and target pair has its own folders, app allowlist, browser rules, and approval limits.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Capabilities -->
+      <section id="capabilities" class="content-section">
+        <div class="container">
+          <p class="section-label">Capabilities</p>
+          <h2>62 governed tools, five clear lanes</h2>
+          <p class="section-intro">
+            Every tool is bounded by local policy. Permanent deletion (<code>file.permanent_delete</code>) stays disabled in v1.x. See the <a href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">User guide</a> for the full 62-tool reference.
+          </p>
+
+          <!-- Mobile Stacked Cards -->
+          <div class="mobile-cards">
+            <article class="card mobile-card">
+              <h3>Files &amp; binary I/O</h3>
+              <p>List, stat, search, grep, copy, rename, edit, and read or write text and binary files.</p>
+              <p class="mobile-meta"><strong>Guardrails:</strong> Blocks symlink and path escapes (<code>O_NOFOLLOW</code>), checks SHA-256 hashes on edits, skips <code>.env</code> files in grep, and prompts for classified secrets.</p>
+            </article>
+            <article class="card mobile-card">
+              <h3>Apps, screen &amp; input</h3>
+              <p>Open or quit apps, manage windows, capture screenshots, run Vision OCR, inspect Accessibility trees, and send clicks, drags, or keys.</p>
+              <p class="mobile-meta"><strong>Guardrails:</strong> Runs inside time-boxed sessions. Window hit-testing and target checks block synthetic input on Sherman St windows and known macOS security dialogs. Agent clipboard stays isolated from yours.</p>
+            </article>
+            <article class="card mobile-card">
+              <h3>Browser automation</h3>
+              <p>Navigate pages, read DOM elements, fill forms, click buttons, and run approved JavaScript.</p>
+              <p class="mobile-meta"><strong>Guardrails:</strong> Launches an isolated browser profile automatically or falls back to native Accessibility. Blocks non-web schemes and sensitive domains and redacts passwords.</p>
+            </article>
+            <article class="card mobile-card">
+              <h3>Terminal &amp; scripts</h3>
+              <p>Run shell commands, control interactive PTY sessions, and execute bounded AppleScript or read-only Windows Registry queries.</p>
+              <p class="mobile-meta"><strong>Guardrails:</strong> Scrubs environments, caps output, blocks destructive deletes, and prompts locally on mutating commands or scripts.</p>
+            </article>
+            <article class="card mobile-card">
+              <h3>Remote targets &amp; audits</h3>
+              <p>Switch targets, sync files with VMs or SSH hosts, open loopback SSH port forwards, and record MP4 sessions.</p>
+              <p class="mobile-meta"><strong>Guardrails:</strong> Port forwards bind strictly to <code>127.0.0.1</code> with approval and TTL expiration. Any run exports as an offline HTML and SHA-256 audit bundle.</p>
+            </article>
+          </div>
+
+          <!-- Desktop Table -->
+          <div class="desktop-table table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Area</th>
+                  <th>What AI can do</th>
+                  <th>Local guardrails</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Files &amp; binary I/O</strong></td>
+                  <td>List, stat, search, grep, copy, rename, edit, and read or write text and binary files.</td>
+                  <td>Blocks symlink and path escapes (<code>O_NOFOLLOW</code>), checks SHA-256 hashes on edits, skips <code>.env</code> files in grep, and prompts for classified secrets.</td>
+                </tr>
+                <tr>
+                  <td><strong>Apps, screen &amp; input</strong></td>
+                  <td>Open or quit apps, manage windows, capture screenshots, run Vision OCR, inspect Accessibility trees, and send clicks, drags, or keys.</td>
+                  <td>Runs inside time-boxed sessions. Window hit-testing and target checks block synthetic input on Sherman St windows and known macOS security dialogs. Agent clipboard stays isolated from yours.</td>
+                </tr>
+                <tr>
+                  <td><strong>Browser automation</strong></td>
+                  <td>Navigate pages, read DOM elements, fill forms, click buttons, and run approved JavaScript.</td>
+                  <td>Launches an isolated browser profile automatically or falls back to native Accessibility. Blocks non-web schemes and sensitive domains and redacts passwords.</td>
+                </tr>
+                <tr>
+                  <td><strong>Terminal &amp; scripts</strong></td>
+                  <td>Run shell commands, control interactive PTY sessions, and execute bounded AppleScript or read-only Windows Registry queries.</td>
+                  <td>Scrubs environments, caps output, blocks destructive deletes, and prompts locally on mutating commands or scripts.</td>
+                </tr>
+                <tr>
+                  <td><strong>Remote targets &amp; audits</strong></td>
+                  <td>Switch targets, sync files with VMs or SSH hosts, open loopback SSH port forwards, and record MP4 sessions.</td>
+                  <td>Port forwards bind strictly to <code>127.0.0.1</code> with approval and TTL expiration. Any run exports as an offline HTML and SHA-256 audit bundle.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Safety -->
+      <section id="security" class="content-section">
+        <div class="container">
+          <p class="section-label">Safety</p>
+          <h2>Policy first, approval when it matters</h2>
+          <p class="section-intro">
+            Built in Swift 6 with zero third-party runtime dependencies. Routine reads inside granted folders run directly against local policy, while sensitive actions pause for your local approval.
+          </p>
+          <div class="grid-2">
+            <article class="card">
+              <h3>Two-stage secret protection</h3>
+              <p>Classified files such as SSH private keys and credentials require a local folder grant plus a one-use approval tied to that exact file revision.</p>
+            </article>
+            <article class="card">
+              <h3>Zero-config isolated browser</h3>
+              <p>Browser tasks run in a separate Sherman St profile on your Virtual Display with no access to your personal cookies or saved passwords.</p>
+            </article>
+            <article class="card">
+              <h3>Instant takeover and kill-switch</h3>
+              <p>Pause automation at any time, cap actions with session budgets, or halt every active session immediately from the toolbar or your own configured shortcut.</p>
+            </article>
+            <article class="card">
+              <h3>Offline audit bundles</h3>
+              <p>Export any run as a self-contained folder with an HTML timeline, redacted trace, screenshots, and SHA-256 hashes for every file.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Architecture & Research -->
+      <section id="architecture" class="content-section">
+        <div class="container">
+          <p class="section-label">Architecture &amp; research</p>
+          <h2>How the local control plane works</h2>
+          <p class="section-intro">
+            Sherman St separates transport ingress, policy evaluation, one-use approval commitment, and execution into distinct local layers. Asynchronous UI actors cannot race past kernel boundaries.
+          </p>
+
+          <!-- Mobile Vertical Flow -->
+          <div class="mobile-arch" aria-label="System architecture flow">
+            <div class="arch-step">
+              <p class="arch-step-label">1. AI clients</p>
+              <p class="arch-step-body">Claude, Codex, Gemini, Cursor, VS Code, Ollama, ChatGPT Web</p>
+            </div>
+            <div class="arch-arrow" aria-hidden="true">&darr;</div>
+            <div class="arch-step arch-step-cyan">
+              <p class="arch-step-label arch-label-cyan">2. Verified MCP ingress</p>
+              <ul class="arch-step-list">
+                <li>Stdio (<code>0600</code> Unix socket, kernel UID check)</li>
+                <li>Loopback HTTP (<code>127.0.0.1</code> + 256-bit token)</li>
+                <li>Pinned tunnel binary (SHA-256 + one-shot FIFO)</li>
+              </ul>
+            </div>
+            <div class="arch-arrow" aria-hidden="true">&darr;</div>
+            <div class="arch-step arch-step-emerald">
+              <p class="arch-step-label arch-label-emerald">3. Single local authority</p>
+              <p class="arch-step-title"><code>CanonicalCommitAuthority</code></p>
+              <ul class="arch-step-list">
+                <li>Per-<code>(Connection &times; Target)</code> firewall</li>
+                <li>Policy evaluation &amp; one-use approval ledger</li>
+                <li><code>O_NOFOLLOW</code> descriptors &amp; replay guard</li>
+                <li>Redacted trace &amp; SHA-256 audit bundle</li>
+              </ul>
+            </div>
+            <div class="arch-arrow" aria-hidden="true">&darr;</div>
+            <div class="arch-step">
+              <p class="arch-step-label">4. Execution targets</p>
+              <p class="arch-step-body">Local Mac (background) &middot; Virtual Display &middot; Agent VMs (<code>AF_VSOCK</code>) &middot; Remote SSH (macOS, Linux, Windows)</p>
+            </div>
+          </div>
+
+          <!-- Desktop Horizontal SVG -->
+          <div class="arch-diagram" role="img" aria-label="System architecture diagram showing AI clients connecting over three verified MCP transports into CanonicalCommitAuthority and the per-(Connection x Target) firewall, dispatching to Local Mac, Virtual Display, Agent VMs, or Remote SSH hosts.">
+            <svg viewBox="0 0 980 286" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399" />
+                </marker>
+              </defs>
+              <rect x="12" y="24" width="176" height="238" rx="12" fill="#0f1722" stroke="#273c56" stroke-width="1.2"/>
+              <text x="100" y="50" text-anchor="middle" fill="#93a6bd" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">AI CLIENTS</text>
+              <rect x="26" y="66" width="148" height="36" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
+              <text x="100" y="88" text-anchor="middle" fill="#e6eef8" font-size="12" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Claude / Codex / Gemini</text>
+              <rect x="26" y="114" width="148" height="36" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
+              <text x="100" y="136" text-anchor="middle" fill="#e6eef8" font-size="12" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Cursor / VS Code / CLI</text>
+              <rect x="26" y="162" width="148" height="36" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
+              <text x="100" y="184" text-anchor="middle" fill="#e6eef8" font-size="12" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Ollama / Local HTTP</text>
+              <rect x="26" y="210" width="148" height="36" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
+              <text x="100" y="232" text-anchor="middle" fill="#e6eef8" font-size="12" font-family="-apple-system, BlinkMacSystemFont, sans-serif">ChatGPT Web Tunnel</text>
+
+              <line x1="188" y1="143" x2="218" y2="143" stroke="#34d399" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+              <rect x="224" y="42" width="174" height="202" rx="12" fill="#0f1722" stroke="#22d3ee" stroke-opacity="0.45" stroke-width="1.2"/>
+              <text x="311" y="68" text-anchor="middle" fill="#22d3ee" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">VERIFIED MCP INGRESS</text>
+              <rect x="238" y="84" width="146" height="40" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
+              <text x="311" y="101" text-anchor="middle" fill="#e6eef8" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Stdio (0600 Unix Socket)</text>
+              <text x="311" y="116" text-anchor="middle" fill="#93a6bd" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">kernel UID check</text>
+              <rect x="238" y="134" width="146" height="40" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
+              <text x="311" y="151" text-anchor="middle" fill="#e6eef8" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Loopback HTTP</text>
+              <text x="311" y="166" text-anchor="middle" fill="#93a6bd" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">127.0.0.1 + 256-bit token</text>
+              <rect x="238" y="184" width="146" height="44" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
+              <text x="311" y="201" text-anchor="middle" fill="#e6eef8" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Pinned Tunnel Binary</text>
+              <text x="311" y="216" text-anchor="middle" fill="#93a6bd" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">SHA-256 + one-shot FIFO</text>
+
+              <line x1="398" y1="143" x2="428" y2="143" stroke="#34d399" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+              <rect x="434" y="16" width="280" height="254" rx="14" fill="#0d1b1b" stroke="#10b981" stroke-width="1.6"/>
+              <text x="574" y="42" text-anchor="middle" fill="#34d399" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">SINGLE LOCAL AUTHORITY</text>
+              <text x="574" y="60" text-anchor="middle" fill="#e6eef8" font-size="13" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, sans-serif">CanonicalCommitAuthority</text>
+              <rect x="450" y="74" width="248" height="36" rx="8" fill="#0f1722" stroke="#1b2a3c"/>
+              <text x="574" y="96" text-anchor="middle" fill="#e6eef8" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Per-(Connection &times; Target) Firewall</text>
+              <rect x="450" y="118" width="248" height="36" rx="8" fill="#0f1722" stroke="#1b2a3c"/>
+              <text x="574" y="140" text-anchor="middle" fill="#e6eef8" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Policy Eval &amp; One-Use Approval Ledger</text>
+              <rect x="450" y="162" width="248" height="36" rx="8" fill="#0f1722" stroke="#1b2a3c"/>
+              <text x="574" y="184" text-anchor="middle" fill="#e6eef8" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif">O_NOFOLLOW Descriptors &amp; Replay Guard</text>
+              <rect x="450" y="206" width="248" height="44" rx="8" fill="#0f1722" stroke="#22d3ee" stroke-opacity="0.4"/>
+              <text x="574" y="225" text-anchor="middle" fill="#e6eef8" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Redacted Trace &amp; Audit Bundle</text>
+              <text x="574" y="240" text-anchor="middle" fill="#93a6bd" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">HTML timeline + SHA-256 manifest</text>
+
+              <line x1="714" y1="143" x2="744" y2="143" stroke="#34d399" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+              <rect x="750" y="24" width="218" height="238" rx="12" fill="#0f1722" stroke="#273c56" stroke-width="1.2"/>
+              <text x="859" y="50" text-anchor="middle" fill="#93a6bd" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">EXECUTION TARGETS</text>
+              <rect x="764" y="66" width="190" height="36" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
+              <text x="859" y="88" text-anchor="middle" fill="#e6eef8" font-size="12" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Local Mac (Background)</text>
+              <rect x="764" y="114" width="190" height="36" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
+              <text x="859" y="136" text-anchor="middle" fill="#e6eef8" font-size="12" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Off-Screen Virtual Display</text>
+              <rect x="764" y="162" width="190" height="36" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
+              <text x="859" y="184" text-anchor="middle" fill="#e6eef8" font-size="12" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Agent VMs (AF_VSOCK)</text>
+              <rect x="764" y="210" width="190" height="36" rx="8" fill="#131e2c" stroke="#1b2a3c"/>
+              <text x="859" y="232" text-anchor="middle" fill="#e6eef8" font-size="12" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Remote SSH (macOS/Linux/Win)</text>
+            </svg>
+          </div>
+
+          <div class="grid-2 arch-cards">
+            <article class="card">
+              <h3>The (Connection &times; Target) boundary</h3>
+              <p>Each AI client paired with each target machine gets its own <code>ScopedConnectionTargetProfile</code>. Folder grants, app allowlists, browser domain rules, and terminal permissions never leak from a sandboxed VM or remote host onto your primary Mac.</p>
+            </article>
+            <article class="card">
+              <h3>Policy evaluation, approvals, and audit logs</h3>
+              <p><code>CanonicalCommitAuthority</code> serializes replay checks, policy evaluation, one-use approval consumption, and action staging in one lockstep decision point. Routine reads inside granted folders run directly; mutating commands, classified secrets, host clipboard access, and port forwards require local approval. Every step writes to a redacted trace.</p>
+            </article>
+            <article class="card">
+              <h3>Filesystem and kernel design decisions</h3>
+              <p>Paths resolve component by component from an open directory descriptor via <code>openat(..., O_NOFOLLOW)</code>, and writes use atomic temporary files with <code>renameat</code>. Permanent deletion (<code>file.permanent_delete</code>) stays disabled because public macOS APFS APIs lack an atomic expected-identity unlink primitive and report <code>st_gen == 0</code>.</p>
+            </article>
+            <article class="card">
+              <h3>Anti-self-approval mechanism and limits</h3>
+              <p>Before dispatching synthetic GUI input, Sherman St inspects window layers and targets via <code>CGWindowList</code> and Accessibility metadata to block interaction with Sherman St windows and known macOS security or TCC dialogs. This defense works within macOS Window Server and Accessibility boundaries. For full OS isolation, run tasks inside an Agent VM.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Testing & Verification -->
+      <section id="verification" class="content-section">
+        <div class="container">
+          <p class="section-label">Testing &amp; verification</p>
+          <h2>Automated suites and scope of evidence</h2>
+          <p class="section-intro">
+            Sherman St compiles under Swift 6 strict concurrency with <code>-warnings-as-errors</code> and ships with executable invariant suites in the repository so anyone can re-run the checks locally.
+          </p>
+
+          <!-- Mobile Stacked Verification Cards -->
+          <div class="mobile-cards">
+            <article class="card mobile-card">
+              <div class="mobile-card-head">
+                <h3>29 core invariant suites</h3>
+                <span class="pill">Unit &amp; concurrency</span>
+              </div>
+              <p><code>Tests/ShermanStCoreChecks</code> (<code>scripts/verify-core.sh</code>): commit-authority linearizability, replay protection, <code>O_NOFOLLOW</code> containment, profile isolation, browser domain firewall, and audit bundle hashing.</p>
+            </article>
+            <article class="card mobile-card">
+              <div class="mobile-card-head">
+                <h3>163 Agent VM &amp; PiP invariants</h3>
+                <span class="pill">App integration</span>
+              </div>
+              <p>Target routing, fail-closed VM/SSH isolation, SSH endpoint parsing, display state invariants, and strict-default posture resets.</p>
+            </article>
+            <article class="card mobile-card">
+              <div class="mobile-card-head">
+                <h3>108 local MCP E2E + 62-tool stdio</h3>
+                <span class="pill">End-to-end protocol</span>
+              </div>
+              <p><code>scripts/verify-mcp-stdio.sh</code> and local MCP E2E harness: JSON-RPC admission, 62-tool catalog (without <code>file.permanent_delete</code>), window filtering, Virtual Display coordinate normalization, and approval bindings.</p>
+            </article>
+            <article class="card mobile-card">
+              <div class="mobile-card-head">
+                <h3>31 GUI + 21 app/terminal + 19 Linux</h3>
+                <span class="pill">Policy &amp; guest</span>
+              </div>
+              <p>Anti-self-approval rules, app allowlists, terminal command classification, and the Python Linux guest agent self-test suite.</p>
+            </article>
+          </div>
+
+          <!-- Desktop Verification Table -->
+          <div class="desktop-table table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Suite</th>
+                  <th>Type</th>
+                  <th>What it covers</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>29 core invariant suites</strong></td>
+                  <td>Automated unit &amp; concurrency checks</td>
+                  <td><code>Tests/ShermanStCoreChecks</code> (<code>scripts/verify-core.sh</code>): commit-authority linearizability, replay protection, <code>O_NOFOLLOW</code> containment, profile isolation, browser domain firewall, and audit bundle hashing.</td>
+                </tr>
+                <tr>
+                  <td><strong>163 Agent VM &amp; PiP invariants</strong></td>
+                  <td>Automated app integration checks</td>
+                  <td>Target routing, fail-closed VM/SSH isolation, SSH endpoint parsing, display state invariants, and strict-default posture resets.</td>
+                </tr>
+                <tr>
+                  <td><strong>108 local MCP E2E checks + 62-tool stdio check</strong></td>
+                  <td>End-to-end protocol checks</td>
+                  <td><code>scripts/verify-mcp-stdio.sh</code> and local MCP E2E harness: JSON-RPC admission, 62-tool catalog (without <code>file.permanent_delete</code>), window filtering, Virtual Display coordinate normalization, and approval bindings.</td>
+                </tr>
+                <tr>
+                  <td><strong>31 GUI + 21 app/terminal + 19 Linux guest checks</strong></td>
+                  <td>Focused policy &amp; guest self-tests</td>
+                  <td>Anti-self-approval rules, app allowlists, terminal command classification, and the Python Linux guest agent self-test suite.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p class="scope-note">
+            <strong>Scope and limits:</strong> These numbers report automated unit, invariant, and end-to-end integration checks alongside manual live-client regression runs (ChatGPT Web and Claude Desktop). They verify implementation invariants and catch regressions across releases. They are not a formal mathematical proof or an independent third-party security audit. Inspect the test code directly in <a href="https://github.com/faridparsa/shermanSt/tree/main/Tests/ShermanStCoreChecks">Tests/ShermanStCoreChecks</a> and <a href="https://github.com/faridparsa/shermanSt/tree/main/scripts">scripts/</a>.
+          </p>
+        </div>
+      </section>
+
+      <!-- Install -->
+      <section id="install" class="content-section">
+        <div class="container">
+          <p class="section-label">Install</p>
+          <h2>Get started on Apple Silicon</h2>
+          <p class="section-intro">
+            Requires macOS 14.0 or later on Apple Silicon. Download the latest disk image or build directly from source with Swift 6.
+          </p>
+          <div class="grid-2">
+            <div class="card install-box">
+              <h3>Download release disk image</h3>
+              <p>Open the downloaded <code>.dmg</code>, drag <code>Sherman St.app</code> to <code>Applications</code>, and verify the checksum:</p>
+              <div class="code-row">
+                <pre id="cmd-sha">shasum -a 256 ShermanSt-*-arm64.dmg</pre>
+                <button class="copy-btn" type="button" data-copy="cmd-sha">Copy</button>
+              </div>
+              <p class="muted-note">First launch uses macOS Privacy &amp; Security &rarr; Open Anyway for unsigned open-source builds.</p>
+            </div>
+            <div class="card install-box">
+              <h3>Build from source</h3>
+              <p>Clone the repository and package the app bundle with the Swift 6 toolchain:</p>
+              <div class="code-row">
+                <pre id="cmd-build">git clone https://github.com/faridparsa/shermanSt.git
 cd shermanSt
 bash scripts/build-app.sh release</pre>
-              <button class="copy-btn" type="button" data-copy="cmd-build">Copy</button>
+                <button class="copy-btn" type="button" data-copy="cmd-build">Copy</button>
+              </div>
             </div>
           </div>
+          <div class="install-actions">
+            <a class="btn btn-primary" href="https://github.com/faridparsa/shermanSt/releases/latest">Download</a>
+            <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/releases">All releases</a>
+            <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">User guide</a>
+            <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt">GitHub repository</a>
+          </div>
         </div>
-        <div class="hero-actions" style="margin-top: 24px;">
-          <a class="btn btn-primary" href="https://github.com/faridparsa/shermanSt/releases/latest">Download</a>
-          <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/releases">All releases</a>
-          <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">User guide</a>
-          <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt">GitHub repository</a>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <span>Sherman St &middot; Apache License 2.0 &middot; Farid Parsa</span>
+        <div class="footer-links">
+          <a href="https://github.com/faridparsa/shermanSt">GitHub</a>
+          <a href="https://github.com/faridparsa/shermanSt/releases">All releases</a>
+          <a href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">User guide</a>
         </div>
       </div>
-    </section>
-  </main>
-
-  <footer class="site-footer">
-    <div class="container footer-inner">
-      <span>Sherman St &middot; Apache License 2.0 &middot; Farid Parsa</span>
-      <div class="footer-links">
-        <a href="https://github.com/faridparsa/shermanSt">GitHub</a>
-        <a href="https://github.com/faridparsa/shermanSt/releases">All releases</a>
-        <a href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">User guide</a>
-      </div>
-    </div>
-  </footer>
-
-  <div class="lightbox" id="lightbox" aria-hidden="true" role="dialog" aria-label="Full-size screenshot">
-    <button class="lightbox-close" id="lightbox-close" type="button" aria-label="Close">&times;</button>
-    <img id="lightbox-img" src="" alt="" />
-    <p class="lightbox-caption" id="lightbox-caption"></p>
+    </footer>
   </div>
+
+  <!-- Mobile Slide-Out Navigation Drawer -->
+  <label for="mobile-nav-drawer" class="drawer-backdrop" aria-label="Close navigation menu"></label>
+  <aside class="mobile-drawer" aria-label="Mobile navigation">
+    <div class="drawer-top">
+      <div class="brand">
+        <img src="img/app-icon.png" alt="Sherman St app icon" />
+        <span>Sherman St</span>
+      </div>
+      <label for="mobile-nav-drawer" class="drawer-close" aria-label="Close menu">&times;</label>
+    </div>
+    <nav class="drawer-nav">
+      <a class="drawer-link" href="#why">Why Sherman St</a>
+      <a class="drawer-link" href="#capabilities">Capabilities</a>
+      <a class="drawer-link" href="#security">Safety</a>
+      <a class="drawer-link" href="#architecture">Architecture</a>
+      <a class="drawer-link" href="#verification">Verification</a>
+      <a class="drawer-link" href="#install">Install</a>
+      <a class="drawer-link" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">User guide</a>
+      <a class="drawer-link" href="https://github.com/faridparsa/shermanSt">GitHub</a>
+    </nav>
+    <div class="drawer-foot">
+      <a class="btn btn-primary btn-block" href="https://github.com/faridparsa/shermanSt/releases/latest">Download</a>
+      <p class="hero-subnote drawer-subnote">Free &amp; Open Source</p>
+    </div>
+  </aside>
+
+  <!-- Native Dialog Lightbox -->
+  <dialog id="lightbox" class="lightbox-dialog" aria-label="Full-size screenshot">
+    <div class="lightbox-card">
+      <div class="lightbox-header">
+        <p id="lightbox-caption" class="lightbox-caption"></p>
+        <form method="dialog">
+          <button id="lightbox-close" class="lightbox-close" aria-label="Close">Close</button>
+        </form>
+      </div>
+      <img id="lightbox-img" src="" alt="" />
+    </div>
+  </dialog>
 
   <script src="script.js"></script>
 </body>

@@ -69,6 +69,13 @@
         shockwaves.push({ x: e.clientX, y: e.clientY, t: nowSec() });
         if (shockwaves.length > 6) shockwaves.shift();
       }, { passive: true });
+
+      window.addEventListener("touchstart", (e) => {
+        if (!e.touches || !e.touches.length) return;
+        const touch = e.touches[0];
+        shockwaves.push({ x: touch.clientX, y: touch.clientY, t: nowSec() });
+        if (shockwaves.length > 6) shockwaves.shift();
+      }, { passive: true });
     }
 
     function drawFrame(tSec) {
@@ -99,18 +106,15 @@
           const cx = startX + col * spacing;
           const nx = cx / 160.0;
 
-          // 1. Subtle ambient 3-wave interference
           const waveA = Math.sin(nx * 1.45 + phaseTime * 0.85);
           const waveB = Math.cos(ny * 1.35 - phaseTime * 0.65);
           const waveC = Math.sin((nx + ny) * 0.95 + phaseTime * 0.45);
           const waveNorm = ((waveA + waveB + waveC) / 3.0 + 1.0) * 0.5;
 
-          // Pale resting grid (0.06 .. 0.16)
           let alpha = 0.06 + waveNorm * 0.10;
           let hoverMix = 0.0;
           let shockBoost = 0.0;
 
-          // 2. Hover radial glow (more visible)
           if (pointer) {
             const dx = cx - pointer.x;
             const dy = cy - pointer.y;
@@ -123,7 +127,6 @@
             }
           }
 
-          // 3. Fading pointer trail
           for (let i = 0; i < trailSamples.length; i++) {
             const s = trailSamples[i];
             const age = tSec - s.t;
@@ -140,7 +143,6 @@
             }
           }
 
-          // 4. Emphasized expanding click shockwave (size + vibrant emerald-cyan color)
           for (let i = 0; i < shockwaves.length; i++) {
             const w = shockwaves[i];
             const age = tSec - w.t;
@@ -182,7 +184,6 @@
         }
       }
 
-      // Subtle expanding ring outline on click shockwave crest
       for (let i = 0; i < shockwaves.length; i++) {
         const w = shockwaves[i];
         const age = tSec - w.t;
@@ -231,7 +232,17 @@
     }
   })();
 
-  // 2. Screenshot tabs (with ARIA keyboard navigation), lightbox, and copy buttons
+  // 2. Close mobile drawer when a nav link is tapped
+  const drawerCheckbox = document.getElementById("mobile-nav-drawer");
+  if (drawerCheckbox) {
+    document.querySelectorAll(".drawer-link").forEach((link) => {
+      link.addEventListener("click", () => {
+        drawerCheckbox.checked = false;
+      });
+    });
+  }
+
+  // 3. Screenshot tabs (with ARIA keyboard navigation) and daisyUI dialog lightbox
   const tabs = Array.from(document.querySelectorAll(".tab-btn"));
   const showcasePanel = document.getElementById("showcase-panel");
   const stageImg = document.getElementById("showcase-img");
@@ -240,7 +251,6 @@
   const lightbox = document.getElementById("lightbox");
   const lightboxImg = document.getElementById("lightbox-img");
   const lightboxCaption = document.getElementById("lightbox-caption");
-  const lightboxClose = document.getElementById("lightbox-close");
 
   function selectTab(btn, moveFocus) {
     tabs.forEach((t) => {
@@ -280,39 +290,21 @@
     });
   });
 
-  if (stage) {
+  if (stage && lightbox && typeof lightbox.showModal === "function") {
     stage.addEventListener("click", () => {
       lightboxImg.src = stageImg.src;
       lightboxImg.alt = stageImg.alt;
       lightboxCaption.textContent = captionEl.textContent;
-      lightbox.classList.add("open");
-      lightbox.setAttribute("aria-hidden", "false");
+      lightbox.showModal();
     });
-  }
-
-  function closeLightbox() {
-    lightbox.classList.remove("open");
-    lightbox.setAttribute("aria-hidden", "true");
-  }
-
-  if (lightboxClose) {
-    lightboxClose.addEventListener("click", closeLightbox);
-  }
-
-  if (lightbox) {
     lightbox.addEventListener("click", (event) => {
       if (event.target === lightbox) {
-        closeLightbox();
+        lightbox.close();
       }
     });
   }
 
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && lightbox.classList.contains("open")) {
-      closeLightbox();
-    }
-  });
-
+  // 4. Copy buttons
   document.querySelectorAll(".copy-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const target = document.getElementById(btn.dataset.copy);
