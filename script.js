@@ -7,15 +7,20 @@
     if (!ctx) return;
 
     const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const spacing = 26;
-    const brushRadius = 155;
+    const spacing = 18;
+    const brushRadius = 180;
     const brushRadiusSq = brushRadius * brushRadius;
-    const trailRadius = brushRadius * 0.82;
+    const trailRadius = brushRadius * 0.85;
     const trailRadiusSq = trailRadius * trailRadius;
-    const trailDecay = 0.85;
-    const shockSpeed = 340;
-    const bandWidth = 72;
-    const waveSpeed = 0.75;
+    const trailDecay = 0.95;
+    const shockSpeed = 420;
+    const bandWidth = 96;
+    const shockDuration = 2.4;
+    const waveSpeed = 0.78;
+
+    const baseFont = '14px "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+    const shockFontMid = '700 18px "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+    const shockFontPeak = '700 22px "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
 
     let width = 0;
     let height = 0;
@@ -49,10 +54,10 @@
       window.addEventListener("mousemove", (e) => {
         pointer = { x: e.clientX, y: e.clientY };
         const t = nowSec();
-        if (t - lastTrailTime > 0.032) {
+        if (t - lastTrailTime > 0.028) {
           lastTrailTime = t;
           trailSamples.push({ x: e.clientX, y: e.clientY, t });
-          if (trailSamples.length > 26) trailSamples.shift();
+          if (trailSamples.length > 28) trailSamples.shift();
         }
       }, { passive: true });
 
@@ -62,21 +67,19 @@
 
       window.addEventListener("mousedown", (e) => {
         shockwaves.push({ x: e.clientX, y: e.clientY, t: nowSec() });
-        if (shockwaves.length > 5) shockwaves.shift();
+        if (shockwaves.length > 6) shockwaves.shift();
       }, { passive: true });
     }
 
     function drawFrame(tSec) {
       ctx.clearRect(0, 0, width, height);
-      ctx.font = '14px "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
 
-      // Prune expired trail samples and shockwaves
       while (trailSamples.length && tSec - trailSamples[0].t > trailDecay) {
         trailSamples.shift();
       }
-      while (shockwaves.length && tSec - shockwaves[0].t > 2.2) {
+      while (shockwaves.length && tSec - shockwaves[0].t > shockDuration) {
         shockwaves.shift();
       }
 
@@ -85,6 +88,8 @@
       const startX = spacing * 0.5;
       const startY = spacing * 0.5;
       const phaseTime = tSec * waveSpeed;
+
+      let currentFont = "";
 
       for (let row = 0; row < rows; row++) {
         const cy = startY + row * spacing;
@@ -100,20 +105,21 @@
           const waveC = Math.sin((nx + ny) * 0.95 + phaseTime * 0.45);
           const waveNorm = ((waveA + waveB + waveC) / 3.0 + 1.0) * 0.5;
 
-          // Keep resting opacity very pale (0.045 .. 0.135)
-          let alpha = 0.045 + waveNorm * 0.09;
-          let accentMix = 0.0;
+          // Pale resting grid (0.06 .. 0.16)
+          let alpha = 0.06 + waveNorm * 0.10;
+          let hoverMix = 0.0;
+          let shockBoost = 0.0;
 
-          // 2. Hover radial glow
+          // 2. Hover radial glow (more visible)
           if (pointer) {
             const dx = cx - pointer.x;
             const dy = cy - pointer.y;
             const distSq = dx * dx + dy * dy;
             if (distSq < brushRadiusSq) {
               const falloff = 1.0 - Math.sqrt(distSq) / brushRadius;
-              const boost = falloff * falloff * 0.22;
-              alpha += boost;
-              accentMix = Math.max(accentMix, falloff * falloff * 0.85);
+              const quad = falloff * falloff;
+              alpha += quad * 0.38;
+              hoverMix = Math.max(hoverMix, quad);
             }
           }
 
@@ -128,17 +134,17 @@
             if (distSq < trailRadiusSq) {
               const ageFactor = 1.0 - age / trailDecay;
               const radial = 1.0 - Math.sqrt(distSq) / trailRadius;
-              const boost = radial * radial * ageFactor * 0.16;
+              const boost = radial * radial * ageFactor * 0.26;
               alpha += boost;
-              accentMix = Math.max(accentMix, boost * 2.4);
+              hoverMix = Math.max(hoverMix, boost * 2.5);
             }
           }
 
-          // 4. Expanding click shockwave ring
+          // 4. Emphasized expanding click shockwave (size + vibrant emerald-cyan color)
           for (let i = 0; i < shockwaves.length; i++) {
             const w = shockwaves[i];
             const age = tSec - w.t;
-            if (age < 0 || age > 2.2) continue;
+            if (age < 0 || age > shockDuration) continue;
             const dx = cx - w.x;
             const dy = cy - w.y;
             const dist = Math.sqrt(dx * dx + dy * dy);
@@ -146,21 +152,48 @@
             const delta = Math.abs(dist - frontRadius);
             if (delta < bandWidth) {
               const ringFalloff = 1.0 - delta / bandWidth;
-              const ageDecay = Math.max(0.0, 1.0 - age / 2.2);
-              const boost = ringFalloff * ringFalloff * ageDecay * 0.28;
+              const ageDecay = Math.max(0.0, 1.0 - age / shockDuration);
+              const boost = ringFalloff * ringFalloff * ageDecay * 0.62;
               alpha += boost;
-              accentMix = Math.max(accentMix, ringFalloff * ageDecay);
+              shockBoost = Math.max(shockBoost, ringFalloff * ageDecay);
             }
           }
 
-          const clampedAlpha = Math.min(0.40, alpha);
-          if (accentMix > 0.28) {
+          let targetFont = baseFont;
+          if (shockBoost > 0.42) {
+            targetFont = shockFontPeak;
+          } else if (shockBoost > 0.16) {
+            targetFont = shockFontMid;
+          }
+          if (targetFont !== currentFont) {
+            ctx.font = targetFont;
+            currentFont = targetFont;
+          }
+
+          const clampedAlpha = Math.min(shockBoost > 0.12 ? 0.88 : 0.58, alpha);
+          if (shockBoost > 0.16) {
+            ctx.fillStyle = "rgba(52, 211, 153, " + clampedAlpha.toFixed(3) + ")";
+          } else if (hoverMix > 0.18) {
             ctx.fillStyle = "rgba(34, 211, 238, " + clampedAlpha.toFixed(3) + ")";
           } else {
             ctx.fillStyle = "rgba(147, 166, 189, " + clampedAlpha.toFixed(3) + ")";
           }
           ctx.fillText(".", cx, cy);
         }
+      }
+
+      // Subtle expanding ring outline on click shockwave crest
+      for (let i = 0; i < shockwaves.length; i++) {
+        const w = shockwaves[i];
+        const age = tSec - w.t;
+        if (age < 0 || age > shockDuration) continue;
+        const radius = age * shockSpeed;
+        const fade = Math.max(0.0, 1.0 - age / shockDuration);
+        ctx.beginPath();
+        ctx.arc(w.x, w.y, radius, 0, Math.PI * 2);
+        ctx.strokeStyle = "rgba(52, 211, 153, " + (fade * fade * 0.24).toFixed(3) + ")";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
       }
     }
 
