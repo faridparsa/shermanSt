@@ -222,7 +222,7 @@ struct StartupReadinessView: View {
                         .padding(24)
                 }
                 .frame(minWidth: 640, idealWidth: 680, minHeight: 480)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
                 .tint(themeStore.accentColor)
                 .onAppear {
                     readinessModel.startAutoRefresh(
@@ -435,7 +435,7 @@ struct StartupReadinessView: View {
             }
         }
         .padding(12)
-        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .background(.ultraThinMaterial.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)

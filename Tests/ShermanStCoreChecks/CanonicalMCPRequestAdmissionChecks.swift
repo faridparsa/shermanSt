@@ -175,7 +175,24 @@ func runCanonicalMCPRequestAdmissionChecks() -> Int {
     }
     check(CanonicalMCPRequestAdmission.validate(toolCall(name: "screen.capture", arguments: ["save_path": "/tmp/escape.png"])) == .failure(.invalidArguments), "screen.capture rejects absolute save_path")
     check(CanonicalMCPRequestAdmission.validate(toolCall(name: "screen.capture", arguments: ["save_path": "../escape.png"])) == .failure(.invalidArguments), "screen.capture rejects traversal save_path")
-    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "screen.capture", arguments: ["max_width": 4000])) == .failure(.invalidArguments), "screen.capture rejects max_width above 1920")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "screen.capture", arguments: ["max_width": 4000])) == .failure(.invalidArguments), "screen.capture rejects max_width above 3840")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "screen.capture", arguments: ["max_width": 319])) == .failure(.invalidArguments), "screen.capture rejects max_width below 320")
+    check(CanonicalMCPRequestAdmission.validate(toolCall(name: "screen.capture", arguments: ["resolution": "ultra_8k"])) == .failure(.invalidArguments), "screen.capture rejects invalid resolution preset")
+    if case let .success(lowCap) = CanonicalMCPRequestAdmission.validate(toolCall(name: "screen.capture", arguments: ["resolution": "low"])) {
+        check(lowCap.payload == .screenCapture(displayID: nil, maxWidth: 640, format: "jpeg", label: nil, savePath: nil), "screen.capture resolution='low' resolves to 640px")
+    } else {
+        check(false, "screen.capture resolution='low' validates")
+    }
+    if case let .success(nativeCap) = CanonicalMCPRequestAdmission.validate(toolCall(name: "screen.capture", arguments: ["resolution": "native"])) {
+        check(nativeCap.payload == .screenCapture(displayID: nil, maxWidth: 3840, format: "jpeg", label: nil, savePath: nil), "screen.capture resolution='native' resolves to 3840px")
+    } else {
+        check(false, "screen.capture resolution='native' validates")
+    }
+    if case let .success(overrideCap) = CanonicalMCPRequestAdmission.validate(toolCall(name: "screen.capture", arguments: ["resolution": "low", "max_width": 1600])) {
+        check(overrideCap.payload == .screenCapture(displayID: nil, maxWidth: 1600, format: "jpeg", label: nil, savePath: nil), "explicit max_width overrides resolution preset")
+    } else {
+        check(false, "explicit max_width with resolution preset validates")
+    }
     check(CanonicalMCPRequestAdmission.validate(toolCall(name: "screen.capture", arguments: ["format": "bmp"])) == .failure(.invalidArguments), "screen.capture rejects unsupported image format")
 
     // Run lifecycle tools

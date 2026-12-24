@@ -120,8 +120,8 @@ struct MinimalSetupGuideView: View {
             }
             .padding(22)
         }
-        .frame(minWidth: 690, idealWidth: 740, minHeight: 580, maxHeight: 680)
-        .preferredColorScheme(.dark)
+        .frame(minWidth: 680, idealWidth: 740, maxWidth: .infinity, minHeight: 540, maxHeight: .infinity)
+        .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
         .tint(themeStore.accentColor)
         .onAppear {
             model.selectedMode = policyStore.executionTargetMode
@@ -243,7 +243,7 @@ struct MinimalSetupGuideView: View {
                     .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .padding(8)
-                .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
         }
     }
@@ -270,7 +270,7 @@ struct MinimalSetupGuideView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .frame(maxWidth: .infinity)
-        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(color.opacity(0.30), lineWidth: 1))
     }
 
@@ -323,7 +323,7 @@ struct MinimalSetupGuideView: View {
                     }
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
-                    .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
 
                 HStack(spacing: 8) {
@@ -381,7 +381,7 @@ struct MinimalSetupGuideView: View {
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(selected ? option.modeAccentColor.opacity(0.55) : Color.white.opacity(0.08), lineWidth: 1)
+                                .strokeBorder(selected ? option.modeAccentColor.opacity(0.55) : ObsidianPalette.hairline, lineWidth: 1)
                         )
                     }
                     .buttonStyle(.plain)
@@ -510,7 +510,7 @@ struct MinimalSetupGuideView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .strokeBorder(tint.opacity(0.28), lineWidth: 1)

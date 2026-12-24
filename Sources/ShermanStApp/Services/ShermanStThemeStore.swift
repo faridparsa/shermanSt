@@ -1,5 +1,38 @@
+import AppKit
 import ShermanStCore
 import SwiftUI
+
+enum AppAppearanceMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case system
+    case dark
+    case light
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .system: return "System"
+        case .dark: return "Dark"
+        case .light: return "Light"
+        }
+    }
+
+    var preferredColorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .dark: return .dark
+        case .light: return .light
+        }
+    }
+
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .dark: return NSAppearance(named: .darkAqua)
+        case .light: return NSAppearance(named: .aqua)
+        }
+    }
+}
 
 enum AppThemePreset: String, CaseIterable, Identifiable, Codable, Sendable {
     case obsidianSpatial = "obsidian_spatial"
@@ -119,13 +152,105 @@ enum ThemeCornerStyle: String, CaseIterable, Identifiable, Codable, Sendable {
 }
 
 enum ObsidianPalette {
-    static let canvas = Color(red: 0.035, green: 0.051, blue: 0.071)       // #090D12
-    static let terminalBg = Color(red: 0.024, green: 0.035, blue: 0.055)   // #06090E
-    static let cyan = Color(red: 0.220, green: 0.741, blue: 0.973)         // #38BDF8
-    static let amber = Color(red: 0.961, green: 0.620, blue: 0.043)        // #F59E0B
-    static let teal = Color(red: 0.078, green: 0.722, blue: 0.651)         // #14B8A6
-    static let emerald = Color(red: 0.063, green: 0.725, blue: 0.506)      // #10B981
-    static let crimson = Color(red: 0.937, green: 0.267, blue: 0.267)      // #EF4444
+    static func adaptive(name: String, dark: NSColor, light: NSColor) -> Color {
+        Color(nsColor: NSColor(name: NSColor.Name("ShermanSt.\(name)")) { appearance in
+            let match = appearance.bestMatch(from: [.aqua, .darkAqua])
+            return match == .aqua ? light : dark
+        })
+    }
+
+    // Surfaces & Backgrounds (Dark preserves exact original hex values)
+    static let canvas = adaptive(
+        name: "canvas",
+        dark: NSColor(red: 0.035, green: 0.051, blue: 0.071, alpha: 1.0),       // #090D12
+        light: NSColor(red: 0.957, green: 0.965, blue: 0.976, alpha: 1.0)       // #F4F6F9
+    )
+    static let terminalBg = adaptive(
+        name: "terminalBg",
+        dark: NSColor(red: 0.024, green: 0.035, blue: 0.055, alpha: 1.0),       // #06090E
+        light: NSColor(red: 0.933, green: 0.949, blue: 0.965, alpha: 1.0)       // #EEF2F6
+    )
+    static let elevatedSurface = adaptive(
+        name: "elevatedSurface",
+        dark: NSColor(red: 0.063, green: 0.090, blue: 0.125, alpha: 0.88),
+        light: NSColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.94)
+    )
+
+    // Semantic Text
+    static let primaryText = adaptive(
+        name: "primaryText",
+        dark: NSColor(white: 1.0, alpha: 0.94),
+        light: NSColor(red: 0.059, green: 0.090, blue: 0.165, alpha: 1.0)       // #0F172A
+    )
+    static let secondaryText = adaptive(
+        name: "secondaryText",
+        dark: NSColor(white: 1.0, alpha: 0.68),
+        light: NSColor(red: 0.278, green: 0.333, blue: 0.412, alpha: 1.0)       // #475569
+    )
+    static let tertiaryText = adaptive(
+        name: "tertiaryText",
+        dark: NSColor(white: 1.0, alpha: 0.45),
+        light: NSColor(red: 0.392, green: 0.455, blue: 0.545, alpha: 1.0)       // #64748B
+    )
+
+    // Semantic Hairlines & Fills
+    static let hairline = adaptive(
+        name: "hairline",
+        dark: NSColor(white: 1.0, alpha: 0.10),
+        light: NSColor(red: 0.059, green: 0.090, blue: 0.165, alpha: 0.10)
+    )
+    static let hairlineStrong = adaptive(
+        name: "hairlineStrong",
+        dark: NSColor(white: 1.0, alpha: 0.18),
+        light: NSColor(red: 0.059, green: 0.090, blue: 0.165, alpha: 0.18)
+    )
+    static let subtleFill = adaptive(
+        name: "subtleFill",
+        dark: NSColor(white: 1.0, alpha: 0.05),
+        light: NSColor(red: 0.059, green: 0.090, blue: 0.165, alpha: 0.045)
+    )
+    static let hoverFill = adaptive(
+        name: "hoverFill",
+        dark: NSColor(white: 1.0, alpha: 0.10),
+        light: NSColor(red: 0.059, green: 0.090, blue: 0.165, alpha: 0.08)
+    )
+    static let pressedFill = adaptive(
+        name: "pressedFill",
+        dark: NSColor(white: 1.0, alpha: 0.15),
+        light: NSColor(red: 0.059, green: 0.090, blue: 0.165, alpha: 0.13)
+    )
+    static let cardShadow = adaptive(
+        name: "cardShadow",
+        dark: NSColor(white: 0.0, alpha: 0.52),
+        light: NSColor(red: 0.059, green: 0.090, blue: 0.165, alpha: 0.14)
+    )
+
+    // Accent Hues (Dark preserves exact original hex; Light tuned for >=4.5:1 contrast)
+    static let cyan = adaptive(
+        name: "cyan",
+        dark: NSColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 1.0),       // #38BDF8
+        light: NSColor(red: 0.008, green: 0.518, blue: 0.780, alpha: 1.0)       // #0284C7
+    )
+    static let amber = adaptive(
+        name: "amber",
+        dark: NSColor(red: 0.961, green: 0.620, blue: 0.043, alpha: 1.0),       // #F59E0B
+        light: NSColor(red: 0.706, green: 0.325, blue: 0.035, alpha: 1.0)       // #B45309
+    )
+    static let teal = adaptive(
+        name: "teal",
+        dark: NSColor(red: 0.078, green: 0.722, blue: 0.651, alpha: 1.0),       // #14B8A6
+        light: NSColor(red: 0.059, green: 0.463, blue: 0.431, alpha: 1.0)       // #0F766E
+    )
+    static let emerald = adaptive(
+        name: "emerald",
+        dark: NSColor(red: 0.063, green: 0.725, blue: 0.506, alpha: 1.0),       // #10B981
+        light: NSColor(red: 0.016, green: 0.471, blue: 0.341, alpha: 1.0)       // #047857
+    )
+    static let crimson = adaptive(
+        name: "crimson",
+        dark: NSColor(red: 0.937, green: 0.267, blue: 0.267, alpha: 1.0),       // #EF4444
+        light: NSColor(red: 0.863, green: 0.149, blue: 0.149, alpha: 1.0)       // #DC2626
+    )
 }
 
 extension ExecutionTargetMode {
@@ -141,6 +266,7 @@ extension ExecutionTargetMode {
 
 @MainActor
 final class ShermanStThemeStore: ObservableObject {
+    static let appearanceModeKey = "theme.appearanceMode"
     static let themePresetKey = "theme.preset"
     static let accentPaletteKey = "theme.accentPalette"
     static let surfaceStyleKey = "theme.surfaceStyle"
@@ -149,6 +275,15 @@ final class ShermanStThemeStore: ObservableObject {
     static let shared = ShermanStThemeStore()
 
     private let defaults: UserDefaults
+
+    @Published var appearanceMode: AppAppearanceMode {
+        didSet {
+            defaults.set(appearanceMode.rawValue, forKey: Self.appearanceModeKey)
+            if defaults === UserDefaults.standard {
+                applySystemAppearance()
+            }
+        }
+    }
 
     @Published var themePreset: AppThemePreset {
         didSet { defaults.set(themePreset.rawValue, forKey: Self.themePresetKey) }
@@ -168,6 +303,8 @@ final class ShermanStThemeStore: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        self.appearanceMode = defaults.string(forKey: Self.appearanceModeKey)
+            .flatMap(AppAppearanceMode.init(rawValue:)) ?? .dark
         self.themePreset = defaults.string(forKey: Self.themePresetKey)
             .flatMap(AppThemePreset.init(rawValue:)) ?? .obsidianSpatial
         self.accentPalette = defaults.string(forKey: Self.accentPaletteKey)
@@ -176,6 +313,13 @@ final class ShermanStThemeStore: ObservableObject {
             .flatMap(ThemeSurfaceStyle.init(rawValue:)) ?? .softGlass
         self.cornerStyle = defaults.string(forKey: Self.cornerStyleKey)
             .flatMap(ThemeCornerStyle.init(rawValue:)) ?? .smooth
+        if defaults === UserDefaults.standard {
+            applySystemAppearance()
+        }
+    }
+
+    func applySystemAppearance() {
+        NSApp?.appearance = appearanceMode.nsAppearance
     }
 
     var accentColor: Color {
@@ -187,7 +331,7 @@ final class ShermanStThemeStore: ObservableObject {
     }
 
     var preferredColorScheme: ColorScheme? {
-        themePreset.preferredColorScheme
+        appearanceMode.preferredColorScheme
     }
 
     var showsTechnicalDotGrid: Bool {
@@ -196,31 +340,53 @@ final class ShermanStThemeStore: ObservableObject {
 
     var canvasBackground: Color {
         switch themePreset {
-        case .obsidianSpatial: return ObsidianPalette.canvas
-        case .midnightStudio: return Color(red: 0.08, green: 0.09, blue: 0.14)
-        case .oceanGlass: return Color(red: 0.06, green: 0.12, blue: 0.17)
-        case .emeraldOps: return Color(red: 0.07, green: 0.11, blue: 0.10)
-        case .warmGraphite: return Color(red: 0.11, green: 0.10, blue: 0.09)
-        case .systemAdaptive: return Color(nsColor: .windowBackgroundColor)
+        case .obsidianSpatial:
+            return ObsidianPalette.canvas
+        case .midnightStudio:
+            return ObsidianPalette.adaptive(
+                name: "canvasMidnightStudio",
+                dark: NSColor(red: 0.08, green: 0.09, blue: 0.14, alpha: 1.0),
+                light: NSColor(red: 0.935, green: 0.942, blue: 0.975, alpha: 1.0)
+            )
+        case .oceanGlass:
+            return ObsidianPalette.adaptive(
+                name: "canvasOceanGlass",
+                dark: NSColor(red: 0.06, green: 0.12, blue: 0.17, alpha: 1.0),
+                light: NSColor(red: 0.922, green: 0.958, blue: 0.978, alpha: 1.0)
+            )
+        case .emeraldOps:
+            return ObsidianPalette.adaptive(
+                name: "canvasEmeraldOps",
+                dark: NSColor(red: 0.07, green: 0.11, blue: 0.10, alpha: 1.0),
+                light: NSColor(red: 0.925, green: 0.962, blue: 0.948, alpha: 1.0)
+            )
+        case .warmGraphite:
+            return ObsidianPalette.adaptive(
+                name: "canvasWarmGraphite",
+                dark: NSColor(red: 0.11, green: 0.10, blue: 0.09, alpha: 1.0),
+                light: NSColor(red: 0.965, green: 0.952, blue: 0.935, alpha: 1.0)
+            )
+        case .systemAdaptive:
+            return Color(nsColor: .windowBackgroundColor)
         }
     }
 
     var elevatedSurfaceColor: Color {
         switch (themePreset, surfaceStyle) {
         case (.obsidianSpatial, .minimalFlat):
-            return Color(red: 0.055, green: 0.078, blue: 0.106).opacity(0.86)
+            return ObsidianPalette.elevatedSurface.opacity(0.86)
         case (.obsidianSpatial, _):
-            return Color(red: 0.063, green: 0.090, blue: 0.125).opacity(0.88)
+            return ObsidianPalette.elevatedSurface
         case (.systemAdaptive, .minimalFlat):
             return Color(nsColor: .controlBackgroundColor).opacity(0.6)
         case (.systemAdaptive, _):
             return Color(nsColor: .controlBackgroundColor)
         case (_, .minimalFlat):
-            return Color.white.opacity(0.03)
+            return ObsidianPalette.subtleFill
         case (_, .softGlass):
-            return Color.white.opacity(0.06)
+            return ObsidianPalette.hoverFill.opacity(0.75)
         case (_, .elevatedCards):
-            return Color.white.opacity(0.09)
+            return ObsidianPalette.hoverFill
         }
     }
 
@@ -233,15 +399,16 @@ final class ShermanStThemeStore: ObservableObject {
         case (.systemAdaptive, _):
             return Color.primary.opacity(surfaceStyle == .minimalFlat ? 0.08 : 0.13)
         case (_, .minimalFlat):
-            return Color.white.opacity(0.07)
+            return ObsidianPalette.hairline
         case (_, .softGlass):
-            return Color.white.opacity(0.14)
+            return ObsidianPalette.hairlineStrong
         case (_, .elevatedCards):
             return accentColor.opacity(0.28)
         }
     }
 
     func resetDefaults() {
+        appearanceMode = .dark
         themePreset = .obsidianSpatial
         accentPalette = .cyan
         surfaceStyle = .softGlass

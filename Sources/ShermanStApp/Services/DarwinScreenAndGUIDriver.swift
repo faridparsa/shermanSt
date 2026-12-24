@@ -318,6 +318,14 @@ enum DarwinScreenAndGUIDriver {
             let logicalHeight = max(1, display.height)
             let fullBounds = CGRect(x: 0, y: 0, width: logicalWidth, height: logicalHeight)
 
+            let selectedDisplayID = display.displayID
+            let scaleFactor = await MainActor.run {
+                NSScreen.screens.first {
+                    ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == selectedDisplayID
+                }?.backingScaleFactor ?? 2.0
+            }
+            let maxNativePixels = min(3840, max(logicalWidth, Int(round(Double(logicalWidth) * Double(scaleFactor)))))
+
             let config = SCStreamConfiguration()
             let capturedRegionRect: CGRect?
             if let region {
@@ -332,13 +340,13 @@ enum DarwinScreenAndGUIDriver {
                 capturedRegionRect = intersected
                 config.sourceRect = intersected
                 let zoomFactor = min(max(zoom ?? 1.0, 1.0), 4.0)
-                let desiredWidth = min(maxWidth, max(16, Int(round(intersected.width * zoomFactor))))
+                let desiredWidth = min(maxWidth, min(3840, max(16, Int(round(intersected.width * zoomFactor)))))
                 let desiredHeight = max(16, Int(round(intersected.height * (Double(desiredWidth) / intersected.width))))
                 config.width = desiredWidth
                 config.height = desiredHeight
             } else {
                 capturedRegionRect = nil
-                let clampedWidth = min(max(320, maxWidth), logicalWidth)
+                let clampedWidth = min(max(320, maxWidth), maxNativePixels)
                 let targetHeight = max(1, Int(round(Double(logicalHeight) * Double(clampedWidth) / Double(logicalWidth))))
                 config.width = clampedWidth
                 config.height = targetHeight
@@ -346,17 +354,10 @@ enum DarwinScreenAndGUIDriver {
             config.showsCursor = true
             config.capturesAudio = false
 
-            let selectedDisplayID = display.displayID
             var cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
             let overlayRect = capturedRegionRect ?? fullBounds
             if gridOverlay, let annotated = drawCoordinateGridOverlay(on: cgImage, logicalOriginRect: overlayRect) {
                 cgImage = annotated
-            }
-
-            let scaleFactor = await MainActor.run {
-                NSScreen.screens.first {
-                    ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == selectedDisplayID
-                }?.backingScaleFactor ?? 2.0
             }
 
             guard let encoded = encodeBoundedImage(cgImage: cgImage, preferredFormat: format) else {
@@ -670,6 +671,11 @@ enum DarwinScreenAndGUIDriver {
         }
         if let scaled = resizeCGImage(cgImage, scale: 0.65),
            let jpeg = NSBitmapImageRep(cgImage: scaled).representation(using: .jpeg, properties: [.compressionFactor: 0.45]),
+           jpeg.count <= maxRawBytes {
+            return (jpeg, "image/jpeg", scaled.width, scaled.height)
+        }
+        if let scaled = resizeCGImage(cgImage, scale: 0.40),
+           let jpeg = NSBitmapImageRep(cgImage: scaled).representation(using: .jpeg, properties: [.compressionFactor: 0.35]),
            jpeg.count <= maxRawBytes {
             return (jpeg, "image/jpeg", scaled.width, scaled.height)
         }

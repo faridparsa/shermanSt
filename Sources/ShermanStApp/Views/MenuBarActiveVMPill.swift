@@ -167,7 +167,7 @@ struct MenuBarActiveVMPill: View {
                     .foregroundStyle(pillColor)
                 Text(resolved.title)
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(resolved.isActiveOrAttention ? Color.white.opacity(0.92) : Color.secondary)
+                    .foregroundStyle(resolved.isActiveOrAttention ? ObsidianPalette.primaryText : Color.secondary)
                     .lineLimit(1)
                 if isActiveVMSelectedAsPinned {
                     Image(systemName: "pin.fill")
@@ -298,7 +298,7 @@ struct MenuBarActiveVMPill: View {
             }
 
             if !agentVMManager.vms.isEmpty {
-                Divider().overlay(Color.white.opacity(0.08))
+                Divider().overlay(ObsidianPalette.hairline)
                 Text("// SAVED VIRTUAL MACHINES (\(agentVMManager.vms.count))")
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundStyle(.secondary)
@@ -313,7 +313,7 @@ struct MenuBarActiveVMPill: View {
                 .frame(maxHeight: 168)
             }
 
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(ObsidianPalette.hairline)
 
             HStack(spacing: 8) {
                 Button {
@@ -345,7 +345,7 @@ struct MenuBarActiveVMPill: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(ObsidianPalette.cyan.opacity(0.25), lineWidth: 1)
         )
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
     }
 
     @ViewBuilder

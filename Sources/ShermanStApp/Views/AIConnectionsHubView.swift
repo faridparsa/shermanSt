@@ -316,7 +316,7 @@ struct AIConnectionsHubView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .strokeBorder(
-                    rec.configState == .connected ? ObsidianPalette.emerald.opacity(0.35) : Color.white.opacity(0.08),
+                    rec.configState == .connected ? ObsidianPalette.emerald.opacity(0.35) : ObsidianPalette.hoverFill,
                     lineWidth: 1
                 )
         )
@@ -395,7 +395,7 @@ struct AIConnectionsHubView: View {
                 }
                 .padding(10)
                 .background(ObsidianPalette.terminalBg.opacity(0.85), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ObsidianPalette.hairline, lineWidth: 1))
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
@@ -451,7 +451,7 @@ struct AIConnectionsHubView: View {
                 }
                 .padding(10)
                 .background(ObsidianPalette.terminalBg.opacity(0.85), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ObsidianPalette.hairline, lineWidth: 1))
 
                 // Named HTTP Client Tokens (Per-SDK / Per-Model Isolation)
                 VStack(alignment: .leading, spacing: 8) {
@@ -482,7 +482,7 @@ struct AIConnectionsHubView: View {
                     }
                 }
                 .padding(10)
-                .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 8))
+                .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ObsidianPalette.teal.opacity(0.22), lineWidth: 1))
 
                 HStack(spacing: 12) {
@@ -587,7 +587,7 @@ struct AIConnectionsHubView: View {
         }
         .padding(8)
         .background(ObsidianPalette.terminalBg.opacity(0.9), in: RoundedRectangle(cornerRadius: 7))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(ObsidianPalette.hairline, lineWidth: 1))
     }
 
     // MARK: - Section 3: Remote ChatGPT Web (OpenAI Secure MCP Tunnel)
@@ -678,7 +678,7 @@ struct AIConnectionsHubView: View {
                     }
                 }
 
-                Divider().overlay(Color.white.opacity(0.08))
+                Divider().overlay(ObsidianPalette.hairline)
 
                 Toggle(
                     "Local-dev login Keychain fallback (unsigned / ad-hoc builds)",

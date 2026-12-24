@@ -89,8 +89,8 @@ struct SensitiveGrantInventoryView: View {
                     }
                     .padding(24)
                     .frame(maxWidth: .infinity, minHeight: 160)
-                    .background(Color.white.opacity(0.02), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.white.opacity(0.07), lineWidth: 1))
+                    .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(ObsidianPalette.hairline, lineWidth: 1))
                 } else {
                     LazyVStack(spacing: 10) {
                         ForEach(model.records) { record in
@@ -132,7 +132,7 @@ struct SensitiveGrantInventoryView: View {
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 6)
-                            .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 7))
+                            .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 7))
                         }
                     }
                 }
@@ -160,96 +160,114 @@ struct SensitiveGrantInventoryView: View {
         .task {
             await model.refresh()
         }
-        .sheet(isPresented: $sheetModel.isPresented) {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 8) {
-                    Image(systemName: "key.horizontal.fill")
-                        .foregroundStyle(ObsidianPalette.emerald)
-                    Text("// CREATE SCOPED SENSITIVE-DATA GRANT")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundStyle(ObsidianPalette.emerald)
-                }
-                Text("Grants are created locally only, expire automatically in at most 30 days, and never bypass per-secret disclosure approval.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                VStack(alignment: .leading, spacing: 10) {
-                    ObsidianSegmentedControl(
-                        options: [SensitiveDataCategory.password, SensitiveDataCategory.privateKey],
-                        selection: $sheetModel.category,
-                        label: { (category: SensitiveDataCategory) -> String in
-                            category == .password ? "Password / Credentials" : "Private Key"
-                        },
-                        tint: ObsidianPalette.emerald
-                    )
-
-                    TextField("Root ID (e.g. home)", text: $sheetModel.rootIdentifier)
-                        .textFieldStyle(.obsidian(accent: ObsidianPalette.emerald))
-                        .font(.system(size: 11, design: .monospaced))
-
-                    TextField("Relative Folder Path (e.g. Documents/Vault)", text: $sheetModel.relativePath)
-                        .textFieldStyle(.obsidian(accent: ObsidianPalette.emerald))
-                        .font(.system(size: 11, design: .monospaced))
-
-                    TextField("Purpose (e.g. Local debugging)", text: $sheetModel.purpose)
-                        .textFieldStyle(.obsidian(accent: ObsidianPalette.emerald, monospaced: false))
-                        .font(.caption)
-
-                    Stepper("Duration: \(sheetModel.durationDays) days", value: $sheetModel.durationDays, in: 1...30)
-                        .font(.caption)
-                }
-                .padding(12)
-                .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
-
-                HStack {
-                    Spacer()
-                    Button("Cancel") {
+        .onChange(of: sheetModel.isPresented) { _, presented in
+            if presented {
+                ObsidianFloatingWindowRegistry.shared.present(
+                    id: "sensitive-grant-create",
+                    title: "Create Sensitive-Data Grant",
+                    subtitle: "UTILITY WINDOW",
+                    symbolName: "key.horizontal.fill",
+                    accentColor: ObsidianPalette.emerald,
+                    defaultSize: CGSize(width: 480, height: 430),
+                    minSize: CGSize(width: 440, height: 370),
+                    onDidClose: {
                         sheetModel.isPresented = false
                     }
-                    .buttonStyle(.obsidian(compact: true))
-                    Button("Create Grant") {
-                        let category = sheetModel.category
-                        let rootID = sheetModel.rootIdentifier
-                        let path = sheetModel.relativePath
-                        let purpose = sheetModel.purpose
-                        let days = sheetModel.durationDays
-                        Task {
-                            let ok = await model.createLocalGrant(
-                                category: category,
-                                rootIdentifier: rootID,
-                                relativePath: path,
-                                purpose: purpose,
-                                durationDays: days
+                ) { closeFn in
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "key.horizontal.fill")
+                                .foregroundStyle(ObsidianPalette.emerald)
+                            Text("// CREATE SCOPED SENSITIVE-DATA GRANT")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundStyle(ObsidianPalette.emerald)
+                        }
+                        Text("Grants are created locally only, expire automatically in at most 30 days, and never bypass per-secret disclosure approval.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            ObsidianSegmentedControl(
+                                options: [SensitiveDataCategory.password, SensitiveDataCategory.privateKey],
+                                selection: $sheetModel.category,
+                                label: { (category: SensitiveDataCategory) -> String in
+                                    category == .password ? "Password / Credentials" : "Private Key"
+                                },
+                                tint: ObsidianPalette.emerald
                             )
-                            let comps = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
-                            if !comps.isEmpty {
-                                let now = Date()
-                                let clampedDays = min(max(1, days), 30)
-                                let scopedEntry = PersistedSensitiveGrant(
-                                    category: category,
-                                    rootIdentifier: rootID.trimmingCharacters(in: .whitespacesAndNewlines),
-                                    pathComponents: comps,
-                                    purpose: purpose.trimmingCharacters(in: .whitespacesAndNewlines),
-                                    createdAt: now,
-                                    expiresAt: now.addingTimeInterval(Double(clampedDays) * 86_400)
-                                )
-                                scopeStore.mutateProfile(for: scopeState.selectedScopeID) { profile in
-                                    profile.sensitiveDataGrants.append(scopedEntry)
+
+                            TextField("Root ID (e.g. home)", text: $sheetModel.rootIdentifier)
+                                .textFieldStyle(.obsidian(accent: ObsidianPalette.emerald))
+                                .font(.system(size: 11, design: .monospaced))
+
+                            TextField("Relative Folder Path (e.g. Documents/Vault)", text: $sheetModel.relativePath)
+                                .textFieldStyle(.obsidian(accent: ObsidianPalette.emerald))
+                                .font(.system(size: 11, design: .monospaced))
+
+                            TextField("Purpose (e.g. Local debugging)", text: $sheetModel.purpose)
+                                .textFieldStyle(.obsidian(accent: ObsidianPalette.emerald, monospaced: false))
+                                .font(.caption)
+
+                            Stepper("Duration: \(sheetModel.durationDays) days", value: $sheetModel.durationDays, in: 1...30)
+                                .font(.caption)
+                        }
+                        .padding(12)
+                        .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(ObsidianPalette.hairline, lineWidth: 1))
+
+                        HStack {
+                            Spacer()
+                            Button("Cancel") {
+                                sheetModel.isPresented = false
+                                closeFn()
+                            }
+                            .buttonStyle(.obsidian(compact: true))
+                            Button("Create Grant") {
+                                let category = sheetModel.category
+                                let rootID = sheetModel.rootIdentifier
+                                let path = sheetModel.relativePath
+                                let purpose = sheetModel.purpose
+                                let days = sheetModel.durationDays
+                                Task {
+                                    let ok = await model.createLocalGrant(
+                                        category: category,
+                                        rootIdentifier: rootID,
+                                        relativePath: path,
+                                        purpose: purpose,
+                                        durationDays: days
+                                    )
+                                    let comps = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+                                    if !comps.isEmpty {
+                                        let now = Date()
+                                        let clampedDays = min(max(1, days), 30)
+                                        let scopedEntry = PersistedSensitiveGrant(
+                                            category: category,
+                                            rootIdentifier: rootID.trimmingCharacters(in: .whitespacesAndNewlines),
+                                            pathComponents: comps,
+                                            purpose: purpose.trimmingCharacters(in: .whitespacesAndNewlines),
+                                            createdAt: now,
+                                            expiresAt: now.addingTimeInterval(Double(clampedDays) * 86_400)
+                                        )
+                                        scopeStore.mutateProfile(for: scopeState.selectedScopeID) { profile in
+                                            profile.sensitiveDataGrants.append(scopedEntry)
+                                        }
+                                    }
+                                    if ok {
+                                        sheetModel.isPresented = false
+                                        closeFn()
+                                    }
                                 }
                             }
-                            if ok {
-                                sheetModel.isPresented = false
-                            }
+                            .buttonStyle(.obsidian(tint: ObsidianPalette.emerald, prominent: true, compact: true))
                         }
                     }
-                    .buttonStyle(.obsidian(tint: ObsidianPalette.emerald, prominent: true, compact: true))
+                    .padding(20)
+                    .background(ObsidianPalette.canvas)
+                    .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
                 }
+            } else {
+                ObsidianFloatingWindowRegistry.shared.close(id: "sensitive-grant-create")
             }
-            .padding(20)
-            .frame(width: 460)
-            .background(ObsidianPalette.canvas)
-            .preferredColorScheme(.dark)
         }
         .confirmationDialog(
             "Revoke this sensitive-data grant?",

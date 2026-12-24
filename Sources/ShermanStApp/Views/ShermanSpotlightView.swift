@@ -302,7 +302,7 @@ struct ShermanSpotlightView: View {
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                        .background(ObsidianPalette.hoverFill, in: RoundedRectangle(cornerRadius: 4))
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)

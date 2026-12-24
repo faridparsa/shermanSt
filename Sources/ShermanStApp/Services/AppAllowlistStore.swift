@@ -77,6 +77,19 @@ final class AppAllowlistStore: @unchecked Sendable {
         defaults.removeObject(forKey: Self.remoteAppAllowlistDefaultsKey)
     }
 
+    func replaceAllowedBundleIdentifiers(_ bundleIdentifiers: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        defaults.set(Self.sanitizeBundleList(bundleIdentifiers), forKey: Self.allowlistDefaultsKey)
+    }
+
+    func replaceAllowedTargetAppNames(_ appNames: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        let sanitized = appNames
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { Self.isValidTargetAppName($0) }
+        defaults.set(sanitized, forKey: Self.remoteAppAllowlistDefaultsKey)
+    }
+
     static func isValidTargetAppName(_ value: String) -> Bool {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 128, !trimmed.contains("\0") else {

@@ -19,6 +19,7 @@ enum ShermanAppKind: String, CaseIterable, Identifiable, Codable, Sendable {
     case quickSettings = "quick_settings"
     case atmosphere = "atmosphere"
     case documentationHub = "documentation_hub"
+    case assistant = "assistant"
     case settings = "settings"
 
     // Multi-Instance Document Sherman Apps
@@ -36,7 +37,7 @@ enum ShermanAppKind: String, CaseIterable, Identifiable, Codable, Sendable {
         // 3. Compute, Testing & Docs
         [.vmAndDisplayStudio, .promptTestBench, .documentationHub],
         // 4. System & Customization
-        [.quickSettings, .atmosphere, .settings]
+        [.quickSettings, .atmosphere, .assistant, .settings]
     ]
 
     static let pinnedDockApps: [ShermanAppKind] = pinnedDockGroups.flatMap { $0 }
@@ -66,6 +67,7 @@ enum ShermanAppKind: String, CaseIterable, Identifiable, Codable, Sendable {
         case .quickSettings: return "Quick Settings"
         case .atmosphere: return "Atmosphere"
         case .documentationHub: return "Documentation Hub"
+        case .assistant: return "Assistant"
         case .settings: return "Settings"
         case .runReplay: return "Run Replay"
         case .runInspector: return "Run Inspector"
@@ -89,6 +91,7 @@ enum ShermanAppKind: String, CaseIterable, Identifiable, Codable, Sendable {
         case .quickSettings: return "slider.horizontal.3"
         case .atmosphere: return "sparkles"
         case .documentationHub: return "book.pages.fill"
+        case .assistant: return "sparkles.rectangle.stack"
         case .settings: return "gearshape.fill"
         case .runReplay: return "play.rectangle.fill"
         case .runInspector: return "doc.text.magnifyingglass"
@@ -112,6 +115,7 @@ enum ShermanAppKind: String, CaseIterable, Identifiable, Codable, Sendable {
         case .quickSettings: return ObsidianPalette.cyan
         case .atmosphere: return ObsidianPalette.cyan
         case .documentationHub: return ObsidianPalette.cyan
+        case .assistant: return ObsidianPalette.cyan
         case .settings: return Color(red: 0.62, green: 0.68, blue: 0.78)
         case .runReplay: return ObsidianPalette.amber
         case .runInspector: return ObsidianPalette.cyan
@@ -135,6 +139,7 @@ enum ShermanAppKind: String, CaseIterable, Identifiable, Codable, Sendable {
         case .quickSettings: return CGSize(width: 560, height: 640)
         case .atmosphere: return CGSize(width: 620, height: 580)
         case .documentationHub: return CGSize(width: 920, height: 620)
+        case .assistant: return CGSize(width: 680, height: 640)
         case .settings: return CGSize(width: 1060, height: 700)
         case .runReplay: return CGSize(width: 720, height: 520)
         case .runInspector: return CGSize(width: 740, height: 540)
@@ -176,6 +181,8 @@ enum ShermanAppKind: String, CaseIterable, Identifiable, Codable, Sendable {
             return CGSize(width: 540, height: 340)
         case .documentationHub:
             return CGSize(width: 740, height: 480)
+        case .assistant:
+            return CGSize(width: 480, height: 420)
         case .settings:
             return CGSize(width: 880, height: 560)
         }
@@ -295,6 +302,9 @@ struct DesktopTileZone: Equatable, Sendable {
 enum ObsidianDesktopLayoutPreset: String, CaseIterable, Identifiable, Codable, Sendable {
     case shermanDefault = "preset.sherman_default"
     case guiSupervision = "preset.gui_supervision"
+    case assistantFocus = "preset.assistant_focus"
+    case remoteOps = "preset.remote_ops"
+    case allInOneCommand = "preset.all_in_one_command"
     case coding = "preset.coding"
     case securityAudit = "preset.security_audit"
     case runReview = "preset.run_review"
@@ -305,6 +315,9 @@ enum ObsidianDesktopLayoutPreset: String, CaseIterable, Identifiable, Codable, S
         switch self {
         case .shermanDefault: return "Sherman Default"
         case .guiSupervision: return "GUI Supervision"
+        case .assistantFocus: return "Assistant Focus"
+        case .remoteOps: return "Remote Ops"
+        case .allInOneCommand: return "All-In-One Command"
         case .coding: return "Coding"
         case .securityAudit: return "Security Audit"
         case .runReview: return "Run Review"
@@ -315,6 +328,9 @@ enum ObsidianDesktopLayoutPreset: String, CaseIterable, Identifiable, Codable, S
         switch self {
         case .shermanDefault: return "macwindow.on.rectangle"
         case .guiSupervision: return "display.and.arrow.down"
+        case .assistantFocus: return "sparkles.rectangle.stack"
+        case .remoteOps: return "network.badge.shield.half.filled"
+        case .allInOneCommand: return "square.grid.2x2"
         case .coding: return "chevron.left.forwardslash.chevron.right"
         case .securityAudit: return "lock.shield"
         case .runReview: return "play.rectangle.on.rectangle"
@@ -559,9 +575,105 @@ final class ObsidianDesktopStore: ObservableObject {
         return created
     }
 
+    static let accessTabDidChangeNotification = Notification.Name("ShermanSt.accessTabDidChange")
+
     func openSettings(section: SettingsSection) {
         requestedSettingsSection = section
         _ = openOrFocusApp(.settings)
+    }
+
+    func openAccess(tabRaw: String) {
+        _ = openOrFocusApp(.accessControl)
+        NotificationCenter.default.post(
+            name: Self.accessTabDidChangeNotification,
+            object: nil,
+            userInfo: ["tabRaw": tabRaw]
+        )
+    }
+
+    func navigate(to target: AssistantNavigationTarget) {
+        switch target {
+        case .terminal:
+            _ = openOrFocusApp(.structuredTerminal)
+        case .feed:
+            _ = openOrFocusApp(.liveScreenFeed)
+        case .telemetry:
+            _ = openOrFocusApp(.governanceTelemetry)
+        case .files, .projects:
+            _ = openOrFocusApp(.projectsAndFiles)
+        case .approvals:
+            _ = openOrFocusApp(.approvals)
+        case .connections, .settingsConnections:
+            openSettings(section: .connection)
+        case .matrix:
+            _ = openOrFocusApp(.executionMatrix)
+        case .assistant:
+            _ = openOrFocusApp(.assistant)
+        case .settings, .settingsAppearance:
+            openSettings(section: .desktopAppearance)
+        case .settingsBackups:
+            openSettings(section: .backupAndTransfer)
+        case .settingsAccess, .settingsProfiles:
+            openAccess(tabRaw: "Folders & Drives")
+        case .settingsAllowedApps:
+            openAccess(tabRaw: "Allowed Apps")
+        case .settingsShell:
+            openSettings(section: .terminalSupervision)
+        case .settingsGUI, .settingsScreen:
+            openSettings(section: .guiAndVM)
+        case .settingsAssistant:
+            openSettings(section: .assistantSettings)
+        case .settingsAtmosphere:
+            _ = openOrFocusApp(.atmosphere)
+        case .settingsShortcuts:
+            openSettings(section: .miniHUDAndSecurity)
+        case .settingsLayouts:
+            openSettings(section: .layouts)
+        case .settingsUpdates:
+            openSettings(section: .updates)
+        case .activity:
+            _ = openOrFocusApp(.activityLog)
+        case .security:
+            _ = openOrFocusApp(.securityMonitor)
+        case .docs:
+            _ = openOrFocusApp(.documentationHub)
+        case .readiness:
+            NotificationCenter.default.post(name: SpatialCommandNotifications.openStartupReadiness, object: nil)
+        case .mission:
+            isMissionControlOpen.toggle()
+        case .spotlight:
+            isSpotlightOpen.toggle()
+        case .mini:
+            MiniAssistantWindowController.shared.toggle()
+        case .hud:
+            break
+        case .close:
+            if let id = focusedWindowID {
+                closeWindow(id: id)
+            }
+        case .closeAll:
+            closeAllWindows()
+        case .minimize:
+            if let id = focusedWindowID {
+                minimizeWindow(id: id)
+            }
+        case .tileLeft:
+            if let id = focusedWindowID {
+                tileWindow(id: id, edge: .left, desktopBounds: desktopBounds)
+            }
+        case .tileRight:
+            if let id = focusedWindowID {
+                tileWindow(id: id, edge: .right, desktopBounds: desktopBounds)
+            }
+        case .center:
+            if let id = focusedWindowID {
+                centerWindow(id: id, desktopBounds: desktopBounds)
+            }
+        case .zoom:
+            if let id = focusedWindowID {
+                toggleZoomWindow(id: id, desktopBounds: desktopBounds)
+            }
+        }
     }
 
     func openStudio(tab: VMStudioMainTab) {
@@ -857,11 +969,47 @@ final class ObsidianDesktopStore: ObservableObject {
         persistWindows()
     }
 
+    static let defaultWindowOpacity: Double = 0.96
+
     func clearRememberedWindowPositions() {
         rememberedFrames.removeAll()
         rememberedOpacities.removeAll()
         defaults.removeObject(forKey: Self.rememberedFramesDefaultsKey)
         defaults.removeObject(forKey: Self.rememberedOpacitiesDefaultsKey)
+    }
+
+    func resetAllWindowOpacities() {
+        rememberedOpacities.removeAll()
+        defaults.removeObject(forKey: Self.rememberedOpacitiesDefaultsKey)
+        for idx in windows.indices {
+            windows[idx].opacity = Self.defaultWindowOpacity
+        }
+        persistWindows()
+    }
+
+    func exportRememberedOpacities() -> [String: Double] {
+        var combined = rememberedOpacities
+        for win in windows {
+            combined[win.appKind.rawValue] = min(max(win.opacity, 0.35), 1.0)
+        }
+        return combined.mapValues { min(max($0, 0.35), 1.0) }
+    }
+
+    func applyRememberedOpacities(_ map: [String: Double]) {
+        var sanitized: [String: Double] = [:]
+        for (rawKind, rawVal) in map where ShermanAppKind(rawValue: rawKind) != nil {
+            guard rawVal.isFinite else { continue }
+            sanitized[rawKind] = min(max(rawVal, 0.35), 1.0)
+        }
+        rememberedOpacities = sanitized
+        if let encoded = try? JSONEncoder().encode(sanitized) {
+            defaults.set(encoded, forKey: Self.rememberedOpacitiesDefaultsKey)
+        }
+        for idx in windows.indices {
+            let kindKey = windows[idx].appKind.rawValue
+            windows[idx].opacity = sanitized[kindKey] ?? Self.defaultWindowOpacity
+        }
+        persistWindows()
     }
 
     // MARK: - Presets & Editable Custom Layouts
@@ -1013,16 +1161,27 @@ final class ObsidianDesktopStore: ObservableObject {
         persistCustomLayouts()
     }
 
-    static func buildPresetWindows(_ preset: ObsidianDesktopLayoutPreset, in bounds: CGSize) -> [DesktopWindowInstance] {
+    /// Bottom clearance reserved for the floating Obsidian Dock (~74pt tall + 10pt bottom margin) plus a 12pt gap.
+    static let presetDockClearance: Double = 96.0
+
+    static func presetUsableBounds(in bounds: CGSize) -> CGSize {
         let w = max(920.0, bounds.width.isFinite ? bounds.width : 1260.0)
-        let h = max(560.0, bounds.height.isFinite ? bounds.height : 740.0)
+        let rawH = max(560.0, bounds.height.isFinite ? bounds.height : 740.0)
+        return CGSize(width: w, height: max(420.0, rawH - presetDockClearance))
+    }
+
+    static func buildPresetWindows(_ preset: ObsidianDesktopLayoutPreset, in bounds: CGSize) -> [DesktopWindowInstance] {
+        let usable = presetUsableBounds(in: bounds)
+        let w = usable.width
+        let h = usable.height
         let g = 12.0
+        let clampBounds = usable
 
         switch preset {
         case .shermanDefault:
             let usableW = w - 4.0 * g
-            let leftW = max(280.0, min(320.0, (usableW * 0.159).rounded()))
-            let centerDesired = max(380.0, (usableW * 0.362).rounded())
+            let leftW = max(280.0, min(320.0, (usableW * 0.19).rounded()))
+            let centerDesired = max(380.0, (usableW * 0.42).rounded())
             let rightW = max(ShermanAppKind.projectsAndFiles.minimumSize.width, (usableW - leftW - centerDesired).rounded())
             let centerW = max(380.0, usableW - leftW - rightW)
 
@@ -1031,139 +1190,235 @@ final class ObsidianDesktopStore: ObservableObject {
 
             let fullColH = h - 2.0 * g
             let usableH = h - 3.0 * g
-            let screenH = max(260.0, (usableH * 0.62).rounded())
-            let termH = max(190.0, usableH - screenH)
+            let screenH = max(230.0, (usableH * 0.60).rounded())
+            let termH = max(160.0, usableH - screenH)
 
             return [
                 DesktopWindowInstance(
                     appKind: .executionMatrix,
-                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g, y: g, width: leftW, height: fullColH), for: .executionMatrix, in: bounds),
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g, y: g, width: leftW, height: fullColH), for: .executionMatrix, in: clampBounds),
                     opacity: 0.96,
                     zIndex: 1
                 ),
                 DesktopWindowInstance(
                     appKind: .structuredTerminal,
-                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: centerX, y: g + screenH + g, width: centerW, height: termH), for: .structuredTerminal, in: bounds),
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: centerX, y: g + screenH + g, width: centerW, height: termH), for: .structuredTerminal, in: clampBounds),
                     opacity: 0.96,
                     zIndex: 2
                 ),
                 DesktopWindowInstance(
                     appKind: .projectsAndFiles,
-                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: rightX, y: g, width: rightW, height: fullColH), for: .projectsAndFiles, in: bounds),
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: rightX, y: g, width: rightW, height: fullColH), for: .projectsAndFiles, in: clampBounds),
                     opacity: 0.96,
                     zIndex: 3
                 ),
                 DesktopWindowInstance(
                     appKind: .liveScreenFeed,
-                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: centerX, y: g, width: centerW, height: screenH), for: .liveScreenFeed, in: bounds),
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: centerX, y: g, width: centerW, height: screenH), for: .liveScreenFeed, in: clampBounds),
                     opacity: 1.0,
                     zIndex: 4
                 )
             ]
 
         case .guiSupervision:
-            let leftW = max(290.0, min(330.0, (w * 0.24).rounded()))
-            let rightW = max(290.0, min(340.0, (w * 0.25).rounded()))
+            let leftW = max(280.0, min(320.0, (w * 0.23).rounded()))
+            let rightW = max(280.0, min(330.0, (w * 0.24).rounded()))
             let centerW = max(380.0, w - leftW - rightW - 4.0 * g)
             let centerX = g + leftW + g
             let rightX = centerX + centerW + g
-            let screenH = max(260.0, ((h - 3.0 * g) * 0.64).rounded())
-            let termH = max(190.0, h - screenH - 3.0 * g)
+            let usableH = h - 3.0 * g
+            let screenH = max(230.0, (usableH * 0.62).rounded())
+            let termH = max(160.0, usableH - screenH)
             return [
                 DesktopWindowInstance(
                     appKind: .executionMatrix,
-                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g, y: g, width: leftW, height: h - 2.0 * g), for: .executionMatrix, in: bounds),
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g, y: g, width: leftW, height: h - 2.0 * g), for: .executionMatrix, in: clampBounds),
                     zIndex: 1
                 ),
                 DesktopWindowInstance(
                     appKind: .structuredTerminal,
-                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: centerX, y: g + screenH + g, width: centerW, height: termH), for: .structuredTerminal, in: bounds),
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: centerX, y: g + screenH + g, width: centerW, height: termH), for: .structuredTerminal, in: clampBounds),
                     zIndex: 2
                 ),
                 DesktopWindowInstance(
                     appKind: .governanceTelemetry,
-                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: rightX, y: g, width: rightW, height: h - 2.0 * g), for: .governanceTelemetry, in: bounds),
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: rightX, y: g, width: rightW, height: h - 2.0 * g), for: .governanceTelemetry, in: clampBounds),
                     zIndex: 3
                 ),
                 DesktopWindowInstance(
                     appKind: .liveScreenFeed,
-                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: centerX, y: g, width: centerW, height: screenH), for: .liveScreenFeed, in: bounds),
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: centerX, y: g, width: centerW, height: screenH), for: .liveScreenFeed, in: clampBounds),
+                    zIndex: 4
+                )
+            ]
+
+        case .assistantFocus:
+            let leftW = max(380.0, ((w - 3.0 * g) * 0.58).rounded())
+            let rightW = max(340.0, w - leftW - 3.0 * g)
+            let rightX = g + leftW + g
+            let usableH = h - 3.0 * g
+            let screenH = max(230.0, (usableH * 0.58).rounded())
+            let termH = max(160.0, usableH - screenH)
+            return [
+                DesktopWindowInstance(
+                    appKind: .liveScreenFeed,
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g, y: g, width: leftW, height: screenH), for: .liveScreenFeed, in: clampBounds),
+                    opacity: 1.0,
+                    zIndex: 1
+                ),
+                DesktopWindowInstance(
+                    appKind: .structuredTerminal,
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g, y: g + screenH + g, width: leftW, height: termH), for: .structuredTerminal, in: clampBounds),
+                    opacity: 0.96,
+                    zIndex: 2
+                ),
+                DesktopWindowInstance(
+                    appKind: .assistant,
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: rightX, y: g, width: rightW, height: h - 2.0 * g), for: .assistant, in: clampBounds),
+                    opacity: 0.98,
+                    zIndex: 3
+                )
+            ]
+
+        case .remoteOps:
+            let leftW = max(380.0, ((w - 3.0 * g) * 0.62).rounded())
+            let rightW = max(300.0, w - leftW - 3.0 * g)
+            let rightX = g + leftW + g
+            let usableH = h - 3.0 * g
+            let screenH = max(240.0, (usableH * 0.62).rounded())
+            let termH = max(160.0, usableH - screenH)
+            return [
+                DesktopWindowInstance(
+                    appKind: .liveScreenFeed,
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g, y: g, width: leftW, height: screenH), for: .liveScreenFeed, in: clampBounds),
+                    opacity: 1.0,
+                    zIndex: 1
+                ),
+                DesktopWindowInstance(
+                    appKind: .structuredTerminal,
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g, y: g + screenH + g, width: leftW, height: termH), for: .structuredTerminal, in: clampBounds),
+                    opacity: 0.96,
+                    zIndex: 2
+                ),
+                DesktopWindowInstance(
+                    appKind: .governanceTelemetry,
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: rightX, y: g, width: rightW, height: h - 2.0 * g), for: .governanceTelemetry, in: clampBounds),
+                    opacity: 0.96,
+                    zIndex: 3
+                )
+            ]
+
+        case .allInOneCommand:
+            let usableW = w - 4.0 * g
+            let leftW = max(260.0, min(300.0, (usableW * 0.21).rounded()))
+            let rightW = max(320.0, min(380.0, (usableW * 0.28).rounded()))
+            let centerW = max(380.0, usableW - leftW - rightW)
+            let centerX = g + leftW + g
+            let rightX = centerX + centerW + g
+            let usableH = h - 3.0 * g
+            let screenH = max(230.0, (usableH * 0.60).rounded())
+            let termH = max(160.0, usableH - screenH)
+            return [
+                DesktopWindowInstance(
+                    appKind: .executionMatrix,
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g, y: g, width: leftW, height: h - 2.0 * g), for: .executionMatrix, in: clampBounds),
+                    opacity: 0.96,
+                    zIndex: 1
+                ),
+                DesktopWindowInstance(
+                    appKind: .liveScreenFeed,
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: centerX, y: g, width: centerW, height: screenH), for: .liveScreenFeed, in: clampBounds),
+                    opacity: 1.0,
+                    zIndex: 2
+                ),
+                DesktopWindowInstance(
+                    appKind: .structuredTerminal,
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: centerX, y: g + screenH + g, width: centerW, height: termH), for: .structuredTerminal, in: clampBounds),
+                    opacity: 0.96,
+                    zIndex: 3
+                ),
+                DesktopWindowInstance(
+                    appKind: .assistant,
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: rightX, y: g, width: rightW, height: h - 2.0 * g), for: .assistant, in: clampBounds),
+                    opacity: 0.98,
                     zIndex: 4
                 )
             ]
 
         case .coding:
-            let leftW = max(290.0, (w * 0.26).rounded())
+            let leftW = max(280.0, (w * 0.25).rounded())
             let rightW = max(420.0, w - leftW - 3.0 * g)
             let rightX = g + leftW + g
-            let topH = max(240.0, ((h - 3.0 * g) * 0.56).rounded())
-            let bottomH = max(190.0, h - topH - 3.0 * g)
+            let usableH = h - 3.0 * g
+            let topH = max(210.0, (usableH * 0.56).rounded())
+            let bottomH = max(170.0, usableH - topH)
             return [
                 DesktopWindowInstance(
                     appKind: .executionMatrix,
-                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g, y: g, width: leftW, height: h - 2.0 * g), for: .executionMatrix, in: bounds),
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g, y: g, width: leftW, height: h - 2.0 * g), for: .executionMatrix, in: clampBounds),
                     zIndex: 1
                 ),
                 DesktopWindowInstance(
                     appKind: .projectsAndFiles,
-                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: rightX, y: g, width: rightW, height: topH), for: .projectsAndFiles, in: bounds),
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: rightX, y: g, width: rightW, height: topH), for: .projectsAndFiles, in: clampBounds),
                     zIndex: 2
                 ),
                 DesktopWindowInstance(
                     appKind: .structuredTerminal,
-                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: rightX, y: g + topH + g, width: rightW, height: bottomH), for: .structuredTerminal, in: bounds),
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: rightX, y: g + topH + g, width: rightW, height: bottomH), for: .structuredTerminal, in: clampBounds),
                     zIndex: 3
                 )
             ]
 
         case .securityAudit:
             let colW = max(380.0, ((w - 3.0 * g) / 2.0).rounded())
-            let rowH = max(240.0, ((h - 3.0 * g) / 2.0).rounded())
+            let rowH = max(200.0, ((h - 3.0 * g) / 2.0).rounded())
             return [
                 DesktopWindowInstance(
                     appKind: .securityMonitor,
-                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g, y: g, width: colW, height: rowH), for: .securityMonitor, in: bounds),
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g, y: g, width: colW, height: rowH), for: .securityMonitor, in: clampBounds),
                     zIndex: 1
                 ),
                 DesktopWindowInstance(
                     appKind: .approvals,
-                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g + colW + g, y: g, width: colW, height: rowH), for: .approvals, in: bounds),
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g + colW + g, y: g, width: colW, height: rowH), for: .approvals, in: clampBounds),
                     zIndex: 2
                 ),
                 DesktopWindowInstance(
                     appKind: .activityLog,
-                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g, y: g + rowH + g, width: colW, height: rowH), for: .activityLog, in: bounds),
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g, y: g + rowH + g, width: colW, height: rowH), for: .activityLog, in: clampBounds),
                     zIndex: 3
                 ),
                 DesktopWindowInstance(
                     appKind: .accessControl,
-                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g + colW + g, y: g + rowH + g, width: colW, height: rowH), for: .accessControl, in: bounds),
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g + colW + g, y: g + rowH + g, width: colW, height: rowH), for: .accessControl, in: clampBounds),
                     zIndex: 4
                 )
             ]
 
         case .runReview:
-            let topH = max(240.0, ((h - 3.0 * g) * 0.45).rounded())
-            let bottomH = max(260.0, h - topH - 3.0 * g)
+            let usableH = h - 3.0 * g
+            let topH = max(190.0, (usableH * 0.44).rounded())
+            let bottomH = max(210.0, usableH - topH)
             let halfW = max(380.0, ((w - 3.0 * g) / 2.0).rounded())
             return [
                 DesktopWindowInstance(
                     appKind: .projectsAndFiles,
-                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g, y: g, width: w - 2.0 * g, height: topH), for: .projectsAndFiles, in: bounds),
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g, y: g, width: w - 2.0 * g, height: topH), for: .projectsAndFiles, in: clampBounds),
                     zIndex: 1
                 ),
                 DesktopWindowInstance(
                     appKind: .runReplay,
                     title: "Run Replay",
                     subtitle: "Select or double-click any Run in Projects & Files",
-                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g, y: g + topH + g, width: halfW, height: bottomH), for: .runReplay, in: bounds),
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g, y: g + topH + g, width: halfW, height: bottomH), for: .runReplay, in: clampBounds),
                     zIndex: 2
                 ),
                 DesktopWindowInstance(
                     appKind: .runInspector,
                     title: "Run Inspector",
                     subtitle: "Select or double-click any Run in Projects & Files",
-                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g + halfW + g, y: g + topH + g, width: w - (2.0 * g + halfW + g), height: bottomH), for: .runInspector, in: bounds),
+                    frame: DesktopSnapEngine.clampedFrame(SpatialNodeFrame(x: g + halfW + g, y: g + topH + g, width: w - (2.0 * g + halfW + g), height: bottomH), for: .runInspector, in: clampBounds),
                     zIndex: 3
                 )
             ]

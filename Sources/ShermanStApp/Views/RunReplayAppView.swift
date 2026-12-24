@@ -188,9 +188,9 @@ struct RunReplayAppView: View {
                     emptyFramesView(runRef: runRef)
                 } else {
                     stageViewport
-                    Divider().overlay(Color.white.opacity(0.08))
+                    Divider().overlay(ObsidianPalette.hairline)
                     playbackControlsBar
-                    Divider().overlay(Color.white.opacity(0.06))
+                    Divider().overlay(ObsidianPalette.hairline)
                     filmstripBar
                 }
             } else {
@@ -268,7 +268,7 @@ struct RunReplayAppView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color.white.opacity(0.03))
+        .background(ObsidianPalette.subtleFill)
     }
 
     @ViewBuilder
@@ -375,7 +375,7 @@ struct RunReplayAppView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(Color.white.opacity(0.02))
+        .background(ObsidianPalette.subtleFill)
     }
 
     private var filmstripBar: some View {
@@ -395,7 +395,7 @@ struct RunReplayAppView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                        .strokeBorder(isSelected ? ObsidianPalette.amber : Color.white.opacity(0.16), lineWidth: isSelected ? 2 : 1)
+                                        .strokeBorder(isSelected ? ObsidianPalette.amber : ObsidianPalette.hairlineStrong, lineWidth: isSelected ? 2 : 1)
                                 )
                             Text("#\(idx + 1)")
                                 .font(.system(size: 8.5, weight: isSelected ? .bold : .regular, design: .monospaced))
@@ -478,8 +478,8 @@ struct RunReplayAppView: View {
                                 .padding(9)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .contentShape(Rectangle())
-                                .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
-                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+                                .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ObsidianPalette.hairline, lineWidth: 1))
                             }
                             .buttonStyle(.plain)
                         }

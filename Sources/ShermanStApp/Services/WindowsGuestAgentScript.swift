@@ -496,53 +496,80 @@ namespace ShermanStWinAgent
 
         public static byte[] CaptureJpeg(int maxWidth, long quality, out int logicalW, out int logicalH)
         {
+            int imgW, imgH;
+            return CaptureJpeg(maxWidth, quality, out logicalW, out logicalH, out imgW, out imgH);
+        }
+
+        public static byte[] CaptureJpeg(int maxWidth, long quality, out int logicalW, out int logicalH, out int imageW, out int imageH)
+        {
             var bounds = NativeWin32.GetPrimaryBounds();
             logicalW = bounds.Width;
             logicalH = bounds.Height;
+            imageW = bounds.Width;
+            imageH = bounds.Height;
+            int cappedMaxW = Math.Max(320, Math.Min(3840, maxWidth > 0 ? maxWidth : 1280));
             using (var raw = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb))
             {
                 using (var g = Graphics.FromImage(raw))
                 {
                     g.CopyFromScreen(bounds.X, bounds.Y, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
                 }
-                Bitmap toEncode = raw;
-                Bitmap scaled = null;
-                try
+                int targetW = (bounds.Width > cappedMaxW) ? cappedMaxW : bounds.Width;
+                long[] qualities = new long[] { quality, 58, 42 };
+                int[] widthSteps = new int[] { targetW, Math.Max(320, (int)Math.Round(targetW * 0.72)), Math.Max(320, (int)Math.Round(targetW * 0.5)) };
+                byte[] best = null;
+                for (int wIdx = 0; wIdx < widthSteps.Length; wIdx++)
                 {
-                    if (bounds.Width > maxWidth && maxWidth > 0)
+                    int tw = widthSteps[wIdx];
+                    int th = (tw >= bounds.Width)
+                        ? bounds.Height
+                        : Math.Max(2, (int)Math.Round(bounds.Height * (tw / (double)bounds.Width)) & ~1);
+                    Bitmap toEncode = raw;
+                    Bitmap scaled = null;
+                    try
                     {
-                        int tw = maxWidth;
-                        int th = Math.Max(2, (int)Math.Round(bounds.Height * (tw / (double)bounds.Width)) & ~1);
-                        scaled = new Bitmap(tw, th, PixelFormat.Format24bppRgb);
-                        using (var gs = Graphics.FromImage(scaled))
+                        if (tw < bounds.Width)
                         {
-                            gs.InterpolationMode = InterpolationMode.Bilinear;
-                            gs.CompositingQuality = CompositingQuality.HighSpeed;
-                            gs.DrawImage(raw, 0, 0, tw, th);
-                        }
-                        toEncode = scaled;
-                    }
-                    using (var ms = new MemoryStream())
-                    {
-                        if (JpegCodec != null)
-                        {
-                            using (var ep = new EncoderParameters(1))
+                            scaled = new Bitmap(tw, th, PixelFormat.Format24bppRgb);
+                            using (var gs = Graphics.FromImage(scaled))
                             {
-                                ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
-                                toEncode.Save(ms, JpegCodec, ep);
+                                gs.InterpolationMode = InterpolationMode.Bilinear;
+                                gs.CompositingQuality = CompositingQuality.HighSpeed;
+                                gs.DrawImage(raw, 0, 0, tw, th);
                             }
+                            toEncode = scaled;
                         }
-                        else
+                        for (int qIdx = 0; qIdx < qualities.Length; qIdx++)
                         {
-                            toEncode.Save(ms, ImageFormat.Jpeg);
+                            long qVal = qualities[qIdx];
+                            using (var ms = new MemoryStream())
+                            {
+                                if (JpegCodec != null)
+                                {
+                                    using (var ep = new EncoderParameters(1))
+                                    {
+                                        ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, qVal);
+                                        toEncode.Save(ms, JpegCodec, ep);
+                                    }
+                                }
+                                else
+                                {
+                                    toEncode.Save(ms, ImageFormat.Jpeg);
+                                }
+                                best = ms.ToArray();
+                                imageW = tw;
+                                imageH = th;
+                                if (best.Length <= 700000) return best;
+                            }
+                            if (wIdx == 0 && qIdx == 0 && best != null && best.Length <= 700000) return best;
                         }
-                        return ms.ToArray();
+                    }
+                    finally
+                    {
+                        if (scaled != null) scaled.Dispose();
                     }
                 }
-                finally
-                {
-                    if (scaled != null) scaled.Dispose();
-                }
+                return best != null ? best : new byte[0];
             }
         }
     }
@@ -1052,6 +1079,7 @@ namespace ShermanStWinAgent
                 { "status", "ready" },
                 { "protocol_version", 2 },
                 { "agent_sha256", _agentSha },
+                { "platform", "windows" },
                 { "os", "Windows " + Environment.OSVersion.Version.ToString() },
                 { "hostname", Environment.MachineName },
                 { "mac_address", GetPrimaryMacAddress() },
@@ -1231,6 +1259,35 @@ namespace ShermanStWinAgent
                     else
                     {
                         resp = MakeResult(reqId, false, null, meta["display_state_detail"] as string ?? "Unable to attach interactive desktop worker.", meta);
+                    }
+                }
+                else if (method == "display.dismiss_curtain")
+                {
+                    if (!_workerConnected && Process.GetCurrentProcess().SessionId == 0)
+                    {
+                        EnsureInteractiveWorker();
+                    }
+                    if (_workerConnected)
+                    {
+                        if (Process.GetCurrentProcess().SessionId != 0)
+                        {
+                            resp = InteractiveGuiWorker.HandleLocal(reqId, "display.dismiss_curtain", args, _transport, _hasFfmpegDda);
+                        }
+                        else
+                        {
+                            resp = ForwardToWorker(reqId, "display.dismiss_curtain", args, 8000);
+                        }
+                    }
+                    else
+                    {
+                        var meta = BuildHelloMetadata();
+                        resp = MakeResult(
+                            reqId,
+                            false,
+                            null,
+                            "WINLOGON_SECURE_DESKTOP: Windows is displaying the lock screen / Winlogon secure desktop. Unlock locally on the PC or connect via Microsoft RDP; Windows UIPI blocks unelevated input from typing passwords onto the secure desktop.",
+                            meta
+                        );
                     }
                 }
                 else if (method == "display.set_mode")
@@ -1466,7 +1523,8 @@ namespace ShermanStWinAgent
                                     else
                                     {
                                         string kindStr = key.GetValueKind(valueName).ToString();
-                                        string displayVal = (val is byte[] b) ? BitConverter.ToString(b, 0, Math.Min(b.Length, 256)) : Convert.ToString(val);
+                                        byte[] b = val as byte[];
+                                        string displayVal = (b != null) ? BitConverter.ToString(b, 0, Math.Min(b.Length, 256)) : Convert.ToString(val);
                                         resp = MakeResult(reqId, true, displayVal, null, new Dictionary<string, object> { { "hive", hiveRaw }, { "subkey", subkey }, { "value_name", valueName }, { "kind", kindStr }, { "value", displayVal } });
                                     }
                                 }
@@ -1873,17 +1931,38 @@ namespace ShermanStWinAgent
                     StopStream();
                     return new Dictionary<string, object> { { "id", reqId }, { "kind", "result" }, { "ok", true }, { "text", "Windows video stream stopped." } };
                 }
+                if (method == "display.dismiss_curtain")
+                {
+                    var bounds = NativeWin32.GetPrimaryBounds();
+                    int cx = Math.Max(1, bounds.Width / 2);
+                    int startY = Math.Max(1, (int)Math.Round(bounds.Height * 0.80));
+                    int endY = Math.Max(1, (int)Math.Round(bounds.Height * 0.25));
+                    NativeWin32.Hotkey(new List<string> { "space" });
+                    Thread.Sleep(120);
+                    NativeWin32.Drag(cx, startY, cx, endY, "left");
+                    Thread.Sleep(120);
+                    NativeWin32.Hotkey(new List<string> { "return" });
+                    return new Dictionary<string, object> { { "id", reqId }, { "kind", "result" }, { "ok", true }, { "text", "Sent lock screen curtain dismiss input (Space + upward swipe)." } };
+                }
                 if (method == "screen.capture")
                 {
-                    int maxW = args.ContainsKey("max_width") ? Convert.ToInt32(args["max_width"]) : 1280;
-                    int w, h;
-                    byte[] jpeg = ScreenGrabber.CaptureJpeg(maxW, 75, out w, out h);
+                    int rawMaxW = args.ContainsKey("max_width") ? Convert.ToInt32(args["max_width"]) : 1280;
+                    int maxW = Math.Max(320, Math.Min(3840, rawMaxW));
+                    int w, h, imgW, imgH;
+                    byte[] jpeg = ScreenGrabber.CaptureJpeg(maxW, 75, out w, out h, out imgW, out imgH);
                     return new Dictionary<string, object>
                     {
                         { "id", reqId }, { "kind", "result" }, { "ok", true },
                         { "imageBase64", Convert.ToBase64String(jpeg) },
                         { "imageMimeType", "image/jpeg" },
-                        { "metadata", new Dictionary<string, object> { { "logical_width", w }, { "logical_height", h }, { "scale_factor", 1.0 } } }
+                        { "metadata", new Dictionary<string, object> {
+                            { "display_id", 1 },
+                            { "logical_width", w },
+                            { "logical_height", h },
+                            { "image_width", imgW },
+                            { "image_height", imgH },
+                            { "scale_factor", 1.0 }
+                        } }
                     };
                 }
                 if (method == "gui.click")

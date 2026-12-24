@@ -70,9 +70,11 @@ enum TerminalExecutionPolicy {
             env.removeValue(forKey: "SSH_AUTH_SOCK")
         }
 
-        // Explicitly guarantee control-plane credentials are never present.
+        // Explicitly guarantee control-plane credentials and admin/MCP sockets are never present.
         env.removeValue(forKey: "OPENAI_API_KEY")
         env.removeValue(forKey: "CONTROL_PLANE_API_KEY")
+        env.removeValue(forKey: AdminCLIProtocol.adminSocketEnvironmentKey)
+        env.removeValue(forKey: AdminCLIProtocol.localMCPSocketEnvironmentKey)
         return env
     }
 

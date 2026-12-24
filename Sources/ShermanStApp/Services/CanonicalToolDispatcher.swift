@@ -2454,23 +2454,19 @@ actor CanonicalToolDispatcher {
     ) async -> String? {
         let activeScope = ScopedDispatchContext.current
         let scopeID = activeScope?.scopeID ?? .defaultScope
-        let configuredDuration: SupervisedTerminalSessionDuration
+        let configuredDurationSeconds: Int
         let commandBudgetLimit: Int?
         if let profile = activeScope?.profile {
-            if profile.terminalApprovalRequired && profile.terminalSessionDuration == 0 {
-                configuredDuration = .perCommand
-            } else {
-                configuredDuration = SupervisedTerminalSessionDuration(rawValue: profile.terminalSessionDuration) ?? .perCommand
-            }
-            let budget = SupervisedTerminalCommandBudget(rawValue: profile.terminalCommandBudget) ?? .twentyFive
-            commandBudgetLimit = budget.limitCount
+            configuredDurationSeconds = max(0, profile.terminalSessionDuration)
+            commandBudgetLimit = profile.terminalCommandBudget > 0 ? profile.terminalCommandBudget : nil
         } else {
-            configuredDuration = guiPolicyStore.terminalSessionDuration
-            commandBudgetLimit = guiPolicyStore.terminalCommandBudget.limitCount
+            configuredDurationSeconds = guiPolicyStore.terminalSessionDurationSeconds
+            let count = guiPolicyStore.terminalCommandBudgetCount
+            commandBudgetLimit = count > 0 ? count : nil
         }
         let decision = authority.evaluateTerminalOperation(
             scopeID: scopeID,
-            requestedSessionDuration: configuredDuration,
+            requestedDurationSeconds: configuredDurationSeconds,
             commandBudgetLimit: commandBudgetLimit,
             consumeCommandBudget: true,
             now: Date()
@@ -2497,20 +2493,19 @@ actor CanonicalToolDispatcher {
             return message
 
         case let .requireSessionApproval(durationSeconds):
-            let duration = SupervisedTerminalSessionDuration(rawValue: durationSeconds) ?? configuredDuration
             let binding = ApprovalBinding.supervisedTerminalSession(
-                durationSeconds: duration.rawValue,
+                durationSeconds: durationSeconds,
                 triggerSummary: targetSummary,
                 requestFingerprint: sha256Hex("terminal-session|\(scopeID.rawValue)|\(operationID)|\(command)")
             )
-            let requirement = ApprovalRequirement.supervisedTerminalSession(durationSeconds: duration.rawValue)
+            let requirement = ApprovalRequirement.supervisedTerminalSession(durationSeconds: durationSeconds)
             let started = await requestAndAwaitTerminalSessionApproval(
                 requestID: operationID,
                 scopeID: scopeID,
                 commandBudgetLimit: commandBudgetLimit,
                 requirement: requirement,
                 binding: binding,
-                duration: duration
+                durationSeconds: durationSeconds
             )
             guard started else {
                 await record(transport: transport, operation: "terminal.run", target: targetSummary, outcome: .denied, detail: "Supervised Terminal Session request was declined or expired.")
@@ -2536,7 +2531,7 @@ actor CanonicalToolDispatcher {
         commandBudgetLimit: Int?,
         requirement: ApprovalRequirement,
         binding: ApprovalBinding,
-        duration: SupervisedTerminalSessionDuration
+        durationSeconds: Int
     ) async -> Bool {
         let activeScope = ScopedDispatchContext.current
         let uiMeta: ApprovalChallengeUIMetadata? = activeScope.map {
@@ -2567,7 +2562,7 @@ actor CanonicalToolDispatcher {
                     approvalID: challenge.id,
                     requestID: requestID,
                     binding: binding,
-                    duration: duration,
+                    durationSeconds: durationSeconds,
                     commandBudget: commandBudgetLimit,
                     now: Date()
                 )
@@ -2602,7 +2597,7 @@ actor CanonicalToolDispatcher {
         arguments: [String: Any],
         transport: ActivityTransport
     ) async -> ToolDispatchResponse {
-        guard Set(arguments.keys).isSubset(of: Set(["display_id", "max_width", "format", "label", "save_path", "region", "zoom", "grid_overlay"])) else {
+        guard Set(arguments.keys).isSubset(of: Set(["display_id", "max_width", "resolution", "format", "label", "save_path", "region", "zoom", "grid_overlay"])) else {
             await record(transport: transport, operation: "screen.capture", target: "-", outcome: .blocked, detail: "Unexpected arguments for screen.capture.")
             return .error("Invalid screen.capture arguments.")
         }
@@ -2615,14 +2610,34 @@ actor CanonicalToolDispatcher {
         } else {
             displayID = nil
         }
-        let maxWidth: Int
+        let explicitMaxWidth: Int?
         if let rawWidth = arguments["max_width"] {
-            guard let parsed = integerArgument(rawWidth, min: 320, max: 1920) else {
-                return .error("Invalid max_width for screen.capture (must be 320...1920).")
+            guard let parsed = integerArgument(
+                rawWidth,
+                min: ScreenCaptureResolutionPreset.minimumWidth,
+                max: ScreenCaptureResolutionPreset.maximumWidth
+            ) else {
+                return .error("Invalid max_width for screen.capture (must be \(ScreenCaptureResolutionPreset.minimumWidth)...\(ScreenCaptureResolutionPreset.maximumWidth)).")
             }
-            maxWidth = parsed
+            explicitMaxWidth = parsed
         } else {
-            maxWidth = 1280
+            explicitMaxWidth = nil
+        }
+        let resolutionRaw: String?
+        if let rawPreset = arguments["resolution"] {
+            guard let value = rawPreset as? String,
+                  ScreenCaptureResolutionPreset(rawValue: value) != nil else {
+                return .error("Invalid resolution preset for screen.capture (expected 'low', 'medium', 'high', or 'native').")
+            }
+            resolutionRaw = value
+        } else {
+            resolutionRaw = nil
+        }
+        guard let maxWidth = ScreenCaptureResolutionPreset.resolveMaxWidth(
+            explicitMaxWidth: explicitMaxWidth,
+            resolutionPresetRaw: resolutionRaw
+        ) else {
+            return .error("Invalid resolution parameters for screen.capture.")
         }
         let format: String
         if let rawFormat = arguments["format"] {
@@ -4303,21 +4318,17 @@ actor CanonicalToolDispatcher {
         }
 
         let sensitivePolicy: SupervisedGUISensitiveAppPolicy
-        let configuredDuration: SupervisedGUISessionDuration
+        let configuredDurationSeconds: Int
         let actionBudgetLimit: Int?
         if let profile = activeScope?.profile {
             sensitivePolicy = SupervisedGUISensitiveAppPolicy(denylistedBundleIdentifiers: profile.sensitiveAppIdentifiers)
-            if profile.guiApprovalRequired && profile.guiSessionDuration == 0 {
-                configuredDuration = .perCommand
-            } else {
-                configuredDuration = SupervisedGUISessionDuration(rawValue: profile.guiSessionDuration) ?? .perCommand
-            }
-            let budget = SupervisedGUIActionBudget(rawValue: profile.guiActionBudget) ?? .fifteen
-            actionBudgetLimit = budget.limitCount
+            configuredDurationSeconds = max(0, profile.guiSessionDuration)
+            actionBudgetLimit = profile.guiActionBudget > 0 ? profile.guiActionBudget : nil
         } else {
             sensitivePolicy = guiPolicyStore.currentSensitivePolicy()
-            configuredDuration = guiPolicyStore.sessionDuration
-            actionBudgetLimit = guiPolicyStore.actionBudget.limitCount
+            configuredDurationSeconds = guiPolicyStore.sessionDurationSeconds
+            let count = guiPolicyStore.actionBudgetCount
+            actionBudgetLimit = count > 0 ? count : nil
         }
         let isRemoteTarget = isAgentVM || isRemoteSSH
 
@@ -4460,7 +4471,7 @@ actor CanonicalToolDispatcher {
             destructiveReason: destructiveReason,
             sensitiveAppReason: sensitiveReason,
             nonAllowlistedAppReason: nonAllowlistedReason,
-            requestedSessionDuration: configuredDuration,
+            requestedDurationSeconds: configuredDurationSeconds,
             actionBudgetLimit: actionBudgetLimit,
             consumeActionBudget: true,
             now: Date()
@@ -4491,20 +4502,19 @@ actor CanonicalToolDispatcher {
 
         case let .requireSessionApproval(durationSeconds):
             let previousApp = await MainActor.run { NSWorkspace.shared.frontmostApplication }
-            let duration = SupervisedGUISessionDuration(rawValue: durationSeconds) ?? configuredDuration
             let binding = ApprovalBinding.supervisedGUISession(
-                durationSeconds: duration.rawValue,
+                durationSeconds: durationSeconds,
                 triggerSummary: "\(actionSummary) on \(inspection.targetDescription)",
                 requestFingerprint: sha256Hex("gui-session|\(scopeID.rawValue)|\(operationID)|\(actionSummary)")
             )
-            let requirement = ApprovalRequirement.supervisedGUISession(durationSeconds: duration.rawValue)
+            let requirement = ApprovalRequirement.supervisedGUISession(durationSeconds: durationSeconds)
             let started = await requestAndAwaitSessionApproval(
                 requestID: operationID,
                 scopeID: scopeID,
                 actionBudgetLimit: actionBudgetLimit,
                 requirement: requirement,
                 binding: binding,
-                duration: duration,
+                durationSeconds: durationSeconds,
                 uiMetadata: uiMetadata
             )
             guard started else {
@@ -4631,7 +4641,7 @@ actor CanonicalToolDispatcher {
         actionBudgetLimit: Int?,
         requirement: ApprovalRequirement,
         binding: ApprovalBinding,
-        duration: SupervisedGUISessionDuration,
+        durationSeconds: Int,
         uiMetadata: ApprovalChallengeUIMetadata? = nil
     ) async -> Bool {
         let challenge = await approvalCenterModel.requestOperationApproval(
@@ -4652,7 +4662,7 @@ actor CanonicalToolDispatcher {
                     approvalID: challenge.id,
                     requestID: requestID,
                     binding: binding,
-                    duration: duration,
+                    durationSeconds: durationSeconds,
                     actionBudget: actionBudgetLimit,
                     now: Date()
                 )
@@ -4838,6 +4848,7 @@ actor CanonicalToolDispatcher {
         do {
             try process.run()
             activeLocalTerminalProcesses[operationID] = process
+            SupervisedTerminalProcessRegistry.shared.register(pid: process.processIdentifier)
         } catch {
             stdoutPipe.fileHandleForReading.readabilityHandler = nil
             stderrPipe.fileHandleForReading.readabilityHandler = nil
@@ -4860,6 +4871,7 @@ actor CanonicalToolDispatcher {
             )
         }
         defer {
+            SupervisedTerminalProcessRegistry.shared.unregister(pid: process.processIdentifier)
             activeLocalTerminalProcesses.removeValue(forKey: operationID)
             canceledLocalTerminalOperations.remove(operationID)
         }

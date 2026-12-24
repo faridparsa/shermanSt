@@ -10,6 +10,8 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case miniHUDAndSecurity = "Mini HUD & Security"
     case terminalSupervision = "Terminal Supervision"
     case guiAndVM = "GUI Supervision"
+    case assistantSettings = "Assistant Settings"
+    case backupAndTransfer = "Backup & Transfer"
     case updates = "Updates"
 
     var id: String { rawValue }
@@ -23,6 +25,8 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .miniHUDAndSecurity: return "shield.lefthalf.filled"
         case .terminalSupervision: return "terminal"
         case .guiAndVM: return "display.2"
+        case .assistantSettings: return "sparkles.rectangle.stack"
+        case .backupAndTransfer: return "externaldrive.badge.timemachine"
         case .updates: return "arrow.down.circle"
         }
     }
@@ -36,6 +40,8 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .miniHUDAndSecurity: return ObsidianPalette.amber
         case .terminalSupervision: return ObsidianPalette.teal
         case .guiAndVM: return ObsidianPalette.cyan
+        case .assistantSettings: return ObsidianPalette.cyan
+        case .backupAndTransfer: return ObsidianPalette.cyan
         case .updates: return ObsidianPalette.emerald
         }
     }
@@ -50,9 +56,14 @@ final class SettingsContentState: ObservableObject {
     @Published var renamingDesktopLayoutID: String? = nil
     @Published var renamingDesktopLayoutDraft: String = ""
     @Published var expandedAppsEditorLayoutID: String? = nil
+    @Published var foundationModelsAvailability: LocalPolicyBrokerAvailability = makeDefaultLocalPolicyBroker().availability()
 
     init(selectedSection: SettingsSection = .desktopAppearance) {
         self.selectedSection = selectedSection
+    }
+
+    func refreshFoundationModelsAvailability() {
+        foundationModelsAvailability = makeDefaultLocalPolicyBroker().availability()
     }
 }
 
@@ -215,7 +226,9 @@ struct SettingsAppContentView: View {
     @StateObject private var tunnelModel = TunnelConnectionSettingsModel()
     @StateObject private var securityModel = SecuritySettingsModel()
     @StateObject private var appsModel = AppsSettingsModel()
+    @StateObject private var backupCoordinator = SettingsBundleCoordinator.shared
     @ObservedObject private var updateChecker = GitHubReleaseUpdateChecker.shared
+    @ObservedObject private var assistantPrefs = AssistantPreferencesStore.shared
 
     var body: some View {
         HStack(spacing: 0) {
@@ -349,6 +362,10 @@ struct SettingsAppContentView: View {
                         terminalSupervisionContent
                     case .guiAndVM:
                         guiAndVMContent
+                    case .assistantSettings:
+                        assistantSettingsContent
+                    case .backupAndTransfer:
+                        backupAndTransferContent
                     case .updates:
                         updatesContent
                     }
@@ -365,13 +382,471 @@ struct SettingsAppContentView: View {
         .onAppear {
             tunnelModel.onAppear()
             appsModel.reload()
+            backupCoordinator.attach(desktopStore: desktopStore)
+            backupCoordinator.refreshStatus()
             #if arch(arm64)
             agentVMManager.refreshInstallationStatus()
             #endif
         }
+        .onChange(of: backupCoordinator.activeSheet) { _, newSheet in
+            guard let mode = newSheet else { return }
+            backupCoordinator.activeSheet = nil
+            switch mode {
+            case .export:
+                ObsidianFloatingWindowRegistry.shared.present(
+                    id: "export-ssconfig",
+                    title: "Export Settings Bundle",
+                    subtitle: "UTILITY WINDOW",
+                    symbolName: "square.and.arrow.up.fill",
+                    accentColor: ObsidianPalette.cyan,
+                    defaultSize: CGSize(width: 580, height: 590),
+                    minSize: CGSize(width: 520, height: 440)
+                ) { closeFn in
+                    SettingsBundleExportSheet(coordinator: backupCoordinator, themeStore: themeStore, onClose: closeFn)
+                }
+            case .importFile:
+                ObsidianFloatingWindowRegistry.shared.present(
+                    id: "import-ssconfig",
+                    title: "Import Settings Bundle",
+                    subtitle: "UTILITY WINDOW",
+                    symbolName: "square.and.arrow.down.fill",
+                    accentColor: ObsidianPalette.emerald,
+                    defaultSize: CGSize(width: 680, height: 670),
+                    minSize: CGSize(width: 560, height: 480)
+                ) { closeFn in
+                    SettingsBundleImportSheet(coordinator: backupCoordinator, themeStore: themeStore, onClose: closeFn)
+                }
+            case .installCLI:
+                ObsidianFloatingWindowRegistry.shared.present(
+                    id: "install-cli",
+                    title: "Install shermanst CLI Link",
+                    subtitle: "UTILITY WINDOW",
+                    symbolName: "terminal.fill",
+                    accentColor: ObsidianPalette.teal,
+                    defaultSize: CGSize(width: 740, height: 500),
+                    minSize: CGSize(width: 660, height: 440)
+                ) { closeFn in
+                    SettingsCLIInstallSheet(coordinator: backupCoordinator, themeStore: themeStore, onClose: closeFn)
+                }
+            case .naturalLanguageSetup:
+                _ = desktopStore.openOrFocusApp(.assistant)
+            }
+        }
     }
 
-    // MARK: - 8. Updates
+    // MARK: - 7b. Assistant Settings
+
+    private var assistantSettingsContent: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            sectionHeader(
+                codeTag: "// ASSISTANT & MINI PANEL",
+                title: "Assistant Settings",
+                subtitle: "Configure an optional global Mini Assistant shortcut, quick-command auto-dismiss behavior, and menu bar visibility."
+            )
+
+            ThemedSurfaceCard(themeStore: themeStore) {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("GLOBAL MINI ASSISTANT SHORTCUT")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.secondary)
+
+                        ObsidianShortcutRecorderButton(
+                            title: nil,
+                            currentSymbol: assistantPrefs.effectiveHotkeyDisplaySymbol,
+                            defaultSymbol: "Unbound",
+                            tint: ObsidianPalette.cyan,
+                            menuController: .shared,
+                            conflictsWith: {
+                                // Prevent colliding with either Kill-Switch or Mini HUD shortcut.
+                                let policy = SupervisedGUIPolicyStore.shared
+                                return policy.effectiveMiniHUDHotkey ?? policy.effectiveKillSwitchShortcutForMatching
+                            },
+                            onRecord: { recorded in
+                                let policy = SupervisedGUIPolicyStore.shared
+                                if (policy.effectiveKillSwitchShortcutForMatching.map { recorded == $0 } ?? false) || recorded == policy.effectiveMiniHUDHotkey {
+                                    assistantPrefs.hotkeyRegistrationError = "\(recorded.displaySymbol) is already assigned to another Sherman St shortcut."
+                                } else {
+                                    assistantPrefs.updateCustomHotkey(recorded)
+                                }
+                            },
+                            onReset: { assistantPrefs.clearCustomHotkey() },
+                            onClear: { assistantPrefs.clearCustomHotkey() }
+                        )
+
+                        Text(assistantPrefs.customHotkey == nil
+                             ? "Currently unbound. Click above to record a custom modifier + key combination."
+                             : "Press \(assistantPrefs.effectiveHotkeyDisplaySymbol) from anywhere on macOS to toggle Mini Assistant.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if let err = assistantPrefs.hotkeyRegistrationError, !err.isEmpty {
+                            Text(err)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(ObsidianPalette.amber)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    Divider().overlay(ObsidianPalette.hairline)
+
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("After applying a quick command in Mini Assistant")
+                                .font(.caption.weight(.semibold))
+                            Text(assistantPrefs.miniAssistantStayOpenAfterApply
+                                 ? "Stays open so you can review the applied status or click Revert."
+                                 : "Auto-dismisses Mini Assistant immediately after Apply succeeds.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                        ObsidianRadioGroup(
+                            options: [true, false],
+                            selection: Binding(
+                                get: { assistantPrefs.miniAssistantStayOpenAfterApply },
+                                set: { assistantPrefs.miniAssistantStayOpenAfterApply = $0 }
+                            ),
+                            label: { $0 ? "Stay Open" : "Auto-Dismiss" },
+                            tint: ObsidianPalette.cyan
+                        )
+                    }
+
+                    Divider().overlay(ObsidianPalette.hairline)
+
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Show Assistant icon in menu bar")
+                                .font(.caption.weight(.semibold))
+                            Text("Adds a top menu bar toggle button for opening Mini Assistant.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        ObsidianToggleSwitch(
+                            isOn: Binding(
+                                get: { assistantPrefs.showMenuBarAssistantIcon },
+                                set: { assistantPrefs.showMenuBarAssistantIcon = $0 }
+                            ),
+                            tint: ObsidianPalette.cyan
+                        )
+                    }
+
+                    Divider().overlay(ObsidianPalette.hairline)
+
+                    // UI-03: Aurora Border Styling
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Aurora Border on Assistant & Mini Assistant")
+                                    .font(.caption.weight(.semibold))
+                                Text("Adds a subtle glowing aurora perimeter around both Assistant windows (pauses automatically with Reduced Motion or paused Backdrop).")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            ObsidianToggleSwitch(
+                                isOn: Binding(
+                                    get: { assistantPrefs.auroraBorderEnabled },
+                                    set: { assistantPrefs.auroraBorderEnabled = $0 }
+                                ),
+                                tint: ObsidianPalette.cyan
+                            )
+                        }
+
+                        if assistantPrefs.auroraBorderEnabled {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("AURORA BORDER STYLE")
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                ObsidianRadioGroup(
+                                    options: AssistantAuroraPreset.allCases,
+                                    selection: Binding(
+                                        get: { assistantPrefs.auroraBorderPreset },
+                                        set: { assistantPrefs.auroraBorderPreset = $0 }
+                                    ),
+                                    label: { $0.displayName },
+                                    tint: assistantPrefs.auroraBorderPreset.primaryColor
+                                )
+                            }
+
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Animate Aurora Flow")
+                                        .font(.caption.weight(.semibold))
+                                    Text("Subtly shifts the aurora gradient along the border when Backdrop motion is active.")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer()
+                                ObsidianToggleSwitch(
+                                    isOn: Binding(
+                                        get: { assistantPrefs.auroraAnimateBorder },
+                                        set: { assistantPrefs.auroraAnimateBorder = $0 }
+                                    ),
+                                    tint: assistantPrefs.auroraBorderPreset.primaryColor
+                                )
+                            }
+                        }
+                    }
+
+                    Divider().overlay(ObsidianPalette.hairline)
+
+                    // AS-03: Apple Foundation Models live readiness + setup help
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            let fmAvailable = contentState.foundationModelsAvailability.isAvailable
+                            Text("ON-DEVICE APPLE FOUNDATION MODELS")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                            let fmTint = fmAvailable ? ObsidianPalette.emerald : ObsidianPalette.amber
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(fmTint)
+                                    .frame(width: 6, height: 6)
+                                Text(fmAvailable ? "Ready" : "Unavailable")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(fmTint)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(fmTint.opacity(0.14), in: Capsule())
+                            .overlay(Capsule().strokeBorder(fmTint.opacity(0.42), lineWidth: 1))
+                            Spacer()
+                            ObsidianActionButton(
+                                title: "Refresh Status",
+                                symbol: "arrow.clockwise",
+                                tint: ObsidianPalette.cyan,
+                                compact: true
+                            ) {
+                                contentState.refreshFoundationModelsAvailability()
+                            }
+                        }
+
+                        if let unavailableReason = contentState.foundationModelsAvailability.unavailableReason {
+                            Text(unavailableReason)
+                                .font(.caption)
+                                .foregroundStyle(ObsidianPalette.amber)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text("Apple Intelligence on-device model is ready for open-ended configuration prompts (Layer 2). Instant deterministic commands (Layer 1) always work offline on macOS 14+.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        Text("To use on-device AI fallback (Layer 2), turn on Apple Intelligence in System Settings and accept Apple's on-device model terms if prompted.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        HStack(spacing: 8) {
+                            ObsidianActionButton(
+                                title: "Open Apple Intelligence & Siri Settings",
+                                symbol: "gearshape",
+                                tint: ObsidianPalette.teal,
+                                compact: true
+                            ) {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.Siri-Settings.extension") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                            Spacer()
+                        }
+                    }
+
+                    Divider().overlay(ObsidianPalette.hairline)
+
+                    HStack(spacing: 10) {
+                        ObsidianActionButton(
+                            title: "Open Full Assistant",
+                            symbol: "sparkles.rectangle.stack",
+                            tint: ObsidianPalette.cyan,
+                            filled: true,
+                            compact: true
+                        ) {
+                            _ = desktopStore.openOrFocusApp(.assistant)
+                        }
+                        ObsidianActionButton(
+                            title: "Toggle Mini Assistant",
+                            symbol: "pip",
+                            tint: ObsidianPalette.teal,
+                            compact: true
+                        ) {
+                            MiniAssistantWindowController.shared.toggle()
+                        }
+                        Spacer()
+                    }
+                }
+            }
+            .onAppear {
+                contentState.refreshFoundationModelsAvailability()
+            }
+        }
+    }
+
+    // MARK: - 8. Backup & Transfer
+
+    private var backupAndTransferContent: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            sectionHeader(
+                codeTag: "// SETTINGS BACKUP & PORTABILITY",
+                title: "Backup & Transfer",
+                subtitle: "Export personal .ssconfig backups or shareable presets, review diffs before importing, and roll back to your pre-import configuration."
+            )
+
+            ThemedSurfaceCard(themeStore: themeStore) {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 12) {
+                        TintedIconBadge(systemName: "externaldrive.badge.timemachine", color: ObsidianPalette.cyan, size: 30)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Portable Settings Bundles (.ssconfig / .ssconfig.enc)")
+                                .font(.headline)
+                            Text("Encrypted bundles use PBKDF2-HMAC-SHA256 + AES-GCM with SHA-256 payload verification.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+
+                    HStack(spacing: 10) {
+                        ObsidianActionButton(
+                            title: "Export Settings…",
+                            symbol: "square.and.arrow.up",
+                            tint: ObsidianPalette.cyan,
+                            filled: true
+                        ) {
+                            backupCoordinator.activeSheet = .export
+                        }
+
+                        ObsidianActionButton(
+                            title: "Import Settings…",
+                            symbol: "square.and.arrow.down",
+                            tint: ObsidianPalette.emerald
+                        ) {
+                            backupCoordinator.activeSheet = .importFile
+                        }
+
+                        ObsidianActionButton(
+                            title: "Restore Previous Settings",
+                            symbol: "arrow.uturn.backward.circle",
+                            tint: ObsidianPalette.amber
+                        ) {
+                            do {
+                                try backupCoordinator.restorePreviousSettings()
+                                appsModel.reload()
+                            } catch {
+                                backupCoordinator.activeSheet = nil
+                            }
+                        }
+                        .disabled(!backupCoordinator.hasRollbackSnapshot)
+                    }
+
+                    HStack(spacing: 10) {
+                        ObsidianActionButton(
+                            title: "Install shermanst CLI Link…",
+                            symbol: "terminal",
+                            tint: ObsidianPalette.teal,
+                            compact: true
+                        ) {
+                            backupCoordinator.activeSheet = .installCLI
+                        }
+                        ObsidianActionButton(
+                            title: "Open Assistant…",
+                            symbol: "sparkles.rectangle.stack",
+                            tint: ObsidianPalette.cyan,
+                            compact: true
+                        ) {
+                            _ = desktopStore.openOrFocusApp(.assistant)
+                        }
+                        Spacer()
+                    }
+
+                    Text(backupCoordinator.hasRollbackSnapshot
+                         ? "A 0600 pre-import rollback snapshot is ready in Application Support."
+                         : "Importing settings automatically saves a pre-import rollback snapshot before modifying any store.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    if let err = backupCoordinator.lastErrorMessage {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(ObsidianPalette.crimson)
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(ObsidianPalette.crimson)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(ObsidianPalette.crimson.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(ObsidianPalette.crimson.opacity(0.28), lineWidth: 1))
+                    } else if let status = backupCoordinator.lastImportMessage ?? backupCoordinator.lastExportMessage {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.seal.fill")
+                                .foregroundStyle(ObsidianPalette.emerald)
+                            Text(status)
+                                .font(.caption)
+                                .foregroundStyle(ObsidianPalette.emerald)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(ObsidianPalette.emerald.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(ObsidianPalette.emerald.opacity(0.28), lineWidth: 1))
+                    }
+                }
+            }
+
+            if !backupCoordinator.missingTCCPermissions.isEmpty {
+                ThemedSurfaceCard(themeStore: themeStore, borderOverride: ObsidianPalette.amber.opacity(0.45)) {
+                    HStack(spacing: 12) {
+                        TintedIconBadge(systemName: "checklist", color: ObsidianPalette.amber, size: 28)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("System Readiness: Missing macOS Permissions")
+                                .font(.subheadline.weight(.semibold))
+                            Text("macOS TCC grants (\(backupCoordinator.missingTCCPermissions.joined(separator: ", "))) never transfer in .ssconfig files. Grant them on this Mac if GUI supervision is needed.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                        ObsidianActionButton(
+                            title: "Open Readiness…",
+                            symbol: "checkmark.shield.fill",
+                            tint: ObsidianPalette.amber,
+                            compact: true
+                        ) {
+                            NotificationCenter.default.post(name: SpatialCommandNotifications.openStartupReadiness, object: nil)
+                        }
+                    }
+                }
+            }
+
+            ThemedSurfaceCard(themeStore: themeStore) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("// SECURITY BOUNDARIES")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(ObsidianPalette.amber)
+                    Text("Included: Themes, Atmosphere config, configurable shortcuts, Display & VM preset defaults, connection routing, and per-pair profiles (shareable presets strip local paths, hostnames, UUIDs, and SSH agent forwarding).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Never exported: HTTP bearer tokens, tunnel secrets, SSH private keys, passwords, biometric gate settings, active one-use approval tokens, VM disk binaries, sensitive-data grants, or macOS TCC permissions.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    // MARK: - 9. Updates
 
     private var updatesContent: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -420,7 +895,7 @@ struct SettingsAppContentView: View {
                     }
 
                     if let eval = updateChecker.evaluation {
-                        Divider().overlay(Color.white.opacity(0.08))
+                        Divider().overlay(ObsidianPalette.hairline)
                         HStack(spacing: 8) {
                             Image(systemName: eval.status == .updateAvailable ? "sparkles" : "checkmark.seal.fill")
                                 .foregroundStyle(eval.status == .updateAvailable ? ObsidianPalette.cyan : ObsidianPalette.emerald)
@@ -517,6 +992,20 @@ struct SettingsAppContentView: View {
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundStyle(ObsidianPalette.cyan)
 
+                    HStack(spacing: 12) {
+                        Text("Appearance")
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        ObsidianRadioGroup(
+                            options: AppAppearanceMode.allCases,
+                            selection: $themeStore.appearanceMode,
+                            label: { $0.displayName },
+                            tint: themeStore.accentColor
+                        )
+                        Spacer()
+                    }
+
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
                         ForEach(AppThemePreset.allCases) { preset in
                             Button {
@@ -528,7 +1017,7 @@ struct SettingsAppContentView: View {
                                         .frame(width: 28, height: 28)
                                         .overlay(
                                             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                                .strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
+                                                .strokeBorder(ObsidianPalette.hairlineStrong, lineWidth: 1)
                                         )
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(preset.displayName)
@@ -611,6 +1100,10 @@ struct SettingsAppContentView: View {
                         )
 
                         Spacer()
+
+                        ObsidianActionButton(title: "Reset Window Opacity", symbol: "circle.lefthalf.filled", tint: ObsidianPalette.cyan, compact: true) {
+                            desktopStore.resetAllWindowOpacities()
+                        }
 
                         ObsidianActionButton(title: "Reset Theme", tint: .secondary, compact: true) {
                             themeStore.resetDefaults()
@@ -1026,8 +1519,8 @@ struct SettingsAppContentView: View {
                                 .foregroundStyle(included ? kind.accentColor : .secondary)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
-                                .background(included ? kind.accentColor.opacity(0.16) : Color.white.opacity(0.04), in: Capsule())
-                                .overlay(Capsule().stroke(included ? kind.accentColor.opacity(0.55) : Color.white.opacity(0.08), lineWidth: 1))
+                                .background(included ? kind.accentColor.opacity(0.16) : ObsidianPalette.subtleFill, in: Capsule())
+                                .overlay(Capsule().stroke(included ? kind.accentColor.opacity(0.55) : ObsidianPalette.hairline, lineWidth: 1))
                             }
                             .buttonStyle(.plain)
                         }
@@ -1037,8 +1530,8 @@ struct SettingsAppContentView: View {
             }
         }
         .padding(10)
-        .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(isActive ? ObsidianPalette.teal.opacity(0.45) : Color.white.opacity(0.08), lineWidth: 1))
+        .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(isActive ? ObsidianPalette.teal.opacity(0.45) : ObsidianPalette.hairline, lineWidth: 1))
     }
 
     // MARK: - 3. Connections & Tunnel
@@ -1178,7 +1671,7 @@ struct SettingsAppContentView: View {
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
-                        .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 7))
+                        .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 7))
                     }
                 }
             }
@@ -1254,7 +1747,7 @@ struct SettingsAppContentView: View {
                     .toggleStyle(.obsidian(tint: ObsidianPalette.emerald))
                     .help("Automatically close the previous idle run and start a fresh Run directory whenever a new AI session begins")
 
-                    Divider().overlay(Color.white.opacity(0.08))
+                    Divider().overlay(ObsidianPalette.hairline)
 
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 10) {
@@ -1404,18 +1897,25 @@ struct SettingsAppContentView: View {
                         Spacer()
                     }
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("SESSION DURATION (ALL 6 PARITY OPTIONS)")
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("SESSION DURATION (PRESETS OR CUSTOM)")
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                             .foregroundStyle(.secondary)
-                        ObsidianRadioGroup(
+                        ObsidianOptionalRadioGroup(
                             options: SupervisedGUISessionDuration.allCases,
-                            selection: Binding(
-                                get: { appsModel.selectedDuration },
-                                set: { appsModel.updateSessionDuration($0) }
-                            ),
+                            selection: appsModel.selectedGUIDurationPreset,
+                            onSelect: { appsModel.updateSessionDuration($0) },
                             label: { $0.displayName },
                             tint: ObsidianPalette.amber
+                        )
+                        ObsidianCustomDurationInputRow(
+                            valueText: $appsModel.customGUIDurationValueText,
+                            unit: appsModel.customGUIDurationUnit,
+                            onChangeUnit: { appsModel.setCustomGUIDurationUnit($0) },
+                            effectiveSeconds: appsModel.guiSessionDurationSeconds,
+                            errorMessage: appsModel.customGUIDurationError,
+                            tint: ObsidianPalette.amber,
+                            onCommit: { appsModel.applyCustomGUIDurationFromInput() }
                         )
                     }
 
@@ -1431,26 +1931,33 @@ struct SettingsAppContentView: View {
                             menuController: .shared,
                             conflictsWith: { SupervisedGUIPolicyStore.shared.effectiveMiniHUDHotkey },
                             onRecord: { appsModel.updateCustomKillSwitchShortcut($0) },
-                            onReset: { appsModel.resetKillSwitchToDefault() }
+                            onReset: { appsModel.resetKillSwitchToDefault() },
+                            onClear: { appsModel.clearKillSwitchShortcut() }
                         )
                     }
 
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
                         Text("ACTION BUDGET GUARDRAIL")
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                             .foregroundStyle(.secondary)
-                        ObsidianRadioGroup(
+                        ObsidianOptionalRadioGroup(
                             options: SupervisedGUIActionBudget.allCases,
-                            selection: Binding(
-                                get: { appsModel.selectedActionBudget },
-                                set: { appsModel.updateActionBudget($0) }
-                            ),
+                            selection: appsModel.selectedGUIBudgetPreset,
+                            onSelect: { appsModel.updateActionBudget($0) },
                             label: { $0.displayName },
                             tint: ObsidianPalette.cyan
                         )
+                        ObsidianCustomBudgetInputRow(
+                            valueText: $appsModel.customGUIBudgetText,
+                            unitNoun: "actions",
+                            effectiveCount: appsModel.guiActionBudgetCount,
+                            errorMessage: appsModel.customGUIBudgetError,
+                            tint: ObsidianPalette.cyan,
+                            onCommit: { appsModel.applyCustomGUIBudgetFromInput() }
+                        )
                     }
 
-                    Divider().overlay(Color.white.opacity(0.08))
+                    Divider().overlay(ObsidianPalette.hairline)
 
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -1489,7 +1996,7 @@ struct SettingsAppContentView: View {
                     }
 
                     if let sshManager = sshConnectionManager {
-                        Divider().overlay(Color.white.opacity(0.08))
+                        Divider().overlay(ObsidianPalette.hairline)
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Remote SSH Targets (\(sshManager.profiles.count))")
@@ -1606,7 +2113,7 @@ private struct MiniHUDAndSecuritySettingsContainer: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
-                    Divider().overlay(Color.white.opacity(0.08))
+                    Divider().overlay(ObsidianPalette.hairline)
 
                     Toggle(
                         "Auto-show Mini HUD on AI activity & approvals",
@@ -1632,7 +2139,7 @@ private struct MiniHUDAndSecuritySettingsContainer: View {
                             defaultSymbol: MiniHUDHotkeyShortcut.controlOptionM.displaySymbol,
                             tint: ObsidianPalette.cyan,
                             menuController: .shared,
-                            conflictsWith: { SupervisedGUIPolicyStore.shared.effectiveKillSwitchShortcut },
+                            conflictsWith: { SupervisedGUIPolicyStore.shared.effectiveKillSwitchShortcutForMatching },
                             onRecord: { securityModel.updateCustomMiniHUDHotkey($0) },
                             onReset: { securityModel.resetMiniHUDHotkeyToDefault() },
                             onClear: { securityModel.clearMiniHUDHotkey() }
@@ -1729,7 +2236,7 @@ private struct TerminalSupervisionSettingsContainer: View {
                         )
                     }
 
-                    Divider().overlay(Color.white.opacity(0.08))
+                    Divider().overlay(ObsidianPalette.hairline)
 
                     Toggle(
                         "Require local approval for non-routine commands",
@@ -1740,38 +2247,51 @@ private struct TerminalSupervisionSettingsContainer: View {
                     )
                     .toggleStyle(.obsidian(tint: ObsidianPalette.amber))
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("SESSION DURATION")
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("SESSION DURATION (PRESETS OR CUSTOM)")
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                             .foregroundStyle(.secondary)
-                        ObsidianRadioGroup(
+                        ObsidianOptionalRadioGroup(
                             options: SupervisedTerminalSessionDuration.allCases,
-                            selection: Binding(
-                                get: { securityModel.terminalSessionDuration },
-                                set: { securityModel.setTerminalSessionDuration($0) }
-                            ),
+                            selection: securityModel.selectedTerminalDurationPreset,
+                            onSelect: { securityModel.setTerminalSessionDuration($0) },
                             label: { $0.displayName },
                             tint: ObsidianPalette.teal
                         )
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("COMMAND BUDGET GUARDRAIL")
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                        ObsidianRadioGroup(
-                            options: SupervisedTerminalCommandBudget.allCases,
-                            selection: Binding(
-                                get: { securityModel.terminalCommandBudget },
-                                set: { securityModel.setTerminalCommandBudget($0) }
-                            ),
-                            label: { $0.displayName },
-                            tint: ObsidianPalette.cyan
+                        ObsidianCustomDurationInputRow(
+                            valueText: $securityModel.customTerminalDurationValueText,
+                            unit: securityModel.customTerminalDurationUnit,
+                            onChangeUnit: { securityModel.setCustomTerminalDurationUnit($0) },
+                            effectiveSeconds: securityModel.terminalSessionDurationSeconds,
+                            errorMessage: securityModel.customTerminalDurationError,
+                            tint: ObsidianPalette.teal,
+                            onCommit: { securityModel.applyCustomTerminalDurationFromInput() }
                         )
                     }
 
-                    Text(securityModel.terminalSessionDuration.isSessionModeEnabled
-                         ? "When an AI runs a non-routine terminal command, you approve once for \(securityModel.terminalSessionDuration.longDisplayName). Subsequent commands run without re-prompting until the timer expires or the budget pauses."
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("COMMAND BUDGET GUARDRAIL")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        ObsidianOptionalRadioGroup(
+                            options: SupervisedTerminalCommandBudget.allCases,
+                            selection: securityModel.selectedTerminalBudgetPreset,
+                            onSelect: { securityModel.setTerminalCommandBudget($0) },
+                            label: { $0.displayName },
+                            tint: ObsidianPalette.cyan
+                        )
+                        ObsidianCustomBudgetInputRow(
+                            valueText: $securityModel.customTerminalBudgetText,
+                            unitNoun: "cmds",
+                            effectiveCount: securityModel.terminalCommandBudgetCount,
+                            errorMessage: securityModel.customTerminalBudgetError,
+                            tint: ObsidianPalette.cyan,
+                            onCommit: { securityModel.applyCustomTerminalBudgetFromInput() }
+                        )
+                    }
+
+                    Text(securityModel.terminalSessionDurationSeconds > 0
+                         ? "When an AI runs a non-routine terminal command, you approve once for \(SupervisedDurationUnit.formatLongDuration(seconds: securityModel.terminalSessionDurationSeconds)). Subsequent commands run without re-prompting until the timer expires or the budget pauses."
                          : "Per-command mode: every non-routine terminal command prompts for individual one-use approval.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -1850,7 +2370,7 @@ private struct TerminalSupervisionSettingsContainer: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
-                    Divider().overlay(Color.white.opacity(0.08))
+                    Divider().overlay(ObsidianPalette.hairline)
 
                     Toggle(
                         "Forward macOS SSH agent (SSH_AUTH_SOCK) to approved terminal commands",
@@ -1892,7 +2412,7 @@ private struct TerminalSupervisionSettingsContainer: View {
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
-                        .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 7))
+                        .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 7))
                     }
 
                     HStack(spacing: 8) {

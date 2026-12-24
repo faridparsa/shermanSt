@@ -49,9 +49,9 @@ final class ApprovalNotificationCoordinator: NSObject, UNUserNotificationCenterD
     static func compactTitle(for challenge: ApprovalChallenge) -> String {
         switch challenge.requirement {
         case let .supervisedTerminalSession(durationSeconds):
-            return "Terminal Session (\(durationSeconds / 60)m)"
+            return "Terminal Session (\(SupervisedDurationUnit.formatCompactDuration(seconds: durationSeconds)))"
         case let .supervisedGUISession(durationSeconds):
-            return "GUI Session (\(durationSeconds / 60)m)"
+            return "GUI Session (\(SupervisedDurationUnit.formatCompactDuration(seconds: durationSeconds)))"
         case let .criticalSecuritySetting(setting):
             return "Security Setting: \(setting)"
         case .permanentDeletion:

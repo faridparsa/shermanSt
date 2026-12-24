@@ -151,11 +151,11 @@ struct GovernanceTelemetryAppView: View {
                         .contentShape(Rectangle())
                         .background(
                             Capsule()
-                                .fill(isSelected ? ObsidianPalette.emerald.opacity(0.16) : Color.white.opacity(0.04))
+                                .fill(isSelected ? ObsidianPalette.emerald.opacity(0.16) : ObsidianPalette.subtleFill)
                         )
                         .overlay(
                             Capsule()
-                                .stroke(isSelected ? ObsidianPalette.emerald.opacity(0.55) : Color.white.opacity(0.08), lineWidth: 1)
+                                .stroke(isSelected ? ObsidianPalette.emerald.opacity(0.55) : ObsidianPalette.hairline, lineWidth: 1)
                         )
                     }
                     .buttonStyle(.plain)
@@ -279,8 +279,8 @@ struct GovernanceTelemetryAppView: View {
                 )
             }
             .padding(10)
-            .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.white.opacity(0.08), lineWidth: 1))
+            .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(ObsidianPalette.hairline, lineWidth: 1))
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("// SUBSYSTEM READINGS")
@@ -398,8 +398,8 @@ struct GovernanceTelemetryAppView: View {
                 }
             }
             .padding(10)
-            .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.white.opacity(0.08), lineWidth: 1))
+            .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(ObsidianPalette.hairline, lineWidth: 1))
 
             if let activeSession = hudController.activeSession {
                 VStack(alignment: .leading, spacing: 6) {
@@ -599,7 +599,7 @@ struct GovernanceTelemetryAppView: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 7))
+            .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 7))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -717,7 +717,7 @@ struct GovernanceTelemetryAppView: View {
                 .overlay(Capsule().stroke(color.opacity(0.35), lineWidth: 1))
         }
         .padding(9)
-        .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 8))
+        .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(color.opacity(0.20), lineWidth: 1))
     }
 
@@ -752,7 +752,7 @@ struct GovernanceTelemetryAppView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(20)
-                .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 9))
+                .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 9))
             } else {
                 VStack(spacing: 6) {
                     ForEach(toolLatencyBreakdown) { row in
@@ -778,8 +778,8 @@ struct GovernanceTelemetryAppView: View {
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 7))
-                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.07), lineWidth: 1))
+                        .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 7))
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(ObsidianPalette.hairline, lineWidth: 1))
                     }
                 }
             }
@@ -809,7 +809,7 @@ struct GovernanceTelemetryAppView: View {
                     }
                 }
                 .padding(10)
-                .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 9))
+                .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 9))
                 .overlay(RoundedRectangle(cornerRadius: 9).stroke(ObsidianPalette.cyan.opacity(0.22), lineWidth: 1))
 
                 HStack {
@@ -826,7 +826,7 @@ struct GovernanceTelemetryAppView: View {
                     }
                 }
                 .padding(10)
-                .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 9))
+                .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 9))
                 .overlay(RoundedRectangle(cornerRadius: 9).stroke(ObsidianPalette.emerald.opacity(0.22), lineWidth: 1))
 
                 HStack {
@@ -847,7 +847,7 @@ struct GovernanceTelemetryAppView: View {
                     }
                 }
                 .padding(10)
-                .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 9))
+                .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 9))
                 .overlay(RoundedRectangle(cornerRadius: 9).stroke(ObsidianPalette.teal.opacity(0.22), lineWidth: 1))
 
                 HStack {
@@ -865,7 +865,7 @@ struct GovernanceTelemetryAppView: View {
                     }
                 }
                 .padding(10)
-                .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 9))
+                .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 9))
                 .overlay(RoundedRectangle(cornerRadius: 9).stroke(ObsidianPalette.crimson.opacity(0.22), lineWidth: 1))
             }
         }
@@ -1138,7 +1138,7 @@ private struct RemoteSSHSubsystemRow: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 7))
+            .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 7))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1170,7 +1170,7 @@ private struct ActiveProjectSubsystemRow: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 7))
+        .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 7))
     }
 }
 
@@ -1209,7 +1209,7 @@ private struct RemoteSSHGuardrailRow: View {
                 .overlay(Capsule().stroke(color.opacity(0.35), lineWidth: 1))
         }
         .padding(9)
-        .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 8))
+        .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(color.opacity(0.20), lineWidth: 1))
     }
 }

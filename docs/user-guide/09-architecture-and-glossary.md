@@ -53,10 +53,10 @@ This defense works within macOS Window Server and Accessibility boundaries. For 
 
 Sherman St compiles under Swift 6 strict concurrency with `-warnings-as-errors` and zero third-party runtime dependencies. The repository includes executable test suites:
 
-- **29 core invariant suites** (`Tests/ShermanStCoreChecks`, `scripts/verify-core.sh`): commit-authority linearizability, replay protection, `O_NOFOLLOW` containment, profile isolation, browser domain rules, and audit bundle hashing.
-- **163 Agent VM and PiP invariants**: target routing, fail-closed VM/SSH isolation, SSH endpoint parsing, and strict-default posture resets.
-- **108 local MCP E2E checks + 62-tool stdio check** (`scripts/verify-mcp-stdio.sh`): JSON-RPC admission, 62-tool catalog verification, window filtering, Virtual Display coordinate normalization, and approval bindings.
-- **31 GUI + 21 app/terminal + 19 Linux guest checks**: anti-self-approval rules, app allowlists, terminal command classification, and the Python Linux guest agent self-test suite.
+- **34 core invariant suites** (`Tests/ShermanStCoreChecks`, `scripts/verify-core.sh`): commit-authority linearizability, replay protection, `O_NOFOLLOW` containment, profile isolation, browser domain rules, `.ssconfig` bundles, admin CLI protocol, policy proposals, deterministic translation, and Assistant command schemas.
+- **180 Agent VM and PiP invariants**: target routing, fail-closed VM/SSH isolation, SSH endpoint parsing, appearance settings, and strict-default posture resets.
+- **108 local MCP E2E checks and 62-tool stdio check** (`scripts/verify-mcp-stdio.sh`): JSON-RPC admission, 62-tool catalog verification, window filtering, Virtual Display coordinate normalization, and approval bindings.
+- **31 GUI checks and 21 Linux guest agent checks**: anti-self-approval rules, app allowlists, terminal command classification, and the Python Linux guest agent self-test suite.
 
 These suites verify implementation invariants and catch regressions across releases. They are not a formal mathematical proof or an independent third-party security audit.
 

@@ -103,10 +103,10 @@ struct SecurityMonitorAppView: View {
             Divider().overlay(ObsidianPalette.crimson.opacity(0.24))
 
             leasesStrip
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(ObsidianPalette.hairline)
 
             filterToolbar
-            Divider().overlay(Color.white.opacity(0.06))
+            Divider().overlay(ObsidianPalette.hairline)
 
             if combinedEvents.isEmpty {
                 VStack(spacing: 10) {
@@ -149,7 +149,7 @@ struct SecurityMonitorAppView: View {
                             }
                             .padding(9)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+                            .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8))
                             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(event.severityColor.opacity(0.24), lineWidth: 1))
                         }
                     }
@@ -199,7 +199,7 @@ struct SecurityMonitorAppView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .background(Color.white.opacity(0.03))
+        .background(ObsidianPalette.subtleFill)
     }
 
     private var leasesStrip: some View {
@@ -287,8 +287,8 @@ struct SecurityMonitorAppView: View {
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
                         .contentShape(Rectangle())
-                        .background(selected ? ObsidianPalette.crimson.opacity(0.20) : Color.white.opacity(0.04), in: Capsule())
-                        .overlay(Capsule().strokeBorder(selected ? ObsidianPalette.crimson.opacity(0.55) : Color.white.opacity(0.10), lineWidth: 1))
+                        .background(selected ? ObsidianPalette.crimson.opacity(0.20) : ObsidianPalette.subtleFill, in: Capsule())
+                        .overlay(Capsule().strokeBorder(selected ? ObsidianPalette.crimson.opacity(0.55) : ObsidianPalette.hairline, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
                 .focusEffectDisabled()

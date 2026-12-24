@@ -186,10 +186,10 @@ struct RunInspectorAppView: View {
             if let ref = model.activeRunRef {
                 if let run = model.loadedRun {
                     inspectorRunBriefCard(run: run, ref: ref)
-                    Divider().overlay(Color.white.opacity(0.08))
+                    Divider().overlay(ObsidianPalette.hairline)
                 }
                 tabStrip
-                Divider().overlay(Color.white.opacity(0.08))
+                Divider().overlay(ObsidianPalette.hairline)
 
                 switch model.selectedTab {
                 case .trace:
@@ -209,12 +209,32 @@ struct RunInspectorAppView: View {
                 model.load(runRef: initialRunRef, using: workspaceManager)
             }
         }
-        .sheet(item: $model.presentedExport) { item in
-            RunExportSheetView(
-                scope: item.scope,
-                workspaceManager: workspaceManager,
-                onDismiss: { model.presentedExport = nil }
-            )
+        .onChange(of: model.presentedExport?.id) { _, _ in
+            if let item = model.presentedExport {
+                ObsidianFloatingWindowRegistry.shared.present(
+                    id: "inspector-run-export",
+                    title: "Export Run / Project",
+                    subtitle: "UTILITY WINDOW",
+                    symbolName: "square.and.arrow.up.fill",
+                    accentColor: ObsidianPalette.cyan,
+                    defaultSize: CGSize(width: 560, height: 540),
+                    minSize: CGSize(width: 480, height: 420),
+                    onDidClose: {
+                        model.presentedExport = nil
+                    }
+                ) { closeFn in
+                    RunExportSheetView(
+                        scope: item.scope,
+                        workspaceManager: workspaceManager,
+                        onDismiss: {
+                            model.presentedExport = nil
+                            closeFn()
+                        }
+                    )
+                }
+            } else {
+                ObsidianFloatingWindowRegistry.shared.close(id: "inspector-run-export")
+            }
         }
     }
 
@@ -305,7 +325,7 @@ struct RunInspectorAppView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color.white.opacity(0.03))
+        .background(ObsidianPalette.subtleFill)
     }
 
     private var tabStrip: some View {
@@ -335,7 +355,7 @@ struct RunInspectorAppView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(Color.white.opacity(0.015))
+        .background(ObsidianPalette.subtleFill)
     }
 
     private var traceTabView: some View {
@@ -362,7 +382,7 @@ struct RunInspectorAppView: View {
             .padding(.vertical, 7)
             .background(Color.black.opacity(0.25))
 
-            Divider().overlay(Color.white.opacity(0.06))
+            Divider().overlay(ObsidianPalette.hairline)
 
             if model.filteredTraceSteps.isEmpty {
                 VStack(spacing: 8) {
@@ -444,7 +464,7 @@ struct RunInspectorAppView: View {
                             .padding(9)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .contentShape(Rectangle())
-                            .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+                            .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8)
                                     .strokeBorder((isErr ? ObsidianPalette.crimson : ObsidianPalette.cyan).opacity(0.22), lineWidth: 1)
@@ -496,8 +516,8 @@ struct RunInspectorAppView: View {
                                 .padding(8)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .contentShape(Rectangle())
-                                .background(selected ? ObsidianPalette.teal.opacity(0.18) : Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 7))
-                                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(selected ? ObsidianPalette.teal.opacity(0.45) : Color.white.opacity(0.08), lineWidth: 1))
+                                .background(selected ? ObsidianPalette.teal.opacity(0.18) : ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 7))
+                                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(selected ? ObsidianPalette.teal.opacity(0.45) : ObsidianPalette.hairline, lineWidth: 1))
                                 .onTapGesture {
                                     model.selectTerminalEntry(entry.relativePath, using: workspaceManager)
                                 }
@@ -574,8 +594,8 @@ struct RunInspectorAppView: View {
                             .padding(8)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .contentShape(Rectangle())
-                            .background(selected ? ObsidianPalette.cyan.opacity(0.14) : Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(selected ? ObsidianPalette.cyan.opacity(0.45) : Color.white.opacity(0.08), lineWidth: 1))
+                            .background(selected ? ObsidianPalette.cyan.opacity(0.14) : ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(selected ? ObsidianPalette.cyan.opacity(0.45) : ObsidianPalette.hairline, lineWidth: 1))
                             .onTapGesture(count: 2) {
                                 model.selectedArtifactPath = entry.relativePath
                                 onOpenArtifactPreview(entry.relativePath, entry.name)
@@ -673,8 +693,8 @@ struct RunInspectorAppView: View {
                                 .padding(9)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .contentShape(Rectangle())
-                                .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
-                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+                                .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ObsidianPalette.hairline, lineWidth: 1))
                             }
                             .buttonStyle(.plain)
                         }

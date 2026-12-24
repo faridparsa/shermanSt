@@ -21,6 +21,8 @@ func runTerminalEnvironmentPolicyChecks() -> Int {
         "PWD=/Volumes/Work",
         "TMPDIR=/private/tmp/shermanst-operation-001"
     ], "child envp is exact, deterministic, and excludes inherited extras")
+    check(!clean.entries.contains { $0.hasPrefix("\(AdminCLIProtocol.adminSocketEnvironmentKey)=") },
+          "admin socket path variable is never included in terminal child environment")
     check(clean.startupMode == .clean, "clean startup mode is retained as operation metadata")
     check((try? clean.arguments(for: "pwd")) == ["-f", "-c", "pwd"],
           "clean startup mode explicitly disables user Zsh startup files")

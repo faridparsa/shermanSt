@@ -319,6 +319,7 @@ final class SupervisedGUIPolicyStore: @unchecked Sendable {
     static let sensitiveAppDenylistDefaultsKey = "gui.sensitiveAppDenylist"
     static let killSwitchShortcutDefaultsKey = "gui.killSwitchShortcut"
     static let killSwitchCustomShortcutDefaultsKey = "gui.killSwitchCustomShortcut"
+    static let killSwitchEnabledDefaultsKey = "gui.killSwitchEnabled"
     static let killSwitchDidChangeNotification = Notification.Name("ShermanSt.killSwitchShortcutDidChange")
     static let miniHUDCustomHotkeyDefaultsKey = "miniHUD.customHotkeyShortcut"
     static let executionTargetModeDefaultsKey = "gui.executionTargetMode"
@@ -349,57 +350,89 @@ final class SupervisedGUIPolicyStore: @unchecked Sendable {
         self.defaults = defaults
     }
 
-    var sessionDuration: SupervisedGUISessionDuration {
+    var sessionDurationSeconds: Int {
         get {
             lock.lock(); defer { lock.unlock() }
             if defaults.object(forKey: Self.sessionDurationDefaultsKey) == nil {
-                return .tenMinutes
+                return SupervisedGUISessionDuration.tenMinutes.rawValue
             }
-            let raw = defaults.integer(forKey: Self.sessionDurationDefaultsKey)
-            return SupervisedGUISessionDuration(rawValue: raw) ?? .tenMinutes
+            return max(0, defaults.integer(forKey: Self.sessionDurationDefaultsKey))
         }
         set {
             lock.lock(); defer { lock.unlock() }
-            defaults.set(newValue.rawValue, forKey: Self.sessionDurationDefaultsKey)
+            defaults.set(max(0, newValue), forKey: Self.sessionDurationDefaultsKey)
+        }
+    }
+
+    var sessionDuration: SupervisedGUISessionDuration {
+        get {
+            SupervisedGUISessionDuration(rawValue: sessionDurationSeconds) ?? .tenMinutes
+        }
+        set {
+            sessionDurationSeconds = newValue.rawValue
+        }
+    }
+
+    var actionBudgetCount: Int {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            return max(0, defaults.integer(forKey: Self.actionBudgetDefaultsKey))
+        }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            defaults.set(max(0, newValue), forKey: Self.actionBudgetDefaultsKey)
         }
     }
 
     var actionBudget: SupervisedGUIActionBudget {
         get {
+            SupervisedGUIActionBudget(rawValue: actionBudgetCount) ?? .unlimited
+        }
+        set {
+            actionBudgetCount = newValue.rawValue
+        }
+    }
+
+    var terminalSessionDurationSeconds: Int {
+        get {
             lock.lock(); defer { lock.unlock() }
-            let raw = defaults.integer(forKey: Self.actionBudgetDefaultsKey)
-            return SupervisedGUIActionBudget(rawValue: raw) ?? .unlimited
+            if defaults.object(forKey: Self.terminalSessionDurationDefaultsKey) == nil {
+                return SupervisedTerminalSessionDuration.tenMinutes.rawValue
+            }
+            return max(0, defaults.integer(forKey: Self.terminalSessionDurationDefaultsKey))
         }
         set {
             lock.lock(); defer { lock.unlock() }
-            defaults.set(newValue.rawValue, forKey: Self.actionBudgetDefaultsKey)
+            defaults.set(max(0, newValue), forKey: Self.terminalSessionDurationDefaultsKey)
         }
     }
 
     var terminalSessionDuration: SupervisedTerminalSessionDuration {
         get {
+            SupervisedTerminalSessionDuration(rawValue: terminalSessionDurationSeconds) ?? .tenMinutes
+        }
+        set {
+            terminalSessionDurationSeconds = newValue.rawValue
+        }
+    }
+
+    var terminalCommandBudgetCount: Int {
+        get {
             lock.lock(); defer { lock.unlock() }
-            if defaults.object(forKey: Self.terminalSessionDurationDefaultsKey) == nil {
-                return .tenMinutes
-            }
-            let raw = defaults.integer(forKey: Self.terminalSessionDurationDefaultsKey)
-            return SupervisedTerminalSessionDuration(rawValue: raw) ?? .tenMinutes
+            return max(0, defaults.integer(forKey: Self.terminalCommandBudgetDefaultsKey))
         }
         set {
             lock.lock(); defer { lock.unlock() }
-            defaults.set(newValue.rawValue, forKey: Self.terminalSessionDurationDefaultsKey)
+            defaults.set(max(0, newValue), forKey: Self.terminalCommandBudgetDefaultsKey)
         }
     }
 
     var terminalCommandBudget: SupervisedTerminalCommandBudget {
         get {
-            lock.lock(); defer { lock.unlock() }
-            let raw = defaults.integer(forKey: Self.terminalCommandBudgetDefaultsKey)
-            return SupervisedTerminalCommandBudget(rawValue: raw) ?? .unlimited
+            SupervisedTerminalCommandBudget(rawValue: terminalCommandBudgetCount) ?? .unlimited
         }
         set {
-            lock.lock(); defer { lock.unlock() }
-            defaults.set(newValue.rawValue, forKey: Self.terminalCommandBudgetDefaultsKey)
+            terminalCommandBudgetCount = newValue.rawValue
         }
     }
 
@@ -523,6 +556,22 @@ final class SupervisedGUIPolicyStore: @unchecked Sendable {
         }
     }
 
+    var isKillSwitchHotkeyEnabled: Bool {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            if defaults.object(forKey: Self.killSwitchEnabledDefaultsKey) == nil {
+                return true
+            }
+            return defaults.bool(forKey: Self.killSwitchEnabledDefaultsKey)
+        }
+        set {
+            lock.lock()
+            defaults.set(newValue, forKey: Self.killSwitchEnabledDefaultsKey)
+            lock.unlock()
+            NotificationCenter.default.post(name: Self.killSwitchDidChangeNotification, object: nil)
+        }
+    }
+
     var killSwitchShortcut: EmergencyKillSwitchShortcut {
         get {
             lock.lock(); defer { lock.unlock() }
@@ -536,6 +585,7 @@ final class SupervisedGUIPolicyStore: @unchecked Sendable {
             lock.lock()
             defaults.set(newValue.rawValue, forKey: Self.killSwitchShortcutDefaultsKey)
             defaults.removeObject(forKey: Self.killSwitchCustomShortcutDefaultsKey)
+            defaults.set(true, forKey: Self.killSwitchEnabledDefaultsKey)
             lock.unlock()
             NotificationCenter.default.post(name: Self.killSwitchDidChangeNotification, object: nil)
         }
@@ -551,6 +601,7 @@ final class SupervisedGUIPolicyStore: @unchecked Sendable {
             lock.lock()
             if let newValue, let encoded = try? JSONEncoder().encode(newValue) {
                 defaults.set(encoded, forKey: Self.killSwitchCustomShortcutDefaultsKey)
+                defaults.set(true, forKey: Self.killSwitchEnabledDefaultsKey)
             } else {
                 defaults.removeObject(forKey: Self.killSwitchCustomShortcutDefaultsKey)
             }
@@ -567,8 +618,25 @@ final class SupervisedGUIPolicyStore: @unchecked Sendable {
         return CustomRecordedShortcut(keyCode: preset.keyCode, modifierFlags: preset.modifierFlags, displaySymbol: preset.displaySymbol)
     }
 
+    var effectiveKillSwitchShortcutForMatching: CustomRecordedShortcut? {
+        guard isKillSwitchHotkeyEnabled else { return nil }
+        return effectiveKillSwitchShortcut
+    }
+
+    var effectiveKillSwitchDisplaySymbol: String {
+        isKillSwitchHotkeyEnabled ? effectiveKillSwitchShortcut.displaySymbol : "Off"
+    }
+
     func resetKillSwitchToDefault() {
         killSwitchShortcut = .controlOptionK
+    }
+
+    func clearKillSwitchShortcut() {
+        lock.lock()
+        defaults.set(false, forKey: Self.killSwitchEnabledDefaultsKey)
+        defaults.removeObject(forKey: Self.killSwitchCustomShortcutDefaultsKey)
+        lock.unlock()
+        NotificationCenter.default.post(name: Self.killSwitchDidChangeNotification, object: nil)
     }
 
     var executionTargetMode: ExecutionTargetMode {
@@ -675,6 +743,11 @@ final class SupervisedGUIPolicyStore: @unchecked Sendable {
     func resetSensitiveDenylistToDefaults() {
         lock.lock(); defer { lock.unlock() }
         defaults.removeObject(forKey: Self.sensitiveAppDenylistDefaultsKey)
+    }
+
+    func replaceSensitiveBundleIdentifiers(_ bundleIdentifiers: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        defaults.set(Self.sanitizeBundleList(bundleIdentifiers), forKey: Self.sensitiveAppDenylistDefaultsKey)
     }
 
     func currentSensitivePolicy() -> SupervisedGUISensitiveAppPolicy {

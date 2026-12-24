@@ -68,7 +68,7 @@ final class GlobalMiniHUDHotkeyService: ObservableObject {
         activeShortcut = policyStore.miniHUDHotkeyShortcut
         let effective = policyStore.effectiveMiniHUDHotkey
         activeEffectiveHotkey = effective
-        let killSwitch = policyStore.effectiveKillSwitchShortcut
+        let killSwitch = policyStore.effectiveKillSwitchShortcutForMatching
 
         guard let effective else {
             isRegistered = false
@@ -76,7 +76,7 @@ final class GlobalMiniHUDHotkeyService: ObservableObject {
             return
         }
 
-        if effective == killSwitch {
+        if let killSwitch, effective == killSwitch {
             isRegistered = false
             registrationConflictMessage = "\(effective.displaySymbol) conflicts with the Emergency Kill-Switch (\(killSwitch.displaySymbol)). Choose a different shortcut."
             return

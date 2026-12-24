@@ -67,10 +67,10 @@ struct ActivityAndApprovalsView: View {
                             .padding(.horizontal, 9)
                             .padding(.vertical, 5)
                             .contentShape(Rectangle())
-                            .background(isSelected ? tint.opacity(0.14) : Color.white.opacity(0.03), in: Capsule())
+                            .background(isSelected ? tint.opacity(0.14) : ObsidianPalette.subtleFill, in: Capsule())
                             .overlay(
                                 Capsule().strokeBorder(
-                                    isSelected ? tint.opacity(0.45) : Color.white.opacity(0.08),
+                                    isSelected ? tint.opacity(0.45) : ObsidianPalette.hoverFill,
                                     lineWidth: 1
                                 )
                             )
@@ -83,7 +83,7 @@ struct ActivityAndApprovalsView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
-            .background(Color.white.opacity(0.02))
+            .background(ObsidianPalette.subtleFill)
 
             Divider()
                 .overlay(ObsidianPalette.cyan.opacity(0.18))

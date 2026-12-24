@@ -526,6 +526,7 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
         sensitiveAppReason: String?,
         nonAllowlistedAppReason: String? = nil,
         requestedSessionDuration: SupervisedGUISessionDuration = .tenMinutes,
+        requestedDurationSeconds: Int? = nil,
         actionBudgetLimit: Int? = nil,
         consumeActionBudget: Bool = false,
         now: Date = Date()
@@ -549,18 +550,20 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
             return .requirePerActionApproval(reason: nonAllowlistedAppReason)
         }
 
+        let effectiveRequestedSeconds = max(0, requestedDurationSeconds ?? requestedSessionDuration.rawValue)
+
         guard let session = activeGUISessions[scopeID] else {
-            guard requestedSessionDuration.isSessionModeEnabled else {
+            guard effectiveRequestedSeconds > 0 else {
                 return .requirePerActionApproval(reason: "Per-command GUI supervision requires individual approval for this action.")
             }
-            return .requireSessionApproval(durationSeconds: requestedSessionDuration.rawValue)
+            return .requireSessionApproval(durationSeconds: effectiveRequestedSeconds)
         }
         guard session.isActive(at: now) else {
             activeGUISessions.removeValue(forKey: scopeID)
-            guard requestedSessionDuration.isSessionModeEnabled else {
+            guard effectiveRequestedSeconds > 0 else {
                 return .requirePerActionApproval(reason: "Per-command GUI supervision requires individual approval for this action.")
             }
-            return .requireSessionApproval(durationSeconds: requestedSessionDuration.rawValue)
+            return .requireSessionApproval(durationSeconds: effectiveRequestedSeconds)
         }
         if session.isPaused {
             return .sessionPaused
@@ -604,10 +607,31 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
         actionBudget: Int? = nil,
         now: Date = Date()
     ) -> SupervisedGUISessionSnapshot? {
+        startApprovedGUISession(
+            scopeID: scopeID,
+            approvalID: approvalID,
+            requestID: requestID,
+            binding: binding,
+            durationSeconds: duration.rawValue,
+            actionBudget: actionBudget,
+            now: now
+        )
+    }
+
+    @discardableResult
+    package func startApprovedGUISession(
+        scopeID: ProfileScopeID = .defaultScope,
+        approvalID: String,
+        requestID: String,
+        binding: ApprovalBinding,
+        durationSeconds: Int,
+        actionBudget: Int? = nil,
+        now: Date = Date()
+    ) -> SupervisedGUISessionSnapshot? {
         lock.lock(); defer { lock.unlock() }
-        guard duration.isSessionModeEnabled,
+        guard durationSeconds > 0,
               case let .supervisedGUISession(bindingDuration, _, _) = binding,
-              bindingDuration == duration.rawValue,
+              bindingDuration == durationSeconds,
               var approval = approvals[approvalID],
               approval.state == .approved,
               approval.challenge.requestID == requestID,
@@ -622,7 +646,7 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
         let session = SupervisedGUISessionSnapshot(
             sessionID: UUID().uuidString.lowercased(),
             startedAt: now,
-            expiresAt: now.addingTimeInterval(duration.seconds),
+            expiresAt: now.addingTimeInterval(TimeInterval(durationSeconds)),
             isPaused: false,
             pauseReason: nil,
             actionCount: 1,
@@ -640,11 +664,27 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
         actionBudget: Int? = nil,
         now: Date = Date()
     ) -> SupervisedGUISessionSnapshot {
+        startLocalGUISession(
+            scopeID: scopeID,
+            durationSeconds: duration.rawValue,
+            actionBudget: actionBudget,
+            now: now
+        )
+    }
+
+    @discardableResult
+    package func startLocalGUISession(
+        scopeID: ProfileScopeID = .defaultScope,
+        durationSeconds: Int,
+        actionBudget: Int? = nil,
+        now: Date = Date()
+    ) -> SupervisedGUISessionSnapshot {
         lock.lock(); defer { lock.unlock() }
+        let clampedSeconds = max(0, durationSeconds)
         let session = SupervisedGUISessionSnapshot(
             sessionID: UUID().uuidString.lowercased(),
             startedAt: now,
-            expiresAt: now.addingTimeInterval(duration.seconds),
+            expiresAt: now.addingTimeInterval(TimeInterval(clampedSeconds)),
             isPaused: false,
             pauseReason: nil,
             actionCount: 0,
@@ -760,17 +800,20 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
     package func evaluateTerminalOperation(
         scopeID: ProfileScopeID = .defaultScope,
         requestedSessionDuration: SupervisedTerminalSessionDuration = .tenMinutes,
+        requestedDurationSeconds: Int? = nil,
         commandBudgetLimit: Int? = nil,
         consumeCommandBudget: Bool = false,
         now: Date = Date()
     ) -> SupervisedTerminalSessionDecision {
         lock.lock(); defer { lock.unlock() }
 
+        let effectiveRequestedSeconds = max(0, requestedDurationSeconds ?? requestedSessionDuration.rawValue)
+
         if let session = activeTerminalSessions[scopeID] {
             guard session.isActive(at: now) else {
                 activeTerminalSessions.removeValue(forKey: scopeID)
-                return requestedSessionDuration.isSessionModeEnabled
-                    ? .requireSessionApproval(durationSeconds: requestedSessionDuration.rawValue)
+                return effectiveRequestedSeconds > 0
+                    ? .requireSessionApproval(durationSeconds: effectiveRequestedSeconds)
                     : .requirePerCommandApproval
             }
             if session.isPaused {
@@ -803,10 +846,10 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
             return .allow(sessionID: session.sessionID)
         }
 
-        guard requestedSessionDuration.isSessionModeEnabled else {
+        guard effectiveRequestedSeconds > 0 else {
             return .requirePerCommandApproval
         }
-        return .requireSessionApproval(durationSeconds: requestedSessionDuration.rawValue)
+        return .requireSessionApproval(durationSeconds: effectiveRequestedSeconds)
     }
 
     /// Atomically consumes an approved one-use terminal session challenge and
@@ -821,10 +864,31 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
         commandBudget: Int? = nil,
         now: Date = Date()
     ) -> SupervisedTerminalSessionSnapshot? {
+        startApprovedTerminalSession(
+            scopeID: scopeID,
+            approvalID: approvalID,
+            requestID: requestID,
+            binding: binding,
+            durationSeconds: duration.rawValue,
+            commandBudget: commandBudget,
+            now: now
+        )
+    }
+
+    @discardableResult
+    package func startApprovedTerminalSession(
+        scopeID: ProfileScopeID = .defaultScope,
+        approvalID: String,
+        requestID: String,
+        binding: ApprovalBinding,
+        durationSeconds: Int,
+        commandBudget: Int? = nil,
+        now: Date = Date()
+    ) -> SupervisedTerminalSessionSnapshot? {
         lock.lock(); defer { lock.unlock() }
-        guard duration.isSessionModeEnabled,
+        guard durationSeconds > 0,
               case let .supervisedTerminalSession(bindingDuration, _, _) = binding,
-              bindingDuration == duration.rawValue,
+              bindingDuration == durationSeconds,
               var approval = approvals[approvalID],
               approval.state == .approved,
               approval.challenge.requestID == requestID,
@@ -839,7 +903,7 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
         let session = SupervisedTerminalSessionSnapshot(
             sessionID: UUID().uuidString.lowercased(),
             startedAt: now,
-            expiresAt: now.addingTimeInterval(duration.seconds),
+            expiresAt: now.addingTimeInterval(TimeInterval(durationSeconds)),
             isPaused: false,
             commandCount: 1,
             commandBudget: commandBudget
@@ -856,12 +920,27 @@ package final class CanonicalCommitAuthority: @unchecked Sendable {
         commandBudget: Int? = nil,
         now: Date = Date()
     ) -> SupervisedTerminalSessionSnapshot? {
-        guard duration.isSessionModeEnabled else { return nil }
+        startLocalTerminalSession(
+            scopeID: scopeID,
+            durationSeconds: duration.rawValue,
+            commandBudget: commandBudget,
+            now: now
+        )
+    }
+
+    @discardableResult
+    package func startLocalTerminalSession(
+        scopeID: ProfileScopeID = .defaultScope,
+        durationSeconds: Int,
+        commandBudget: Int? = nil,
+        now: Date = Date()
+    ) -> SupervisedTerminalSessionSnapshot? {
+        guard durationSeconds > 0 else { return nil }
         lock.lock(); defer { lock.unlock() }
         let session = SupervisedTerminalSessionSnapshot(
             sessionID: UUID().uuidString.lowercased(),
             startedAt: now,
-            expiresAt: now.addingTimeInterval(duration.seconds),
+            expiresAt: now.addingTimeInterval(TimeInterval(durationSeconds)),
             isPaused: false,
             commandCount: 0,
             commandBudget: commandBudget

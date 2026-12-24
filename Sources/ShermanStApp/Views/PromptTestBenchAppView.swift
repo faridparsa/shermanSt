@@ -54,7 +54,7 @@ struct PromptTestBenchAppView: View {
     var body: some View {
         VStack(spacing: 0) {
             toolbarBar
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(ObsidianPalette.hairline)
 
             if let feedback = model.feedbackBanner {
                 HStack(spacing: 6) {
@@ -152,7 +152,7 @@ struct PromptTestBenchAppView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color.white.opacity(0.03))
+        .background(ObsidianPalette.subtleFill)
     }
 
     private var leftListPane: some View {
@@ -178,8 +178,8 @@ struct PromptTestBenchAppView: View {
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
-                    .background(isSelected ? ObsidianPalette.cyan.opacity(0.16) : Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(isSelected ? ObsidianPalette.cyan.opacity(0.48) : Color.white.opacity(0.08), lineWidth: 1))
+                    .background(isSelected ? ObsidianPalette.cyan.opacity(0.16) : ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(isSelected ? ObsidianPalette.cyan.opacity(0.48) : ObsidianPalette.hairline, lineWidth: 1))
                     .onTapGesture {
                         model.isShowingNewComposer = false
                         model.isEditingSelected = false
@@ -210,7 +210,7 @@ struct PromptTestBenchAppView: View {
                     .scrollContentBackground(.hidden)
                     .padding(8)
                     .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ObsidianPalette.hairlineStrong, lineWidth: 1))
 
                 HStack {
                     Button("Cancel") {
@@ -282,7 +282,7 @@ struct PromptTestBenchAppView: View {
                         .padding(12)
                 }
                 .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ObsidianPalette.hairline, lineWidth: 1))
 
                 HStack(spacing: 8) {
                     Text("STATUS:")
@@ -297,8 +297,8 @@ struct PromptTestBenchAppView: View {
                                 .font(.caption2.weight(active ? .bold : .regular))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
-                                .background(active ? st.tintColor.opacity(0.22) : Color.white.opacity(0.04), in: Capsule())
-                                .overlay(Capsule().strokeBorder(active ? st.tintColor.opacity(0.6) : Color.white.opacity(0.10), lineWidth: 1))
+                                .background(active ? st.tintColor.opacity(0.22) : ObsidianPalette.subtleFill, in: Capsule())
+                                .overlay(Capsule().strokeBorder(active ? st.tintColor.opacity(0.6) : ObsidianPalette.hairline, lineWidth: 1))
                         }
                         .buttonStyle(.plain)
                     }

@@ -235,5 +235,15 @@ struct ShermanStCoreChecks {
         print("PASS: \(wave2Checks) wave2-browser-files-terminal invariants")
         let wave3Checks = runWave3AuditUpdatePlatformChecks()
         print("PASS: \(wave3Checks) wave3-audit-update-platform invariants")
+        let settingsBundleChecks = runSettingsBundleChecks()
+        print("PASS: \(settingsBundleChecks) settings-bundle invariants")
+        let adminCLIProtocolChecks = runAdminCLIProtocolChecks()
+        print("PASS: \(adminCLIProtocolChecks) admin-cli-protocol invariants")
+        let policyProposalChecks = runPolicyProposalChecks()
+        print("PASS: \(policyProposalChecks) policy-proposal invariants")
+        let deterministicTranslatorChecks = runDeterministicPolicyTranslatorChecks()
+        print("PASS: \(deterministicTranslatorChecks) deterministic-policy-translator invariants")
+        let assistantCommandChecks = runAssistantCommandSchemaChecks()
+        print("PASS: \(assistantCommandChecks) assistant-command-schema invariants")
     }
 }

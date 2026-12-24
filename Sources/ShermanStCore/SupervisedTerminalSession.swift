@@ -35,6 +35,86 @@ public enum SupervisedTerminalSessionDuration: Int, CaseIterable, Equatable, Sen
     }
 }
 
+/// Time unit selector for custom manual terminal/GUI supervision durations.
+public enum SupervisedDurationUnit: String, CaseIterable, Identifiable, Codable, Sendable {
+    case minutes
+    case hours
+    case days
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .minutes: return "Minutes"
+        case .hours: return "Hours"
+        case .days: return "Days"
+        }
+    }
+
+    public var secondsMultiplier: Int {
+        switch self {
+        case .minutes: return 60
+        case .hours: return 3600
+        case .days: return 86_400
+        }
+    }
+
+    /// Maximum supported session duration (30 days in seconds).
+    public static let maximumDurationSeconds: Int = 30 * 86_400
+
+    /// Decomposes a non-negative duration in seconds into `(value, unit)` using the
+    /// largest exact whole unit (`days`, then `hours`, otherwise `minutes`).
+    public static func decompose(seconds: Int) -> (value: Int, unit: SupervisedDurationUnit) {
+        let clamped = max(0, seconds)
+        guard clamped > 0 else { return (0, .minutes) }
+        if clamped % 86_400 == 0 {
+            return (clamped / 86_400, .days)
+        }
+        if clamped % 3600 == 0 {
+            return (clamped / 3600, .hours)
+        }
+        return (max(1, (clamped + 59) / 60), .minutes)
+    }
+
+    /// Converts a non-negative manual integer value + unit into seconds (capped at 30 days).
+    public static func seconds(for value: Int, unit: SupervisedDurationUnit) -> Int {
+        guard value > 0 else { return 0 }
+        let (product, overflow) = value.multipliedReportingOverflow(by: unit.secondsMultiplier)
+        if overflow {
+            return maximumDurationSeconds
+        }
+        return min(product, maximumDurationSeconds)
+    }
+
+    public static func formatLongDuration(seconds: Int) -> String {
+        let clamped = max(0, seconds)
+        if clamped == 0 {
+            return "Per-command (always prompt)"
+        }
+        if clamped % 86_400 == 0 {
+            let d = clamped / 86_400
+            return d == 1 ? "1 day" : "\(d) days"
+        }
+        if clamped % 3600 == 0 {
+            let h = clamped / 3600
+            return h == 1 ? "1 hour" : "\(h) hours"
+        }
+        if clamped % 60 == 0 {
+            let m = clamped / 60
+            return m == 1 ? "1 minute" : "\(m) minutes"
+        }
+        return "\(clamped) seconds"
+    }
+
+    public static func formatCompactDuration(seconds: Int) -> String {
+        let clamped = max(0, seconds)
+        if clamped == 0 { return "Per-cmd" }
+        if clamped % 86_400 == 0 { return "\(clamped / 86_400)d" }
+        if clamped % 3600 == 0 { return "\(clamped / 3600)h" }
+        return "\(max(1, clamped / 60))m"
+    }
+}
+
 /// Configurable consecutive non-routine terminal command budget per session
 /// (runaway-loop guardrail).
 public enum SupervisedTerminalCommandBudget: Int, CaseIterable, Equatable, Sendable, Identifiable {

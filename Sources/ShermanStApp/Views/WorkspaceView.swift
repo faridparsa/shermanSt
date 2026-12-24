@@ -193,133 +193,82 @@ struct WorkspaceView: View {
                         taskCompletionToastBanner(completion)
                     }
 
-                    if layoutStore.canvasMode == .spatialCanvas {
-                        #if arch(arm64)
-                        SpatialCanvasWorkspaceView(
-                            themeStore: themeStore,
-                            layoutStore: layoutStore,
-                            telemetryModel: telemetryModel,
-                            screenPreviewModel: screenPreviewModel,
-                            liveTerminalModel: liveTerminalModel,
-                            hudController: hudController,
-                            connectionManager: connectionManager,
-                            floatingController: floatingController,
-                            virtualDisplayManager: virtualDisplayManager,
-                            agentVMManager: agentVMManager,
-                            approvalCenterModel: approvalCenterModel,
-                            activityLog: activityLog,
-                            grantInventoryModel: grantInventoryModel,
-                            mountedVolumeBrowserModel: mountedVolumeBrowserModel,
-                            projectWorkspaceManager: projectWorkspaceManager,
-                            taskCompletionMonitor: taskCompletionMonitor,
-                            sshConnectionManager: sshConnectionManager,
-                            policyStore: .shared,
-                            selectedMode: model.selectedMode,
-                            screenRecordingGranted: model.screenRecordingGranted,
-                            accessibilityGranted: model.accessibilityGranted,
-                            interactionModel: spatialInteraction,
-                            onSwitchMode: { switchExecutionMode($0) },
-                            onToggleTakeover: onToggleTakeover,
-                            onOpenSettingsSection: openSettingsSection,
-                            onRunSlashCommand: { handleSlashCommand($0) }
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        #else
-                        SpatialCanvasWorkspaceView(
-                            themeStore: themeStore,
-                            layoutStore: layoutStore,
-                            telemetryModel: telemetryModel,
-                            screenPreviewModel: screenPreviewModel,
-                            liveTerminalModel: liveTerminalModel,
-                            hudController: hudController,
-                            connectionManager: connectionManager,
-                            floatingController: floatingController,
-                            virtualDisplayManager: virtualDisplayManager,
-                            approvalCenterModel: approvalCenterModel,
-                            activityLog: activityLog,
-                            grantInventoryModel: grantInventoryModel,
-                            mountedVolumeBrowserModel: mountedVolumeBrowserModel,
-                            projectWorkspaceManager: projectWorkspaceManager,
-                            taskCompletionMonitor: taskCompletionMonitor,
-                            sshConnectionManager: sshConnectionManager,
-                            policyStore: .shared,
-                            selectedMode: model.selectedMode,
-                            screenRecordingGranted: model.screenRecordingGranted,
-                            accessibilityGranted: model.accessibilityGranted,
-                            interactionModel: spatialInteraction,
-                            onSwitchMode: { switchExecutionMode($0) },
-                            onToggleTakeover: onToggleTakeover,
-                            onOpenSettingsSection: openSettingsSection,
-                            onRunSlashCommand: { handleSlashCommand($0) }
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        #endif
-                    } else {
-                        #if arch(arm64)
-                        SplitViewProDashboard(
-                            themeStore: themeStore,
-                            layoutStore: layoutStore,
-                            telemetryModel: telemetryModel,
-                            screenPreviewModel: screenPreviewModel,
-                            liveTerminalModel: liveTerminalModel,
-                            hudController: hudController,
-                            connectionManager: connectionManager,
-                            floatingController: floatingController,
-                            virtualDisplayManager: virtualDisplayManager,
-                            agentVMManager: agentVMManager,
-                            approvalCenterModel: approvalCenterModel,
-                            activityLog: activityLog,
-                            grantInventoryModel: grantInventoryModel,
-                            mountedVolumeBrowserModel: mountedVolumeBrowserModel,
-                            projectWorkspaceManager: projectWorkspaceManager,
-                            taskCompletionMonitor: taskCompletionMonitor,
-                            sshConnectionManager: sshConnectionManager,
-                            policyStore: .shared,
-                            selectedMode: model.selectedMode,
-                            screenRecordingGranted: model.screenRecordingGranted,
-                            accessibilityGranted: model.accessibilityGranted,
-                            onSwitchMode: { switchExecutionMode($0) },
-                            onToggleTakeover: onToggleTakeover,
-                            onOpenSettingsSection: openSettingsSection,
-                            liveScreenSurface: { AnyView(screenViewportPane) }
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        #else
-                        SplitViewProDashboard(
-                            themeStore: themeStore,
-                            layoutStore: layoutStore,
-                            telemetryModel: telemetryModel,
-                            screenPreviewModel: screenPreviewModel,
-                            liveTerminalModel: liveTerminalModel,
-                            hudController: hudController,
-                            connectionManager: connectionManager,
-                            floatingController: floatingController,
-                            virtualDisplayManager: virtualDisplayManager,
-                            approvalCenterModel: approvalCenterModel,
-                            activityLog: activityLog,
-                            grantInventoryModel: grantInventoryModel,
-                            mountedVolumeBrowserModel: mountedVolumeBrowserModel,
-                            projectWorkspaceManager: projectWorkspaceManager,
-                            taskCompletionMonitor: taskCompletionMonitor,
-                            sshConnectionManager: sshConnectionManager,
-                            policyStore: .shared,
-                            selectedMode: model.selectedMode,
-                            screenRecordingGranted: model.screenRecordingGranted,
-                            accessibilityGranted: model.accessibilityGranted,
-                            onSwitchMode: { switchExecutionMode($0) },
-                            onToggleTakeover: onToggleTakeover,
-                            onOpenSettingsSection: openSettingsSection,
-                            liveScreenSurface: { AnyView(screenViewportPane) }
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        #endif
-                    }
+                    #if arch(arm64)
+                    SplitViewProDashboard(
+                        themeStore: themeStore,
+                        layoutStore: layoutStore,
+                        telemetryModel: telemetryModel,
+                        screenPreviewModel: screenPreviewModel,
+                        liveTerminalModel: liveTerminalModel,
+                        hudController: hudController,
+                        connectionManager: connectionManager,
+                        floatingController: floatingController,
+                        virtualDisplayManager: virtualDisplayManager,
+                        agentVMManager: agentVMManager,
+                        approvalCenterModel: approvalCenterModel,
+                        activityLog: activityLog,
+                        grantInventoryModel: grantInventoryModel,
+                        mountedVolumeBrowserModel: mountedVolumeBrowserModel,
+                        projectWorkspaceManager: projectWorkspaceManager,
+                        taskCompletionMonitor: taskCompletionMonitor,
+                        sshConnectionManager: sshConnectionManager,
+                        policyStore: .shared,
+                        selectedMode: model.selectedMode,
+                        screenRecordingGranted: model.screenRecordingGranted,
+                        accessibilityGranted: model.accessibilityGranted,
+                        onSwitchMode: { switchExecutionMode($0) },
+                        onToggleTakeover: onToggleTakeover,
+                        onOpenSettingsSection: openSettingsSection,
+                        onReviewApproval: { reviewPendingApprovalSheet() },
+                        onOpenAssistant: { _ = desktopStore.openOrFocusApp(.assistant) },
+                        liveScreenSurface: { AnyView(screenViewportPane) }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    #else
+                    SplitViewProDashboard(
+                        themeStore: themeStore,
+                        layoutStore: layoutStore,
+                        telemetryModel: telemetryModel,
+                        screenPreviewModel: screenPreviewModel,
+                        liveTerminalModel: liveTerminalModel,
+                        hudController: hudController,
+                        connectionManager: connectionManager,
+                        floatingController: floatingController,
+                        virtualDisplayManager: virtualDisplayManager,
+                        approvalCenterModel: approvalCenterModel,
+                        activityLog: activityLog,
+                        grantInventoryModel: grantInventoryModel,
+                        mountedVolumeBrowserModel: mountedVolumeBrowserModel,
+                        projectWorkspaceManager: projectWorkspaceManager,
+                        taskCompletionMonitor: taskCompletionMonitor,
+                        sshConnectionManager: sshConnectionManager,
+                        policyStore: .shared,
+                        selectedMode: model.selectedMode,
+                        screenRecordingGranted: model.screenRecordingGranted,
+                        accessibilityGranted: model.accessibilityGranted,
+                        onSwitchMode: { switchExecutionMode($0) },
+                        onToggleTakeover: onToggleTakeover,
+                        onOpenSettingsSection: openSettingsSection,
+                        onReviewApproval: { reviewPendingApprovalSheet() },
+                        onOpenAssistant: { _ = desktopStore.openOrFocusApp(.assistant) },
+                        liveScreenSurface: { AnyView(screenViewportPane) }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    #endif
                 }
                         .background(
                             WorkspaceKeyShortcutBridge(
                                 screenPreviewModel: screenPreviewModel,
                                 layoutStore: layoutStore,
-                                projectWorkspaceManager: projectWorkspaceManager
+                                projectWorkspaceManager: projectWorkspaceManager,
+                                sshConnectionManager: sshConnectionManager,
+                                agentVMManager: {
+                                    #if arch(arm64)
+                                    return agentVMManager
+                                    #else
+                                    return nil
+                                    #endif
+                                }()
                             )
                             .allowsHitTesting(false)
                         )
@@ -393,16 +342,17 @@ struct WorkspaceView: View {
             floatingController.toggleTerminalFloating()
         case "/snap":
             layoutStore.snapNodesToGrid()
-            spatialInteraction.commandFeedbackMessage = "Snapped spatial nodes to grid"
+            spatialInteraction.commandFeedbackMessage = "Reset workspace grid"
         case "/split":
             layoutStore.canvasMode = .classicSplit
-        case "/canvas":
-            layoutStore.canvasMode = .spatialCanvas
-        case "/desktop", "/os":
+        case "/canvas", "/desktop", "/os":
             layoutStore.canvasMode = .obsidianDesktop
         case "/projects", "/files":
-            layoutStore.canvasMode = .spatialCanvas
-            layoutStore.setNodeOpen(.projectsAndFiles, isOpen: true)
+            if layoutStore.canvasMode == .obsidianDesktop {
+                _ = desktopStore.openOrFocusApp(.projectsAndFiles)
+            } else {
+                layoutStore.isSplitRightRailVisible = true
+            }
         case "/hud":
             miniHUDController.toggle()
         default:
@@ -441,9 +391,8 @@ struct WorkspaceView: View {
                 .lineLimit(1)
             Spacer()
             Button("View Run") {
-                if layoutStore.canvasMode == .spatialCanvas {
-                    layoutStore.setNodeOpen(.projectsAndFiles, isOpen: true)
-                    layoutStore.bringToFront(.projectsAndFiles)
+                if layoutStore.canvasMode == .obsidianDesktop {
+                    _ = desktopStore.openOrFocusApp(.projectsAndFiles)
                 } else {
                     layoutStore.isSplitRightRailVisible = true
                 }
@@ -586,7 +535,7 @@ struct WorkspaceView: View {
 
             Spacer(minLength: 2)
 
-            // Desktop ↔ Canvas ↔ Classic Split Toggle + Snap + Layouts + PiP + Settings
+            // Desktop ↔ Classic Split Toggle + Layouts + PiP + Settings
             HStack(spacing: isCompactWidth ? 4 : 6) {
                 ObsidianSegmentedControl(
                     options: WorkspaceCanvasMode.allCases,
@@ -594,30 +543,13 @@ struct WorkspaceView: View {
                     label: { mode in
                         switch mode {
                         case .obsidianDesktop: return "Desktop"
-                        case .spatialCanvas: return "Canvas"
                         case .classicSplit: return "Split"
                         }
                     },
                     tint: ObsidianPalette.cyan
                 )
-                .frame(width: isCompactWidth ? 168 : 196)
-                .help("Switch between Obsidian Desktop, Spatial Node Canvas, and Classic Split")
-
-                if layoutStore.canvasMode == .spatialCanvas {
-                    Button {
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                            layoutStore.snapNodesToGrid()
-                        }
-                    } label: {
-                        if isCompactWidth {
-                            Image(systemName: "square.grid.2x2")
-                        } else {
-                            Label("Snap", systemImage: "square.grid.2x2")
-                        }
-                    }
-                    .buttonStyle(.obsidian(tint: ObsidianPalette.cyan, compact: true))
-                    .help("Fit and align Spatial Canvas nodes to window")
-                }
+                .frame(width: isCompactWidth ? 128 : 148)
+                .help("Switch between Obsidian Desktop and Classic Split")
 
                 layoutProfilePillButton(isCompact: isCompactWidth)
 
@@ -669,7 +601,7 @@ struct WorkspaceView: View {
                 .padding(.horizontal, isCompactWidth ? 8 : 10)
                 .padding(.vertical, 5)
                 .background(ObsidianPalette.crimson.opacity(0.92), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.white.opacity(0.25), lineWidth: 1))
+                .overlay(Capsule().strokeBorder(ObsidianPalette.hairlineStrong, lineWidth: 1))
             }
             .buttonStyle(.plain)
             .fixedSize()
@@ -727,13 +659,16 @@ struct WorkspaceView: View {
                 Spacer()
                 Button("Open // PROJECTS & FILES") {
                     model.isProjectPopoverPresented = false
-                    layoutStore.canvasMode = .spatialCanvas
-                    layoutStore.setNodeOpen(.projectsAndFiles, isOpen: true)
+                    if layoutStore.canvasMode == .obsidianDesktop {
+                        _ = desktopStore.openOrFocusApp(.projectsAndFiles)
+                    } else {
+                        layoutStore.isSplitRightRailVisible = true
+                    }
                 }
                 .buttonStyle(.obsidian(tint: ObsidianPalette.emerald, prominent: true, compact: true))
             }
 
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(ObsidianPalette.hairline)
 
             ForEach(projectWorkspaceManager.projects) { project in
                 Button {
@@ -754,7 +689,7 @@ struct WorkspaceView: View {
                 .buttonStyle(.plain)
             }
 
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(ObsidianPalette.hairline)
 
             HStack(spacing: 8) {
                 Button("Start New Run") {
@@ -886,28 +821,6 @@ struct WorkspaceView: View {
                 }
                 .buttonStyle(.obsidian(tint: ObsidianPalette.cyan, compact: true))
                 .help("Toggle Split View module reordering")
-            }
-
-            if layoutStore.canvasMode == .spatialCanvas {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("1-CLICK SNAP LAYOUTS")
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                        ForEach(SpatialSnapLayoutPreset.allCases) { preset in
-                            Button {
-                                layoutStore.applySnapLayout(preset)
-                                model.isLayoutPopoverPresented = false
-                            } label: {
-                                Label(preset.shortName, systemImage: preset.symbolName)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .buttonStyle(.obsidian(tint: ObsidianPalette.cyan, compact: true))
-                            .help(preset.displayName)
-                        }
-                    }
-                }
-                Divider().overlay(Color.white.opacity(0.08))
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -1180,7 +1093,7 @@ struct WorkspaceView: View {
         .padding(14)
         .frame(width: 424)
         .background(ObsidianPalette.canvas)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
     }
 
     // MARK: - Reorderable Strips
@@ -1497,7 +1410,12 @@ struct WorkspaceView: View {
                         .foregroundStyle(ObsidianPalette.teal)
                 }
                 Spacer(minLength: 8)
-                backgroundAppControlsInline(isVirtualMode: true)
+                BackgroundAppControlsInlineView(
+                    backgroundAppSession: backgroundAppSession,
+                    virtualDisplayManager: virtualDisplayManager,
+                    isVirtualMode: true,
+                    tint: ObsidianPalette.teal
+                )
                 if virtualDisplayManager.isReady || virtualDisplayManager.state == .starting {
                     if virtualDisplayManager.isReady {
                         Button {
@@ -1505,13 +1423,13 @@ struct WorkspaceView: View {
                         } label: {
                             Image(systemName: "arrow.clockwise")
                         }
-                        .controlSize(.mini)
+                        .buttonStyle(.obsidian(tint: ObsidianPalette.teal, compact: true))
                         .help("Refresh Virtual Display frame")
                     }
                     Button("Stop Display", role: .destructive) {
                         Task { await virtualDisplayManager.stopVirtualDisplay() }
                     }
-                    .controlSize(.mini)
+                    .buttonStyle(.obsidian(tint: ObsidianPalette.crimson, prominent: true, compact: true))
                 } else {
                     Button("Enable Virtual Display") {
                         Task { await virtualDisplayManager.startVirtualDisplay() }
@@ -1523,7 +1441,7 @@ struct WorkspaceView: View {
             .padding(.vertical, 7)
             .background(themeStore.elevatedSurfaceColor)
 
-            incompatibleAppNoticeBanner
+            IncompatibleAppNoticeBannerView(backgroundAppSession: backgroundAppSession)
 
             ZStack {
                 ObsidianPalette.terminalBg
@@ -1550,7 +1468,10 @@ struct WorkspaceView: View {
                                                 )
                                             }
                                     )
-                                agentCursorOverlay(in: proxy.size)
+                                BackgroundAgentCursorOverlayView(
+                                    backgroundAppSession: backgroundAppSession,
+                                    size: proxy.size
+                                )
                             }
                         }
                     } else {
@@ -1669,7 +1590,10 @@ struct WorkspaceView: View {
 
                 AgentVMDisplayView(
                     virtualMachine: vm,
-                    capturesSystemKeys: agentVMManager.captureSystemKeysInView
+                    capturesSystemKeys: agentVMManager.captureSystemKeysInView || agentVMManager.isDirectControlKeyboardFocused,
+                    onFocusChanged: { focused in
+                        agentVMManager.isDirectControlKeyboardFocused = focused
+                    }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.black)
@@ -1864,20 +1788,25 @@ struct WorkspaceView: View {
 
                 Spacer(minLength: 8)
 
-                backgroundAppControlsInline(isVirtualMode: false)
+                BackgroundAppControlsInlineView(
+                    backgroundAppSession: backgroundAppSession,
+                    virtualDisplayManager: virtualDisplayManager,
+                    isVirtualMode: false,
+                    tint: themeStore.accentColor
+                )
 
                 if backgroundAppSession.boundApp == nil && screenPreviewModel.latestImage != nil {
                     Button("Clear Frame") {
                         screenPreviewModel.clear()
                     }
-                    .controlSize(.mini)
+                    .buttonStyle(.obsidian(tint: .secondary, compact: true))
                 }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
             .background(themeStore.elevatedSurfaceColor.opacity(0.65))
 
-            incompatibleAppNoticeBanner
+            IncompatibleAppNoticeBannerView(backgroundAppSession: backgroundAppSession)
 
             ZStack {
                 LinearGradient(
@@ -1890,212 +1819,16 @@ struct WorkspaceView: View {
                     endPoint: .bottomTrailing
                 )
 
-                if let boundImage = backgroundAppSession.liveBoundWindowImage,
-                   let bound = backgroundAppSession.boundApp {
-                    GeometryReader { proxy in
-                        ZStack {
-                            Image(nsImage: boundImage)
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .frame(width: proxy.size.width, height: proxy.size.height)
-                                .clipShape(RoundedRectangle(cornerRadius: themeStore.cornerRadius * 0.75, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: themeStore.cornerRadius * 0.75, style: .continuous)
-                                        .strokeBorder(themeStore.borderStrokeColor, lineWidth: 1)
-                                )
-                                .contentShape(Rectangle())
-                                .gesture(
-                                    DragGesture(minimumDistance: 0)
-                                        .onEnded { value in
-                                            let normX = min(max(0, value.location.x / max(1, proxy.size.width)), 1)
-                                            let normY = min(max(0, value.location.y / max(1, proxy.size.height)), 1)
-                                            _ = backgroundAppSession.performBoundClick(
-                                                windowLocalX: normX * bound.windowFrame.width,
-                                                windowLocalY: normY * bound.windowFrame.height,
-                                                button: "left",
-                                                modifiers: []
-                                            )
-                                        }
-                                )
-                            agentCursorOverlay(in: proxy.size)
-                        }
-                    }
-                    .padding(12)
-                } else if let image = screenPreviewModel.latestImage {
-                    Image(nsImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .clipShape(RoundedRectangle(cornerRadius: themeStore.cornerRadius * 0.75, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: themeStore.cornerRadius * 0.75, style: .continuous)
-                                .strokeBorder(themeStore.borderStrokeColor, lineWidth: 1)
-                        )
-                        .padding(12)
-                } else {
-                    ThemedSurfaceCard(themeStore: themeStore) {
-                        VStack(spacing: 12) {
-                            TintedIconBadge(systemName: "camera.viewfinder", color: themeStore.accentColor, size: 48)
-                            Text("My Mac Supervision Canvas")
-                                .font(.headline)
-                            Text("Select a local app above to drive it silently in the background with an independent agent mouse & keyboard, or leave unbound for shared desktop capture.")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                                .frame(maxWidth: 420)
-                        }
-                        .padding(10)
-                    }
-                    .padding(20)
-                }
+                SharedHostMacCanvasView(
+                    backgroundAppSession: backgroundAppSession,
+                    screenPreviewModel: screenPreviewModel,
+                    cornerRadius: themeStore.cornerRadius * 0.75,
+                    paddingAmount: 12,
+                    strokeColor: themeStore.borderStrokeColor,
+                    accentColor: themeStore.accentColor
+                )
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-
-    @ViewBuilder
-    private func backgroundAppControlsInline(isVirtualMode: Bool) -> some View {
-        HStack(spacing: 6) {
-            Menu {
-                let apps = backgroundAppSession.runningSelectableApps()
-                if apps.isEmpty {
-                    Text("No running desktop apps found")
-                } else {
-                    ForEach(apps) { app in
-                        Button {
-                            Task {
-                                await backgroundAppSession.bindApp(
-                                    pid: app.pid,
-                                    virtualDisplayManager: virtualDisplayManager,
-                                    isVirtualMode: isVirtualMode
-                                )
-                            }
-                        } label: {
-                            if backgroundAppSession.boundApp?.pid == app.pid {
-                                Label(app.displayName, systemImage: "checkmark")
-                            } else {
-                                Text(app.displayName)
-                            }
-                        }
-                    }
-                }
-
-                if backgroundAppSession.boundApp != nil {
-                    Divider()
-                    Button(role: .destructive) {
-                        Task {
-                            await backgroundAppSession.unbindApp(restoreWindow: true)
-                        }
-                    } label: {
-                        Label("Unbind App", systemImage: "xmark.circle")
-                    }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: backgroundAppSession.boundApp == nil ? "app.dashed" : "app.badge.checkmark")
-                        .font(.caption2)
-                    Text(backgroundAppSession.boundApp?.displayName ?? "Select App")
-                        .font(.caption2.weight(.medium))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: 110, alignment: .leading)
-                }
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .help("Choose an app for background agent control without interrupting your mouse or keyboard")
-
-            if backgroundAppSession.boundApp != nil {
-                Toggle(isOn: Binding(
-                    get: { backgroundAppSession.hideCompletely },
-                    set: { newValue in
-                        Task {
-                            await backgroundAppSession.setHideCompletely(
-                                newValue,
-                                virtualDisplayManager: virtualDisplayManager,
-                                isVirtualMode: isVirtualMode
-                            )
-                        }
-                    }
-                )) {
-                    Label("Hide", systemImage: backgroundAppSession.hideCompletely ? "eye.slash.fill" : "eye")
-                        .font(.caption2.weight(.medium))
-                }
-                .toggleStyle(.button)
-                .controlSize(.mini)
-                .help("Park the bound app offscreen on the Virtual Display so it stays completely out of sight while still rendering")
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var incompatibleAppNoticeBanner: some View {
-        if let notice = backgroundAppSession.incompatibleAppPrompt {
-            HStack(spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                    .font(.subheadline)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("\(notice.displayName) does not accept background input")
-                        .font(.caption.weight(.semibold))
-                    Text(notice.reason)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-                Spacer(minLength: 8)
-                Button("Use Shared Mouse & Keyboard") {
-                    backgroundAppSession.approveSharedForegroundForPromptedApp()
-                }
-                .buttonStyle(.obsidian(tint: ObsidianPalette.amber, prominent: true, compact: true))
-                Button("Cancel") {
-                    backgroundAppSession.dismissIncompatiblePrompt()
-                }
-                .buttonStyle(.obsidian(tint: .secondary, compact: true))
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(Color.orange.opacity(0.14))
-            .overlay(
-                Rectangle()
-                    .frame(height: 1)
-                    .foregroundStyle(Color.orange.opacity(0.35)),
-                alignment: .bottom
-            )
-        }
-    }
-
-    @ViewBuilder
-    private func agentCursorOverlay(in size: CGSize) -> some View {
-        if let normPoint = backgroundAppSession.agentCursorNormalizedPoint,
-           size.width > 0, size.height > 0 {
-            let xPos = min(max(0, normPoint.x), 1) * size.width
-            let yPos = min(max(0, normPoint.y), 1) * size.height
-            ZStack(alignment: .topLeading) {
-                Circle()
-                    .stroke(ObsidianPalette.teal, lineWidth: 2.5)
-                    .background(Circle().fill(ObsidianPalette.teal.opacity(0.22)))
-                    .frame(width: 24, height: 24)
-                    .position(x: xPos, y: yPos)
-
-                if let label = backgroundAppSession.agentCursorActionLabel, !label.isEmpty {
-                    Text(label)
-                        .font(.system(size: 10, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(ObsidianPalette.teal.opacity(0.92))
-                        )
-                        .position(
-                            x: min(max(44, xPos + 34), max(44, size.width - 44)),
-                            y: max(14, yPos - 18)
-                        )
-                }
-            }
-            .id(backgroundAppSession.agentCursorPulseToken)
-            .allowsHitTesting(false)
-            .animation(.easeOut(duration: 0.16), value: normPoint)
         }
     }
 
@@ -2180,6 +1913,7 @@ struct LiveTerminalPaneView: View {
     @ObservedObject var liveTerminal: LiveTerminalSessionModel
     @ObservedObject var themeStore: ShermanStThemeStore
     let isCompact: Bool
+    var isFloating: Bool = false
     var onCollapse: (() -> Void)? = nil
     var onSaveTranscriptSnapshot: (() -> Void)? = nil
     var onToggleFloat: (() -> Void)? = nil
@@ -2188,6 +1922,7 @@ struct LiveTerminalPaneView: View {
         liveTerminal: LiveTerminalSessionModel,
         themeStore: ShermanStThemeStore = .shared,
         isCompact: Bool,
+        isFloating: Bool = false,
         onCollapse: (() -> Void)? = nil,
         onSaveTranscriptSnapshot: (() -> Void)? = nil,
         onToggleFloat: (() -> Void)? = nil
@@ -2195,6 +1930,7 @@ struct LiveTerminalPaneView: View {
         self.liveTerminal = liveTerminal
         self.themeStore = themeStore
         self.isCompact = isCompact
+        self.isFloating = isFloating
         self.onCollapse = onCollapse
         self.onSaveTranscriptSnapshot = onSaveTranscriptSnapshot
         self.onToggleFloat = onToggleFloat
@@ -2233,34 +1969,43 @@ struct LiveTerminalPaneView: View {
                 Spacer()
 
                 if liveTerminal.isRunning {
-                    Button("Stop", role: .destructive) {
+                    ObsidianActionButton(title: "Stop", tint: ObsidianPalette.crimson, filled: true, compact: true) {
                         liveTerminal.stopRunningCommand()
                     }
-                    .buttonStyle(.obsidian(tint: ObsidianPalette.crimson, prominent: true, compact: true))
                     .help("Terminate currently running command")
                 } else {
                     if let onSaveTranscriptSnapshot {
-                        Button("Save Log") {
+                        ObsidianActionButton(title: "Save Log", tint: ObsidianPalette.teal, compact: true) {
                             onSaveTranscriptSnapshot()
                         }
-                        .controlSize(.mini)
                         .disabled(!liveTerminal.hasContent)
-                        .help("Save current terminal output snapshot to active run terminal/ logs")
+                        .opacity(liveTerminal.hasContent ? 1.0 : 0.45)
+                        .help("Save current terminal output snapshot to active run terminal logs")
                     }
 
-                    Button("Copy") {
+                    ObsidianActionButton(title: "Copy", tint: .secondary, compact: true) {
                         copyTerminalOutput()
                     }
-                    .controlSize(.mini)
                     .disabled(liveTerminal.stdoutText.isEmpty && liveTerminal.stderrText.isEmpty)
-                    .help("Copy live terminal stdout & stderr to clipboard")
+                    .opacity((liveTerminal.stdoutText.isEmpty && liveTerminal.stderrText.isEmpty) ? 0.45 : 1.0)
+                    .help("Copy live terminal output to clipboard")
 
-                    Button("Clear") {
+                    ObsidianActionButton(title: "Clear", tint: .secondary, compact: true) {
                         liveTerminal.clear()
                     }
-                    .controlSize(.mini)
                     .disabled(!liveTerminal.hasContent)
+                    .opacity(liveTerminal.hasContent ? 1.0 : 0.45)
                     .help("Clear visible terminal output buffer")
+                }
+
+                if let onToggleFloat {
+                    Button {
+                        onToggleFloat()
+                    } label: {
+                        Image(systemName: isFloating ? "pip.exit" : "pip.enter")
+                    }
+                    .buttonStyle(.obsidian(tint: ObsidianPalette.cyan, compact: true))
+                    .help(isFloating ? "Dock Terminal back into Sherman St" : "Pop out Structured Terminal into floating window")
                 }
 
                 if let onCollapse, !isCompact {
@@ -2269,8 +2014,7 @@ struct LiveTerminalPaneView: View {
                     } label: {
                         Image(systemName: "chevron.down")
                     }
-                    .buttonStyle(.borderless)
-                    .controlSize(.small)
+                    .buttonStyle(.obsidian(tint: .secondary, compact: true))
                     .help("Collapse Live Terminal")
                 }
             }
@@ -2379,12 +2123,20 @@ private struct WorkspaceKeyShortcutBridge: NSViewRepresentable {
     @ObservedObject var screenPreviewModel: LiveScreenPreviewModel
     @ObservedObject var layoutStore: WorkspaceLayoutStore
     @ObservedObject var projectWorkspaceManager: ProjectWorkspaceManager
+    let sshConnectionManager: SSHGuestConnectionManager?
+    #if arch(arm64)
+    let agentVMManager: AgentVMManager?
+    #else
+    let agentVMManager: AnyObject?
+    #endif
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             screenPreviewModel: screenPreviewModel,
             layoutStore: layoutStore,
-            projectWorkspaceManager: projectWorkspaceManager
+            projectWorkspaceManager: projectWorkspaceManager,
+            sshConnectionManager: sshConnectionManager,
+            agentVMManager: agentVMManager
         )
     }
 
@@ -2395,6 +2147,8 @@ private struct WorkspaceKeyShortcutBridge: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: ShortcutHostNSView, context: Context) {
+        context.coordinator.sshConnectionManager = sshConnectionManager
+        context.coordinator.agentVMManager = agentVMManager
         context.coordinator.attach(to: nsView)
     }
 
@@ -2407,18 +2161,44 @@ private struct WorkspaceKeyShortcutBridge: NSViewRepresentable {
         let screenPreviewModel: LiveScreenPreviewModel
         let layoutStore: WorkspaceLayoutStore
         let projectWorkspaceManager: ProjectWorkspaceManager
+        weak var sshConnectionManager: SSHGuestConnectionManager?
+        #if arch(arm64)
+        weak var agentVMManager: AgentVMManager?
+        #else
+        weak var agentVMManager: AnyObject?
+        #endif
         private weak var hostView: ShortcutHostNSView?
         private var monitorToken: Any?
 
+        #if arch(arm64)
         init(
             screenPreviewModel: LiveScreenPreviewModel,
             layoutStore: WorkspaceLayoutStore,
-            projectWorkspaceManager: ProjectWorkspaceManager
+            projectWorkspaceManager: ProjectWorkspaceManager,
+            sshConnectionManager: SSHGuestConnectionManager?,
+            agentVMManager: AgentVMManager?
         ) {
             self.screenPreviewModel = screenPreviewModel
             self.layoutStore = layoutStore
             self.projectWorkspaceManager = projectWorkspaceManager
+            self.sshConnectionManager = sshConnectionManager
+            self.agentVMManager = agentVMManager
         }
+        #else
+        init(
+            screenPreviewModel: LiveScreenPreviewModel,
+            layoutStore: WorkspaceLayoutStore,
+            projectWorkspaceManager: ProjectWorkspaceManager,
+            sshConnectionManager: SSHGuestConnectionManager?,
+            agentVMManager: AnyObject?
+        ) {
+            self.screenPreviewModel = screenPreviewModel
+            self.layoutStore = layoutStore
+            self.projectWorkspaceManager = projectWorkspaceManager
+            self.sshConnectionManager = sshConnectionManager
+            self.agentVMManager = agentVMManager
+        }
+        #endif
 
         func attach(to view: ShortcutHostNSView) {
             self.hostView = view
@@ -2440,6 +2220,19 @@ private struct WorkspaceKeyShortcutBridge: NSViewRepresentable {
             guard let window = hostView?.window,
                   event.window === window,
                   window.attachedSheet == nil else {
+                return event
+            }
+
+            let vmFocused: Bool = {
+                #if arch(arm64)
+                return agentVMManager?.isDirectControlKeyboardFocused == true
+                #else
+                return false
+                #endif
+            }()
+            if sshConnectionManager?.isDirectControlKeyboardFocused == true
+                || vmFocused
+                || DirectControlFocusHelper.isDirectControlResponder(window.firstResponder) {
                 return event
             }
 

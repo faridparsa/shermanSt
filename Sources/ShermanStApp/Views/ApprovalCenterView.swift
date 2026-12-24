@@ -42,8 +42,8 @@ struct ApprovalCenterView: View {
                     }
                     .padding(24)
                     .frame(maxWidth: .infinity, minHeight: 160)
-                    .background(Color.white.opacity(0.02), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.white.opacity(0.07), lineWidth: 1))
+                    .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(ObsidianPalette.hairline, lineWidth: 1))
                 } else {
                     LazyVStack(spacing: 10) {
                         ForEach(model.pendingChallenges) { challenge in

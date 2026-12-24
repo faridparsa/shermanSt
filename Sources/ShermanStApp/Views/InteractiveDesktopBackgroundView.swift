@@ -3,21 +3,23 @@ import SwiftUI
 
 struct InteractiveDesktopBackgroundView: View {
     @ObservedObject var store: BackdropStudioStore
+    @Environment(\.colorScheme) private var colorScheme
 
     private let opacityBuckets = 6
 
     var body: some View {
         let cfg = store.config
         let palette = cfg.colorPreset
+        let isLight = (colorScheme == .light)
         ZStack {
-            palette.baseColor
+            (isLight ? ObsidianPalette.canvas : palette.baseColor)
                 .ignoresSafeArea()
 
             // Subtle ambient radial bloom behind desktop
             RadialGradient(
                 colors: [
-                    palette.primaryAccent.opacity(0.08),
-                    palette.secondaryAccent.opacity(0.03),
+                    (isLight ? ObsidianPalette.cyan : palette.primaryAccent).opacity(isLight ? 0.06 : 0.08),
+                    (isLight ? ObsidianPalette.teal : palette.secondaryAccent).opacity(isLight ? 0.03 : 0.03),
                     Color.clear
                 ],
                 center: .center,
@@ -28,7 +30,7 @@ struct InteractiveDesktopBackgroundView: View {
 
             TimelineView(.animation(minimumInterval: 1.0 / 120.0, paused: cfg.isPaused)) { timeline in
                 Canvas(rendersAsynchronously: true) { context, size in
-                    renderGrid(context: &context, size: size, date: timeline.date, config: cfg)
+                    renderGrid(context: &context, size: size, date: timeline.date, config: cfg, isLight: isLight)
                 }
             }
             .background(
@@ -48,7 +50,8 @@ struct InteractiveDesktopBackgroundView: View {
         context: inout GraphicsContext,
         size: CGSize,
         date: Date,
-        config: BackdropConfig
+        config: BackdropConfig,
+        isLight: Bool
     ) {
         guard size.width > 8, size.height > 8 else { return }
         let uptime = ProcessInfo.processInfo.systemUptime
@@ -72,7 +75,11 @@ struct InteractiveDesktopBackgroundView: View {
         primaryResolved.reserveCapacity(characters.count)
         secondaryResolved.reserveCapacity(characters.count)
 
-        let bucketAlphas: [Double] = [0.06, 0.14, 0.28, 0.48, 0.70, 0.92]
+        let bucketAlphas: [Double] = isLight
+            ? [0.05, 0.11, 0.20, 0.34, 0.50, 0.68]
+            : [0.06, 0.14, 0.28, 0.48, 0.70, 0.92]
+        let primaryColor = isLight ? ObsidianPalette.cyan : palette.primaryAccent
+        let secondaryColor = isLight ? ObsidianPalette.teal : palette.secondaryAccent
         for char in characters {
             let label = String(char)
             var pRow: [GraphicsContext.ResolvedText] = []
@@ -80,8 +87,8 @@ struct InteractiveDesktopBackgroundView: View {
             pRow.reserveCapacity(opacityBuckets)
             sRow.reserveCapacity(opacityBuckets)
             for alpha in bucketAlphas {
-                let textPrimary = Text(label).font(monoFont).foregroundColor(palette.primaryAccent.opacity(alpha))
-                let textSecondary = Text(label).font(monoFont).foregroundColor(palette.secondaryAccent.opacity(alpha))
+                let textPrimary = Text(label).font(monoFont).foregroundColor(primaryColor.opacity(alpha))
+                let textSecondary = Text(label).font(monoFont).foregroundColor(secondaryColor.opacity(alpha))
                 pRow.append(context.resolve(textPrimary))
                 sRow.append(context.resolve(textSecondary))
             }

@@ -78,7 +78,7 @@ struct ObsidianDockView: View {
 
             if !dynamicItems.isEmpty {
                 Rectangle()
-                    .fill(Color.white.opacity(0.18))
+                    .fill(ObsidianPalette.hairlineStrong)
                     .frame(width: 1, height: 32)
                     .padding(.horizontal, 4)
                     .padding(.bottom, 7)

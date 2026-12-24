@@ -14,9 +14,24 @@ final class AppsSettingsModel: ObservableObject {
     @Published var sensitiveBundles: [String] = []
     @Published var newSensitiveBundleInput: String = ""
     @Published var selectedDuration: SupervisedGUISessionDuration = .tenMinutes
+    @Published var guiSessionDurationSeconds: Int = 600
+    @Published var customGUIDurationValueText: String = "10"
+    @Published var customGUIDurationUnit: SupervisedDurationUnit = .minutes
+    @Published var customGUIDurationError: String?
     @Published var selectedKillSwitch: EmergencyKillSwitchShortcut = .controlOptionK
-    @Published var effectiveKillSwitchSymbol: String = SupervisedGUIPolicyStore.shared.effectiveKillSwitchShortcut.displaySymbol
+    @Published var effectiveKillSwitchSymbol: String = SupervisedGUIPolicyStore.shared.effectiveKillSwitchDisplaySymbol
     @Published var selectedActionBudget: SupervisedGUIActionBudget = .unlimited
+    @Published var guiActionBudgetCount: Int = 0
+    @Published var customGUIBudgetText: String = "0"
+    @Published var customGUIBudgetError: String?
+
+    var selectedGUIDurationPreset: SupervisedGUISessionDuration? {
+        SupervisedGUISessionDuration(rawValue: guiSessionDurationSeconds)
+    }
+
+    var selectedGUIBudgetPreset: SupervisedGUIActionBudget? {
+        SupervisedGUIActionBudget(rawValue: guiActionBudgetCount)
+    }
     @Published var screenCaptureEnabled: Bool = false
     @Published var guiInputEnabled: Bool = false
     @Published var bridgePushEnabled: Bool = false
@@ -45,6 +60,15 @@ final class AppsSettingsModel: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.reload()
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: SupervisedGUIPolicyStore.killSwitchDidChangeNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.selectedKillSwitch = self.guiPolicyStore.killSwitchShortcut
+                self.effectiveKillSwitchSymbol = self.guiPolicyStore.effectiveKillSwitchDisplaySymbol
             }
             .store(in: &cancellables)
 
@@ -77,8 +101,23 @@ final class AppsSettingsModel: ObservableObject {
         allowedRemoteApps = profile.appRules.filter { $0.allowed && !AppAllowlistStore.isValidBundleIdentifier($0.identifier) }.map(\.identifier)
         allowUnlistedAppLaunch = profile.allowUnlistedAppLaunch
         sensitiveBundles = profile.sensitiveAppIdentifiers
-        selectedDuration = SupervisedGUISessionDuration(rawValue: profile.guiSessionDuration) ?? .perCommand
-        selectedActionBudget = SupervisedGUIActionBudget(rawValue: profile.guiActionBudget) ?? .fifteen
+        guiSessionDurationSeconds = max(0, profile.guiSessionDuration)
+        selectedDuration = SupervisedGUISessionDuration(rawValue: guiSessionDurationSeconds) ?? .perCommand
+        let parsedDurationDraft = Int(customGUIDurationValueText.trimmingCharacters(in: .whitespacesAndNewlines))
+        let draftSeconds = parsedDurationDraft.map { SupervisedDurationUnit.seconds(for: $0, unit: customGUIDurationUnit) }
+        if draftSeconds != guiSessionDurationSeconds {
+            let decomposed = SupervisedDurationUnit.decompose(seconds: guiSessionDurationSeconds)
+            customGUIDurationValueText = String(decomposed.value)
+            customGUIDurationUnit = decomposed.unit
+        }
+        customGUIDurationError = nil
+
+        guiActionBudgetCount = max(0, profile.guiActionBudget)
+        selectedActionBudget = SupervisedGUIActionBudget(rawValue: guiActionBudgetCount) ?? .fifteen
+        if Int(customGUIBudgetText.trimmingCharacters(in: .whitespacesAndNewlines)) != guiActionBudgetCount {
+            customGUIBudgetText = String(guiActionBudgetCount)
+        }
+        customGUIBudgetError = nil
         screenCaptureEnabled = profile.screenCaptureEnabled
         guiInputEnabled = profile.guiInputEnabled
         bridgePushEnabled = profile.bridgePushEnabled
@@ -88,7 +127,7 @@ final class AppsSettingsModel: ObservableObject {
 
         // Host-wide controls
         selectedKillSwitch = guiPolicyStore.killSwitchShortcut
-        effectiveKillSwitchSymbol = guiPolicyStore.effectiveKillSwitchShortcut.displaySymbol
+        effectiveKillSwitchSymbol = guiPolicyStore.effectiveKillSwitchDisplaySymbol
         vmHardwareProfile = guiPolicyStore.vmHardwareProfile
     }
 
@@ -243,18 +282,49 @@ final class AppsSettingsModel: ObservableObject {
     }
 
     func updateSessionDuration(_ duration: SupervisedGUISessionDuration) {
+        applyGUIDurationSeconds(duration.rawValue)
+        statusMessage = "Pair GUI session duration set to \(duration.longDisplayName)."
+    }
+
+    func setCustomGUIDurationUnit(_ unit: SupervisedDurationUnit) {
+        customGUIDurationUnit = unit
+        _ = applyCustomGUIDurationFromInput()
+    }
+
+    @discardableResult
+    func applyCustomGUIDurationFromInput() -> Bool {
+        let trimmed = customGUIDurationValueText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = Int(trimmed), value >= 0 else {
+            customGUIDurationError = "Enter a whole number ≥ 0 (0 = Per-command)."
+            return false
+        }
+        let seconds = SupervisedDurationUnit.seconds(for: value, unit: customGUIDurationUnit)
+        customGUIDurationError = nil
+        applyGUIDurationSeconds(seconds, preserveUnit: true)
+        statusMessage = "Pair GUI session duration set to \(SupervisedDurationUnit.formatLongDuration(seconds: seconds))."
+        return true
+    }
+
+    func applyGUIDurationSeconds(_ rawSeconds: Int, preserveUnit: Bool = false) {
+        let clamped = min(max(0, rawSeconds), SupervisedDurationUnit.maximumDurationSeconds)
         let scope = scopeState.selectedScopeID
         scopeStore.mutateProfile(for: scope) { profile in
-            profile.guiSessionDuration = duration.rawValue
-            profile.guiApprovalRequired = (duration == .perCommand) || profile.guiApprovalRequired
+            profile.guiSessionDuration = clamped
+            profile.guiApprovalRequired = (clamped == 0) || profile.guiApprovalRequired
         }
-        selectedDuration = duration
+        guiSessionDurationSeconds = clamped
+        selectedDuration = SupervisedGUISessionDuration(rawValue: clamped) ?? .perCommand
+        if !preserveUnit {
+            let decomposed = SupervisedDurationUnit.decompose(seconds: clamped)
+            customGUIDurationValueText = String(decomposed.value)
+            customGUIDurationUnit = decomposed.unit
+        }
     }
 
     func updateKillSwitchShortcut(_ shortcut: EmergencyKillSwitchShortcut) {
         guiPolicyStore.killSwitchShortcut = shortcut
         selectedKillSwitch = shortcut
-        effectiveKillSwitchSymbol = guiPolicyStore.effectiveKillSwitchShortcut.displaySymbol
+        effectiveKillSwitchSymbol = guiPolicyStore.effectiveKillSwitchDisplaySymbol
         statusMessage = "Host-wide emergency kill-switch set to \(shortcut.displayName)."
     }
 
@@ -267,17 +337,46 @@ final class AppsSettingsModel: ObservableObject {
     func resetKillSwitchToDefault() {
         guiPolicyStore.resetKillSwitchToDefault()
         selectedKillSwitch = .controlOptionK
-        effectiveKillSwitchSymbol = guiPolicyStore.effectiveKillSwitchShortcut.displaySymbol
-        statusMessage = "Host-wide emergency kill-switch reset to ⌃⌥K."
+        effectiveKillSwitchSymbol = guiPolicyStore.effectiveKillSwitchDisplaySymbol
+        statusMessage = "Host-wide emergency kill-switch reset to \(effectiveKillSwitchSymbol)."
+    }
+
+    func clearKillSwitchShortcut() {
+        guiPolicyStore.clearKillSwitchShortcut()
+        effectiveKillSwitchSymbol = guiPolicyStore.effectiveKillSwitchDisplaySymbol
+        statusMessage = "Host-wide emergency kill-switch global shortcut disabled."
     }
 
     func updateActionBudget(_ budget: SupervisedGUIActionBudget) {
+        applyGUIActionBudgetCount(budget.rawValue)
+        statusMessage = "Pair GUI action cap set to \(budget.displayName)."
+    }
+
+    @discardableResult
+    func applyCustomGUIBudgetFromInput() -> Bool {
+        let trimmed = customGUIBudgetText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let count = Int(trimmed), count >= 0 else {
+            customGUIBudgetError = "Enter a whole number ≥ 0 (0 = Unlimited)."
+            return false
+        }
+        let clamped = min(count, 100_000)
+        customGUIBudgetError = nil
+        applyGUIActionBudgetCount(clamped)
+        statusMessage = clamped == 0 ? "Pair GUI action cap set to Unlimited." : "Pair GUI action cap set to \(clamped) actions."
+        return true
+    }
+
+    func applyGUIActionBudgetCount(_ rawCount: Int) {
+        let clamped = max(0, min(rawCount, 100_000))
         let scope = scopeState.selectedScopeID
         scopeStore.mutateProfile(for: scope) { profile in
-            profile.guiActionBudget = budget.rawValue
+            profile.guiActionBudget = clamped
         }
-        selectedActionBudget = budget
-        statusMessage = "Pair GUI action cap set to \(budget.displayName)."
+        guiActionBudgetCount = clamped
+        selectedActionBudget = SupervisedGUIActionBudget(rawValue: clamped) ?? .fifteen
+        if Int(customGUIBudgetText.trimmingCharacters(in: .whitespacesAndNewlines)) != clamped {
+            customGUIBudgetText = String(clamped)
+        }
     }
 
     var hostMaxCPUCores: Int {
@@ -380,7 +479,7 @@ struct AllowedAppsSectionView: View {
                 )
             }
             .padding(8)
-            .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 8))
+            .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8))
 
             if model.appRules.isEmpty {
                 Text("No applications are currently allowlisted for this pair.")
@@ -503,14 +602,21 @@ struct AppsSettingsView: View {
                         Text("SESSION DURATION")
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                             .foregroundStyle(.secondary)
-                        ObsidianRadioGroup(
+                        ObsidianOptionalRadioGroup(
                             options: SupervisedGUISessionDuration.allCases,
-                            selection: Binding(
-                                get: { model.selectedDuration },
-                                set: { model.updateSessionDuration($0) }
-                            ),
+                            selection: model.selectedGUIDurationPreset,
+                            onSelect: { model.updateSessionDuration($0) },
                             label: { $0.displayName },
                             tint: ObsidianPalette.amber
+                        )
+                        ObsidianCustomDurationInputRow(
+                            valueText: $model.customGUIDurationValueText,
+                            unit: model.customGUIDurationUnit,
+                            onChangeUnit: { model.setCustomGUIDurationUnit($0) },
+                            effectiveSeconds: model.guiSessionDurationSeconds,
+                            errorMessage: model.customGUIDurationError,
+                            tint: ObsidianPalette.amber,
+                            onCommit: { model.applyCustomGUIDurationFromInput() }
                         )
                     }
 
@@ -526,7 +632,8 @@ struct AppsSettingsView: View {
                             menuController: .shared,
                             conflictsWith: { SupervisedGUIPolicyStore.shared.effectiveMiniHUDHotkey },
                             onRecord: { model.updateCustomKillSwitchShortcut($0) },
-                            onReset: { model.resetKillSwitchToDefault() }
+                            onReset: { model.resetKillSwitchToDefault() },
+                            onClear: { model.clearKillSwitchShortcut() }
                         )
                     }
                 }
@@ -546,7 +653,7 @@ struct AppsSettingsView: View {
         }
         .frame(maxWidth: 700)
         .background(ObsidianPalette.canvas)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
         .onAppear {
             model.reload()
         }
@@ -580,7 +687,7 @@ struct SensitiveAppDenylistSectionView: View {
                     }
                     .padding(.horizontal, 9)
                     .padding(.vertical, 6)
-                    .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 7))
+                    .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 7))
                 }
             }
 

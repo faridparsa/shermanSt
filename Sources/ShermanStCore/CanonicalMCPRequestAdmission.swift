@@ -233,7 +233,7 @@ public enum CanonicalMCPRequestAdmission {
             payload = .appOpen(bundleIdentifier: bundleIdentifier)
 
         case .screenCapture:
-            guard Set(arguments.keys).isSubset(of: Set(["display_id", "max_width", "format", "label", "save_path", "region", "zoom", "grid_overlay"])) else {
+            guard Set(arguments.keys).isSubset(of: Set(["display_id", "max_width", "resolution", "format", "label", "save_path", "region", "zoom", "grid_overlay"])) else {
                 return .failure(.invalidArguments)
             }
             let displayID: Int?
@@ -245,14 +245,34 @@ public enum CanonicalMCPRequestAdmission {
             } else {
                 displayID = nil
             }
-            let maxWidth: Int
+            let explicitMaxWidth: Int?
             if let rawWidth = arguments["max_width"] {
-                guard let parsed = integerValue(rawWidth, min: 320, max: 1920) else {
+                guard let parsed = integerValue(
+                    rawWidth,
+                    min: ScreenCaptureResolutionPreset.minimumWidth,
+                    max: ScreenCaptureResolutionPreset.maximumWidth
+                ) else {
                     return .failure(.invalidArguments)
                 }
-                maxWidth = parsed
+                explicitMaxWidth = parsed
             } else {
-                maxWidth = 1280
+                explicitMaxWidth = nil
+            }
+            let resolutionPresetRaw: String?
+            if let rawPreset = arguments["resolution"] {
+                guard let value = rawPreset as? String,
+                      ScreenCaptureResolutionPreset(rawValue: value) != nil else {
+                    return .failure(.invalidArguments)
+                }
+                resolutionPresetRaw = value
+            } else {
+                resolutionPresetRaw = nil
+            }
+            guard let maxWidth = ScreenCaptureResolutionPreset.resolveMaxWidth(
+                explicitMaxWidth: explicitMaxWidth,
+                resolutionPresetRaw: resolutionPresetRaw
+            ) else {
+                return .failure(.invalidArguments)
             }
             let format: String
             if let rawFormat = arguments["format"] {

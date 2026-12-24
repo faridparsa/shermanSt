@@ -71,12 +71,17 @@ struct ObsidianMenuBarView: View {
 
             Text(desktopStore.focusedWindow?.appKind.title ?? "Sherman OS")
                 .font(.system(size: 11.5, weight: .bold))
-                .foregroundStyle(.white.opacity(0.92))
+                .foregroundStyle(ObsidianPalette.primaryText)
                 .lineLimit(1)
                 .padding(.horizontal, 4)
 
             obsidianBarTrigger(id: "bar.file") {
                 Text("File")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+
+            obsidianBarTrigger(id: "bar.view") {
+                Text("View")
                     .font(.system(size: 11.5, weight: .medium))
             }
 
@@ -109,7 +114,7 @@ struct ObsidianMenuBarView: View {
             menuController.toggleMenuBarDropdown(id)
         } label: {
             label()
-                .foregroundStyle(isOpen ? ObsidianPalette.cyan : .white.opacity(0.85))
+                .foregroundStyle(isOpen ? ObsidianPalette.cyan : ObsidianPalette.primaryText.opacity(0.88))
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3.5)
                 .background(
@@ -198,6 +203,46 @@ struct ObsidianMenuBarView: View {
                 }
             ]
 
+        case "bar.view":
+            var items: [ObsidianContextMenuItem] = [
+                .section(id: "view.secAppearance", title: "Appearance")
+            ]
+            for mode in AppAppearanceMode.allCases {
+                let symbol: String = {
+                    switch mode {
+                    case .system: return "circle.lefthalf.filled"
+                    case .dark: return "moon.fill"
+                    case .light: return "sun.max.fill"
+                    }
+                }()
+                items.append(
+                    .action(
+                        id: "view.appearance.\(mode.rawValue)",
+                        title: mode.displayName,
+                        symbol: symbol,
+                        tint: ObsidianPalette.cyan,
+                        isChecked: ShermanStThemeStore.shared.appearanceMode == mode
+                    ) {
+                        ShermanStThemeStore.shared.appearanceMode = mode
+                    }
+                )
+            }
+            items.append(.divider(id: "view.div1"))
+            items.append(.section(id: "view.secWorkspace", title: "Workspace Mode"))
+            for wsMode in WorkspaceCanvasMode.allCases {
+                items.append(
+                    .action(
+                        id: "view.ws.\(wsMode.rawValue)",
+                        title: wsMode.displayName,
+                        symbol: wsMode == .obsidianDesktop ? "macwindow.on.rectangle" : "rectangle.split.2x1",
+                        isChecked: layoutStore.canvasMode == wsMode
+                    ) {
+                        layoutStore.canvasMode = wsMode
+                    }
+                )
+            }
+            return items
+
         case "bar.window":
             let focused = desktopStore.focusedWindow
             let hasFocus = focused != nil
@@ -230,6 +275,9 @@ struct ObsidianMenuBarView: View {
                 .divider(id: "win.div2"),
                 .action(id: "win.mc", title: "Mission Control", shortcut: "⌘⇧E", symbol: "square.grid.3x2") {
                     desktopStore.isMissionControlOpen.toggle()
+                },
+                .action(id: "win.resetOpacity", title: "Reset Window Opacity", symbol: "circle.lefthalf.filled", isDisabled: desktopStore.windows.isEmpty && desktopStore.rememberedOpacities.isEmpty) {
+                    desktopStore.resetAllWindowOpacities()
                 },
                 .action(id: "win.clearMem", title: "Clear Remembered Window Positions", symbol: "trash.slash") {
                     desktopStore.clearRememberedWindowPositions()
@@ -347,7 +395,7 @@ struct ObsidianMenuBarView: View {
         }
         .padding(14)
         .background(ObsidianPalette.canvas)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
     }
 
     // MARK: - Right System Tray (Isolated Leaf Observers)
@@ -405,7 +453,7 @@ struct ObsidianMenuBarView: View {
                             .font(.system(size: 9.5, weight: active ? .bold : .medium, design: .monospaced))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
-                            .foregroundStyle(active ? .white : .secondary)
+                            .foregroundStyle(active ? ObsidianPalette.primaryText : .secondary)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2.5)
                             .background(active ? mode.modeAccentColor.opacity(0.28) : Color.clear, in: Capsule())
@@ -420,13 +468,18 @@ struct ObsidianMenuBarView: View {
                 }
             }
             .padding(2)
-            .background(Color.white.opacity(0.05), in: Capsule())
+            .background(ObsidianPalette.subtleFill, in: Capsule())
 
             MenuBarSupervisionBadge(hudController: hudController)
 
             MenuBarPendingApprovalsBadge(
                 approvalCenterModel: approvalCenterModel,
                 desktopStore: desktopStore
+            )
+
+            MenuBarAssistantToggleButton(
+                preferencesStore: AssistantPreferencesStore.shared,
+                miniAssistantController: MiniAssistantWindowController.shared
             )
 
             MenuBarMiniHUDToggleButton(miniHUDController: miniHUDController)
@@ -549,17 +602,17 @@ private struct MenuBarConnectionPill: View {
                     .frame(width: 6, height: 6)
                 Text(resolved.label)
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(resolved.isActiveOrAttention ? Color.white.opacity(0.92) : Color.secondary)
+                    .foregroundStyle(resolved.isActiveOrAttention ? ObsidianPalette.primaryText : Color.secondary)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(
-                (resolved.isActiveOrAttention ? dotColor : Color.white).opacity(fillOpacity),
+                (resolved.isActiveOrAttention ? dotColor : ObsidianPalette.primaryText).opacity(fillOpacity),
                 in: Capsule()
             )
             .overlay(
                 Capsule()
-                    .strokeBorder((resolved.isActiveOrAttention ? dotColor : Color.white).opacity(borderOpacity), lineWidth: 1)
+                    .strokeBorder((resolved.isActiveOrAttention ? dotColor : ObsidianPalette.primaryText).opacity(borderOpacity), lineWidth: 1)
             )
             .contentShape(Rectangle())
         }
@@ -568,7 +621,7 @@ private struct MenuBarConnectionPill: View {
         .popover(isPresented: $state.isPresented, arrowEdge: .bottom) {
             connectionPopoverBuilder()
                 .background(ObsidianPalette.canvas)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
         }
         .help("Manage Local MCP & OpenAI Secure Tunnel connections")
     }
@@ -622,14 +675,14 @@ private struct MenuBarProjectPill: View {
                                 .foregroundStyle(ObsidianPalette.teal)
                             Text(proj.name)
                                 .font(.system(size: 11.5, weight: isActive ? .bold : .regular))
-                                .foregroundStyle(.white.opacity(0.92))
+                                .foregroundStyle(ObsidianPalette.primaryText)
                             Spacer()
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
                         .background(
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(isActive ? ObsidianPalette.teal.opacity(0.16) : Color.white.opacity(0.03))
+                                .fill(isActive ? ObsidianPalette.teal.opacity(0.16) : ObsidianPalette.subtleFill)
                         )
                         .contentShape(Rectangle())
                     }
@@ -637,7 +690,7 @@ private struct MenuBarProjectPill: View {
                     .focusEffectDisabled()
                 }
 
-                Divider().overlay(Color.white.opacity(0.08))
+                Divider().overlay(ObsidianPalette.hairline)
 
                 ObsidianActionButton(
                     title: "Open Projects & Files App",
@@ -652,7 +705,7 @@ private struct MenuBarProjectPill: View {
             .padding(12)
             .frame(width: 248)
             .background(ObsidianPalette.canvas)
-            .preferredColorScheme(.dark)
+            .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
         }
         .help("Switch active Project or manage Runs")
     }
@@ -748,6 +801,30 @@ private struct MenuBarPendingApprovalsBadge: View {
             .buttonStyle(.plain)
             .focusEffectDisabled()
             .help("Pending approvals waiting — click to open Approvals app")
+        }
+    }
+}
+
+private struct MenuBarAssistantToggleButton: View {
+    @ObservedObject var preferencesStore: AssistantPreferencesStore
+    @ObservedObject var miniAssistantController: MiniAssistantWindowController
+
+    var body: some View {
+        if preferencesStore.showMenuBarAssistantIcon {
+            Button {
+                miniAssistantController.toggle()
+            } label: {
+                Image(systemName: "sparkles.rectangle.stack")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(miniAssistantController.isVisible ? ObsidianPalette.cyan : .secondary)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .help(
+                preferencesStore.customHotkey.map { "Toggle Mini Assistant (\($0.displaySymbol))" }
+                ?? "Toggle Mini Assistant"
+            )
         }
     }
 }

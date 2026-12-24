@@ -929,6 +929,7 @@ final class AgentVMManager: NSObject, ObservableObject {
     @Published var clipboardStatusMessage: String?
     @Published var virtualMachineForDisplay: VZVirtualMachine?
     @Published var captureSystemKeysInView: Bool = false
+    @Published var isDirectControlKeyboardFocused: Bool = false
     @Published var paths: AgentVMPaths
     @Published var storageInfo: AgentVMStorageVolumeInfo
     @Published var vms: [AgentVMManifest] = []
@@ -1754,6 +1755,73 @@ final class AgentVMManager: NSObject, ObservableObject {
         broker.sendCancel(operationID: operationID, reason: reason)
     }
 
+    // MARK: - Direct Interactive Input Helpers (Fallback / Guest Agent)
+
+    func sendDirectClick(logicalPoint: CGPoint, button: String = "left") async {
+        guard vmState == .running, guestAgentConnected else { return }
+        _ = try? await dispatchGuestTool(
+            method: "gui.click",
+            arguments: [
+                "x": .double(Double(Int(logicalPoint.x.rounded()))),
+                "y": .double(Double(Int(logicalPoint.y.rounded()))),
+                "button": .string(button)
+            ],
+            timeoutSeconds: 8
+        )
+    }
+
+    func sendDirectDrag(from startLogicalPoint: CGPoint, to endLogicalPoint: CGPoint, button: String = "left") async {
+        guard vmState == .running, guestAgentConnected else { return }
+        _ = try? await dispatchGuestTool(
+            method: "gui.drag",
+            arguments: [
+                "start_x": .double(Double(Int(startLogicalPoint.x.rounded()))),
+                "start_y": .double(Double(Int(startLogicalPoint.y.rounded()))),
+                "end_x": .double(Double(Int(endLogicalPoint.x.rounded()))),
+                "end_y": .double(Double(Int(endLogicalPoint.y.rounded()))),
+                "button": .string(button)
+            ],
+            timeoutSeconds: 10
+        )
+    }
+
+    func sendDirectScroll(logicalPoint: CGPoint, deltaX: Int, deltaY: Int) async {
+        guard (deltaX != 0 || deltaY != 0), vmState == .running, guestAgentConnected else { return }
+        _ = try? await dispatchGuestTool(
+            method: "gui.scroll",
+            arguments: [
+                "x": .double(Double(Int(logicalPoint.x.rounded()))),
+                "y": .double(Double(Int(logicalPoint.y.rounded()))),
+                "delta_x": .int(deltaX),
+                "delta_y": .int(deltaY)
+            ],
+            timeoutSeconds: 8
+        )
+    }
+
+    func sendDirectType(text: String, pressEnter: Bool = false) async {
+        guard (!text.isEmpty || pressEnter), vmState == .running, guestAgentConnected else { return }
+        _ = try? await dispatchGuestTool(
+            method: "gui.type",
+            arguments: [
+                "text": .string(text),
+                "press_enter": .bool(pressEnter)
+            ],
+            timeoutSeconds: 10
+        )
+    }
+
+    func sendDirectHotkey(keys: [String]) async {
+        guard !keys.isEmpty, vmState == .running, guestAgentConnected else { return }
+        _ = try? await dispatchGuestTool(
+            method: "gui.hotkey",
+            arguments: [
+                "keys": .array(keys.map { .string($0) })
+            ],
+            timeoutSeconds: 8
+        )
+    }
+
     // MARK: - Configuration & Helpers
 
     static func locateHostGuestAgentBinary() -> URL? {
@@ -1884,6 +1952,7 @@ final class AgentVMManager: NSObject, ObservableObject {
         guestAgentConnected = false
         guestAccessibilityGranted = false
         guestScreenRecordingGranted = false
+        isDirectControlKeyboardFocused = false
         refreshInstallationStatus()
     }
 
@@ -2033,27 +2102,166 @@ extension AgentVMManager: VZVirtualMachineDelegate {
     }
 }
 
-/// Interactive host display view embedding Apple's `VZVirtualMachineView`.
+/// Interactive host display view embedding Apple's `VZVirtualMachineView` inside a
+/// focus-aware container so clicks, right-clicks, drags, scroll, typing, and hotkeys
+/// stay routed cleanly to the VM without parent monitors stripping first responder.
+final class AgentVMDisplayContainerNSView: NSView {
+    let vzView = VZVirtualMachineView()
+    var onFocusChanged: ((Bool) -> Void)?
+    nonisolated(unsafe) private var clickMonitorToken: Any?
+    private var isCurrentlyFocused: Bool = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        vzView.translatesAutoresizingMaskIntoConstraints = false
+        vzView.automaticallyReconfiguresDisplay = true
+        addSubview(vzView)
+        NSLayoutConstraint.activate([
+            vzView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            vzView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            vzView.topAnchor.constraint(equalTo: topAnchor),
+            vzView.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        if let token = clickMonitorToken {
+            NSEvent.removeMonitor(token)
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        installClickMonitorIfNeeded()
+        syncResponderFocus()
+    }
+
+    private func installClickMonitorIfNeeded() {
+        if let token = clickMonitorToken {
+            NSEvent.removeMonitor(token)
+            clickMonitorToken = nil
+        }
+        guard window != nil else { return }
+        clickMonitorToken = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown]
+        ) { [weak self] event in
+            guard let self, let win = self.window, event.window === win else {
+                return event
+            }
+            let pt = self.convert(event.locationInWindow, from: nil)
+            let inside = self.bounds.contains(pt)
+            if inside {
+                if !self.isCurrentlyFocused {
+                    self.isCurrentlyFocused = true
+                    let cb = self.onFocusChanged
+                    DispatchQueue.main.async { cb?(true) }
+                }
+                // Ensure VZVirtualMachineView acquires keyboard focus even on right-click or first click.
+                if (win.firstResponder as? NSView)?.isDescendant(of: self.vzView) != true {
+                    win.makeFirstResponder(self.vzView)
+                }
+            } else if self.isCurrentlyFocused {
+                self.isCurrentlyFocused = false
+                let cb = self.onFocusChanged
+                DispatchQueue.main.async { cb?(false) }
+            }
+            return event
+        }
+    }
+
+    func syncResponderFocus() {
+        guard let win = window else { return }
+        let responderView = win.firstResponder as? NSView
+        let nowFocused = responderView?.isDescendant(of: self) == true
+        if nowFocused != isCurrentlyFocused {
+            isCurrentlyFocused = nowFocused
+            let cb = onFocusChanged
+            DispatchQueue.main.async { cb?(nowFocused) }
+        }
+    }
+}
+
 struct AgentVMDisplayView: NSViewRepresentable {
     let virtualMachine: VZVirtualMachine?
     let capturesSystemKeys: Bool
+    var onFocusChanged: ((Bool) -> Void)? = nil
 
-    func makeNSView(context: Context) -> VZVirtualMachineView {
-        let view = VZVirtualMachineView()
-        view.automaticallyReconfiguresDisplay = true
-        view.capturesSystemKeys = capturesSystemKeys
-        view.virtualMachine = virtualMachine
-        return view
+    func makeNSView(context: Context) -> AgentVMDisplayContainerNSView {
+        let container = AgentVMDisplayContainerNSView()
+        container.vzView.automaticallyReconfiguresDisplay = true
+        container.vzView.capturesSystemKeys = capturesSystemKeys
+        container.vzView.virtualMachine = virtualMachine
+        container.onFocusChanged = onFocusChanged
+        return container
     }
 
-    func updateNSView(_ nsView: VZVirtualMachineView, context: Context) {
-        if nsView.virtualMachine !== virtualMachine {
-            nsView.virtualMachine = virtualMachine
+    func updateNSView(_ nsView: AgentVMDisplayContainerNSView, context: Context) {
+        if nsView.vzView.virtualMachine !== virtualMachine {
+            nsView.vzView.virtualMachine = virtualMachine
         }
-        if nsView.capturesSystemKeys != capturesSystemKeys {
-            nsView.capturesSystemKeys = capturesSystemKeys
+        if nsView.vzView.capturesSystemKeys != capturesSystemKeys {
+            nsView.vzView.capturesSystemKeys = capturesSystemKeys
         }
-        nsView.automaticallyReconfiguresDisplay = true
+        nsView.vzView.automaticallyReconfiguresDisplay = true
+        nsView.onFocusChanged = onFocusChanged
+    }
+}
+
+/// Interactive Agent VM viewport surface with focus-border feedback and guest-agent fallback overlay.
+struct AgentVMLiveViewportCard: View {
+    @ObservedObject var agentVMManager: AgentVMManager
+    let isHumanTakeoverActive: Bool
+
+    var body: some View {
+        ZStack {
+            Color.black
+
+            if let vm = agentVMManager.virtualMachineForDisplay,
+               agentVMManager.vmState == .running || agentVMManager.vmState == .paused {
+                let effectiveCaptureKeys = agentVMManager.captureSystemKeysInView
+                    || agentVMManager.isDirectControlKeyboardFocused
+                    || isHumanTakeoverActive
+                AgentVMDisplayView(
+                    virtualMachine: vm,
+                    capturesSystemKeys: effectiveCaptureKeys,
+                    onFocusChanged: { focused in
+                        agentVMManager.isDirectControlKeyboardFocused = focused
+                    }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay {
+                    if agentVMManager.isDirectControlKeyboardFocused {
+                        Rectangle()
+                            .stroke(ObsidianPalette.emerald.opacity(0.65), lineWidth: 1.5)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .overlay(alignment: .bottomLeading) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(agentVMManager.isDirectControlKeyboardFocused ? ObsidianPalette.emerald : ObsidianPalette.cyan)
+                            .frame(width: 6, height: 6)
+                        Text(agentVMManager.isDirectControlKeyboardFocused ? "VM KEYS" : "VM CONTROL")
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(agentVMManager.isDirectControlKeyboardFocused ? ObsidianPalette.emerald : ObsidianPalette.cyan)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(ObsidianPalette.canvas.opacity(0.84), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+                    .padding(8)
+                    .allowsHitTesting(false)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 #endif

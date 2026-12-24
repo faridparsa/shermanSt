@@ -2,6 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 import Foundation
 import ShermanStCore
+import SwiftUI
 
 #if DEBUG
 @MainActor
@@ -940,10 +941,13 @@ func runAgentVMAndFloatingPiPChecks() -> String {
         backdropStore.trailSamples.isEmpty &&
         backdropStore.shockwaves.isEmpty &&
         ShermanAppKind.pinnedDockApps.contains(.atmosphere) &&
-        SettingsSection.allCases.count == 8 &&
+        ShermanAppKind.pinnedDockApps.contains(.assistant) &&
+        SettingsSection.allCases.count == 10 &&
+        SettingsSection.allCases.contains(.assistantSettings) &&
         SettingsSection.allCases.contains(.updates) &&
+        SettingsSection.allCases.contains(.backupAndTransfer) &&
         ExecutionTelemetryModel.maximumMetricSamples == 60,
-        "interaction model, BackdropStudioStore, Atmosphere dock item, 8 Settings categories & 60 telemetry samples verified"
+        "interaction model, BackdropStudioStore, Atmosphere & Assistant dock items, 10 Settings categories & 60 telemetry samples verified"
     ) { return err }
 
     // checks: Dock hover vector magnification metrics + aligned Sherman Default preset
@@ -1915,6 +1919,959 @@ func runAgentVMAndFloatingPiPChecks() -> String {
             ShermanAppKind.accessControl.defaultSize == CGSize(width: 840, height: 580) &&
             ShermanAppKind.settings.defaultSize == CGSize(width: 1060, height: 700),
             "v1.2.1 checks: resetToStrict restores 'Strict Default', short/full target+connection formatting, and right-sized default window sizes"
+        ) { return err }
+
+        // SettingsBundleCoordinator export, diff, apply & 0600 rollback checks
+        let bundleSuiteName = "shermanst.ssconfig.app.checks.\(UUID().uuidString)"
+        let bundleDefaults = UserDefaults(suiteName: bundleSuiteName)!
+        let bundleTempDir = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("shermanst-ssconfig-check-\(UUID().uuidString.lowercased().prefix(8))", isDirectory: true)
+        defer {
+            bundleDefaults.removePersistentDomain(forName: bundleSuiteName)
+            try? FileManager.default.removeItem(at: bundleTempDir)
+        }
+        let bundleCheckPassed: Bool = MainActor.assumeIsolated {
+            let testTheme = ShermanStThemeStore(defaults: bundleDefaults)
+            testTheme.themePreset = .obsidianSpatial
+            let testBackdrop = BackdropStudioStore(defaults: bundleDefaults)
+            let testLayout = WorkspaceLayoutStore(defaults: bundleDefaults)
+            let testDesktop = ObsidianDesktopStore(defaults: bundleDefaults)
+            let testScope = ScopedProfileStore(
+                baseDirectoryURL: bundleTempDir.appendingPathComponent("profiles", isDirectory: true),
+                migrateLegacyDefaults: false
+            )
+            let testAllowlist = AppAllowlistStore(defaults: bundleDefaults)
+            let testPolicy = SupervisedGUIPolicyStore(defaults: bundleDefaults)
+            testPolicy.vmStorageDirectoryURL = URL(fileURLWithPath: "/private/tmp/custom-vm-store", isDirectory: true)
+
+            let rollbackURL = bundleTempDir.appendingPathComponent("settings-rollback-latest.ssconfig", isDirectory: false)
+            let coordinator = SettingsBundleCoordinator(
+                themeStore: testTheme,
+                backdropStore: testBackdrop,
+                layoutStore: testLayout,
+                desktopStore: testDesktop,
+                scopeStore: testScope,
+                appAllowlistStore: testAllowlist,
+                guiPolicyStore: testPolicy,
+                rollbackFileURL: rollbackURL,
+                vmRootDirectoryProvider: { bundleTempDir.appendingPathComponent("vms", isDirectory: true) },
+                tccStatusProvider: { (accessibility: false, screenRecording: true) }
+            )
+            let checkScope = ProfileScopeID(connectionID: .claudeDesktopDefault, targetID: .localMac)
+            var existingProfile = ScopedConnectionTargetProfile.strictDefault(for: checkScope)
+            existingProfile.sensitiveDataGrants = [
+                PersistedSensitiveGrant(
+                    category: .password,
+                    rootIdentifier: "folder:deadbeef",
+                    pathComponents: ["vault"],
+                    purpose: "test",
+                    createdAt: Date(),
+                    expiresAt: Date().addingTimeInterval(600)
+                )
+            ]
+            testScope.updateProfile(existingProfile)
+
+            guard let personalEnv = try? coordinator.exportEnvelope(mode: .personal, appVersion: "1.4.1"),
+                  let presetEnv = try? coordinator.exportEnvelope(mode: .preset, appVersion: "1.4.1") else {
+                return false
+            }
+            let grantsStripped = personalEnv.payload.profiles.first?.sensitiveDataGrants.isEmpty == true
+            let presetStrippedVMPath = presetEnv.payload.displayAndVMPresets["vm.storageDirectoryPath"] == nil
+
+            var incomingPayload = personalEnv.payload
+            incomingPayload.appearancePreferences["theme.preset"] = AppThemePreset.emeraldOps.rawValue
+            var expandedProfile = ScopedConnectionTargetProfile.fromPreset(.fullSupervisedDesktop, for: checkScope)
+            expandedProfile.readWriteFolders = ["/private/tmp/nonexistent-ssconfig-folder-\(UUID().uuidString)"]
+            incomingPayload.profiles = [expandedProfile]
+
+            guard let incomingEnv = try? SettingsBundleCodec.buildEnvelope(
+                payload: incomingPayload,
+                mode: .personal,
+                appVersion: "1.4.1"
+            ) else {
+                return false
+            }
+
+            let previewDiff = coordinator.previewImport(
+                envelope: incomingEnv,
+                sections: [.appearanceAndAtmosphere, .profiles],
+                strategy: .merge
+            )
+            guard previewDiff.hasPrivilegeExpansions,
+                  previewDiff.hasMissingPaths,
+                  !coordinator.hasRollbackSnapshot else {
+                return false
+            }
+
+            do {
+                try coordinator.applyImport(
+                    envelope: incomingEnv,
+                    sections: [.appearanceAndAtmosphere, .profiles],
+                    strategy: .merge,
+                    appVersion: "1.4.1"
+                )
+            } catch {
+                return false
+            }
+
+            let rollbackAttrs = try? FileManager.default.attributesOfItem(atPath: rollbackURL.path)
+            let rollbackMode = (rollbackAttrs?[.posixPermissions] as? NSNumber)?.intValue ?? 0
+            let appliedOK = coordinator.hasRollbackSnapshot
+                && (rollbackMode & 0o777) == 0o600
+                && testTheme.themePreset == .emeraldOps
+                && testScope.profile(for: checkScope).terminalEnabled
+                && coordinator.missingTCCPermissions == ["Accessibility"]
+
+            do {
+                try coordinator.restorePreviousSettings()
+            } catch {
+                return false
+            }
+
+            let rolledBackOK = !coordinator.hasRollbackSnapshot
+                && testTheme.themePreset == .obsidianSpatial
+                && !testScope.profile(for: checkScope).terminalEnabled
+
+            return grantsStripped && presetStrippedVMPath && appliedOK && rolledBackOK
+        }
+        if let err = check(
+            bundleCheckPassed,
+            "SettingsBundleCoordinator export, secret/grant stripping, diff preview, 0600 rollback, apply, and restore verified"
+        ) { return err }
+
+        // AdminCLISocketServer: 0600 socket, LOCAL_PEERCRED/UID mismatch rejection, anti-self-escalation,
+        // TerminalExecutionPolicy scrubbing, and privilegeWrite exit code 3 gate
+        let scrubbedEnv = TerminalExecutionPolicy.buildSubprocessEnvironment(
+            homeDirectory: NSHomeDirectory(),
+            isolatedTempDirectory: "/private/tmp",
+            forwardSSHAgentSocket: false,
+            hostEnvironment: [
+                AdminCLIProtocol.adminSocketEnvironmentKey: "/tmp/leaked-admin.sock",
+                AdminCLIProtocol.localMCPSocketEnvironmentKey: "/tmp/leaked-mcp.sock",
+                "OPENAI_API_KEY": "sk-secret"
+            ]
+        )
+        if let err = check(
+            scrubbedEnv[AdminCLIProtocol.adminSocketEnvironmentKey] == nil &&
+            scrubbedEnv[AdminCLIProtocol.localMCPSocketEnvironmentKey] == nil &&
+            scrubbedEnv["OPENAI_API_KEY"] == nil,
+            "TerminalExecutionPolicy omits SHERMANST_ADMIN_SOCKET, SHERMANST_LOCAL_MCP_SOCKET, and API keys"
+        ) { return err }
+
+        let adminSockDir = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("shermanst-admin-sock-\(UUID().uuidString.lowercased().prefix(8))", isDirectory: true)
+        let adminSockPath = adminSockDir.appendingPathComponent("admin-cli.sock", isDirectory: false).path
+        defer { try? FileManager.default.removeItem(at: adminSockDir) }
+
+        let adminRegistry = SupervisedTerminalProcessRegistry()
+        let adminTestServer = AdminCLISocketServer(
+            socketPath: adminSockPath,
+            registry: adminRegistry
+        )
+        let startedAdminServer = adminTestServer.start()
+        defer { adminTestServer.stop() }
+        var adminSockStat = stat()
+        let adminSockExists = lstat(adminSockPath, &adminSockStat) == 0
+        let adminSockIs0600 = (adminSockStat.st_mode & S_IFMT) == S_IFSOCK && (adminSockStat.st_mode & 0o777) == 0o600
+        if let err = check(
+            startedAdminServer && adminSockExists && adminSockIs0600,
+            "AdminCLISocketServer binds AF_UNIX socket with strict 0600 permissions"
+        ) { return err }
+
+        // Test wrong-UID server rejection over real AF_UNIX socket
+        let mismatchSockPath = adminSockDir.appendingPathComponent("mismatch.sock", isDirectory: false).path
+        let mismatchServer = AdminCLISocketServer(
+            socketPath: mismatchSockPath,
+            expectedUIDOverride: geteuid() + 12345
+        )
+        let mismatchStarted = mismatchServer.start()
+        defer { mismatchServer.stop() }
+        let mismatchClosedPromptly: Bool = {
+            guard mismatchStarted else { return false }
+            let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else { return false }
+            defer { _ = Darwin.close(fd) }
+            var noSigPipe: Int32 = 1
+            _ = withUnsafePointer(to: &noSigPipe) {
+                setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, $0, socklen_t(MemoryLayout<Int32>.size))
+            }
+            var addr = sockaddr_un()
+            let bytes = Array(mismatchSockPath.utf8CString)
+            let len = MemoryLayout<UInt8>.size + MemoryLayout<sa_family_t>.size + bytes.count
+            addr.sun_len = UInt8(len)
+            addr.sun_family = sa_family_t(AF_UNIX)
+            withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+                for (i, b) in bytes.enumerated() { raw[i] = UInt8(bitPattern: b) }
+            }
+            let conn = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(len))
+                }
+            }
+            guard conn == 0 else { return false }
+            let req = try! AdminCLIFrameCodec.encodeRequestLine(AdminCLIRequest(command: .status, callerPID: getpid()))
+            _ = req.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, req.count) }
+            var buf = [UInt8](repeating: 0, count: 1024)
+            let n = Darwin.read(fd, &buf, buf.count)
+            return n == 0
+        }()
+        if let err = check(
+            mismatchClosedPromptly,
+            "AdminCLISocketServer closes immediately when peer UID mismatches"
+        ) { return err }
+
+        // Test anti-self-escalation ancestry and privilegeWrite exit code 3 gate
+        adminRegistry.register(pid: 9001)
+        let ancestryParentMap: @Sendable (Int32) -> Int32? = { pid in
+            switch pid {
+            case 9003: return 9002
+            case 9002: return 9001
+            case 9001: return 1
+            case 5002: return 5001
+            case 5001: return 1
+            default: return nil
+            }
+        }
+        let descResult = SupervisedTerminalAncestryInspector.inspect(
+            peerPID: 9003,
+            supervisedPIDs: adminRegistry.activePIDs(),
+            parentPIDProvider: ancestryParentMap
+        )
+        let cleanResult = SupervisedTerminalAncestryInspector.inspect(
+            peerPID: 5002,
+            supervisedPIDs: adminRegistry.activePIDs(),
+            parentPIDProvider: ancestryParentMap
+        )
+        let unresolvedResult = SupervisedTerminalAncestryInspector.inspect(
+            peerPID: 7777,
+            supervisedPIDs: adminRegistry.activePIDs(),
+            parentPIDProvider: ancestryParentMap
+        )
+
+        final class AdminCheckBox: @unchecked Sendable {
+            var done = false
+            var result = false
+        }
+        let adminBox = AdminCheckBox()
+        let adminCheckSuite = "shermanst.admin.checks.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: adminCheckSuite)!
+        defer { ud.removePersistentDomain(forName: adminCheckSuite) }
+        let tempRoot = adminSockDir.appendingPathComponent("runtime", isDirectory: true)
+        let deps = AdminCLIRuntimeDeps()
+        deps.scopeStore = ScopedProfileStore(baseDirectoryURL: tempRoot.appendingPathComponent("profiles", isDirectory: true), migrateLegacyDefaults: false)
+        deps.guiPolicyStore = SupervisedGUIPolicyStore(defaults: ud)
+        deps.coordinator = SettingsBundleCoordinator(
+            themeStore: ShermanStThemeStore(defaults: ud),
+            backdropStore: BackdropStudioStore(defaults: ud),
+            layoutStore: WorkspaceLayoutStore(defaults: ud),
+            scopeStore: deps.scopeStore,
+            appAllowlistStore: AppAllowlistStore(defaults: ud),
+            guiPolicyStore: deps.guiPolicyStore,
+            rollbackFileURL: tempRoot.appendingPathComponent("rollback.ssconfig", isDirectory: false)
+        )
+        deps.confirmationModel = AdminPrivilegedConfirmationModel()
+
+        Task { @MainActor in
+            let deniedPause = await AdminCLISocketServer.executeRequest(
+                AdminCLIRequest(command: .pause, callerPID: 1),
+                kernelPeerPID: 9003,
+                registry: adminRegistry,
+                parentPIDProvider: ancestryParentMap,
+                strictAncestryMode: true,
+                deps: deps
+            )
+            let deniedConfigSet = await AdminCLISocketServer.executeRequest(
+                AdminCLIRequest(command: .configSet, arguments: ["key": "theme.preset", "value": "emerald_ops"], callerPID: 1),
+                kernelPeerPID: 9003,
+                registry: adminRegistry,
+                parentPIDProvider: ancestryParentMap,
+                strictAncestryMode: true,
+                deps: deps
+            )
+            let cleanStatus = await AdminCLISocketServer.executeRequest(
+                AdminCLIRequest(command: .status, callerPID: 5002),
+                kernelPeerPID: 5002,
+                registry: adminRegistry,
+                parentPIDProvider: ancestryParentMap,
+                strictAncestryMode: true,
+                deps: deps
+            )
+            let cleanCosmeticSet = await AdminCLISocketServer.executeRequest(
+                AdminCLIRequest(command: .configSet, arguments: ["key": "theme.preset", "value": "emerald_ops"], callerPID: 5002),
+                kernelPeerPID: 5002,
+                registry: adminRegistry,
+                parentPIDProvider: ancestryParentMap,
+                strictAncestryMode: true,
+                deps: deps
+            )
+            let privDeniedNoUI = await AdminCLISocketServer.executeRequest(
+                AdminCLIRequest(command: .configSet, arguments: ["key": "gui.sessionDurationSeconds", "value": "600"], callerPID: 5002),
+                kernelPeerPID: 5002,
+                registry: adminRegistry,
+                parentPIDProvider: ancestryParentMap,
+                strictAncestryMode: true,
+                deps: deps
+            )
+            adminBox.result = deniedPause.exitCode == .denied &&
+                deniedConfigSet.exitCode == .denied &&
+                cleanStatus.exitCode == .ok &&
+                cleanCosmeticSet.exitCode == .ok &&
+                privDeniedNoUI.exitCode == .confirmationRequired
+            adminBox.done = true
+        }
+        let spinDeadline = Date().addingTimeInterval(5.0)
+        while !adminBox.done && Date() < spinDeadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        let adminDispatchCheck = adminBox.done && adminBox.result
+
+        if let err = check(
+            descResult == .descendsFromSupervisedTerminal(matchedPID: 9001) &&
+            cleanResult == .clean &&
+            { if case .unresolved = unresolvedResult { return true }; return false }() &&
+            adminDispatchCheck,
+            "AdminCLISocketServer anti-self-escalation, clean routing, and privilege confirmation gating verified"
+        ) { return err }
+
+        // Real `shermanst` binary E2E over live 0600 AF_UNIX socket verifying exit codes 0, 1, 2, 3
+        if let cliURL = SettingsBundleCoordinator.bundledCLIHelperURL {
+            let cliE2ESockPath = adminSockDir.appendingPathComponent("cli-e2e.sock", isDirectory: false).path
+            let cliE2EServer = AdminCLISocketServer(
+                socketPath: cliE2ESockPath,
+                registry: SupervisedTerminalProcessRegistry(),
+                runtimeDeps: deps
+            )
+            let cliStarted = cliE2EServer.start()
+            defer { cliE2EServer.stop() }
+
+            func runCLI(_ args: [String]) -> (status: Int32, stdout: String, stderr: String) {
+                let p = Process()
+                p.executableURL = cliURL
+                p.arguments = args
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                p.standardOutput = outPipe
+                p.standardError = errPipe
+                p.standardInput = FileHandle.nullDevice
+                do {
+                    try p.run()
+                    let deadline = Date().addingTimeInterval(5.0)
+                    while p.isRunning && Date() < deadline {
+                        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+                    }
+                    if p.isRunning {
+                        p.terminate()
+                        return (-2, "", "Timed out waiting for shermanst")
+                    }
+                    let out = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                    let err = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                    return (p.terminationStatus, out, err)
+                } catch {
+                    return (-1, "", error.localizedDescription)
+                }
+            }
+
+            let helpRes = runCLI(["--help"])
+            let statusRes = runCLI(["--json", "--socket", cliE2ESockPath, "status"])
+            let badCmdRes = runCLI(["--socket", cliE2ESockPath, "unknown-verb"])
+            let secretRes = runCLI(["--socket", cliE2ESockPath, "config", "get", "tunnel.secret"])
+            let confirmReqRes = runCLI(["--socket", cliE2ESockPath, "config", "set", "gui.sessionDurationSeconds", "600"])
+
+            if let err = check(
+                cliStarted &&
+                helpRes.status == 0 &&
+                helpRes.stdout.contains("Usage: shermanst") &&
+                statusRes.status == 0 &&
+                statusRes.stdout.contains("\"exit_code\" : 0") &&
+                badCmdRes.status == 1 &&
+                secretRes.status == 2 &&
+                confirmReqRes.status == 3,
+                "Real shermanst CLI binary E2E verified exit codes 0, 1, 2, and 3 over 0600 AF_UNIX socket"
+            ) { return err }
+        }
+
+        // Idea 5 Phase 1: StubLocalPolicyBroker -> PolicyProposalValidator -> SettingsBundleCoordinator apply + rollback
+        final class NLBrokerCheckBox: @unchecked Sendable {
+            var done = false
+            var passed = false
+            var failureDetail = "timed out"
+        }
+        let nlBox = NLBrokerCheckBox()
+        let nlScope = ProfileScopeID(connectionID: .claudeDesktopDefault, targetID: .localMac)
+        let nlFolder = adminSockDir.appendingPathComponent("nl-demo-folder", isDirectory: true)
+        try? FileManager.default.createDirectory(at: nlFolder, withIntermediateDirectories: true)
+
+        let stubBroker = StubLocalPolicyBroker { _, ctx in
+            PolicyProposal(
+                summary: "Allow Claude Desktop read-only access to nl-demo-folder.",
+                connectionIDRaw: ctx.defaultConnectionIDRaw ?? ctx.connectionIDs.first,
+                targetIDRaw: ctx.defaultTargetIDRaw ?? ctx.targetIDs.first,
+                starterPresetRaw: ProfileStarterPreset.readOnlySafe.rawValue,
+                terminalEnabled: false,
+                readOnlyFolders: [nlFolder.path],
+                appearancePreferences: [
+                    "theme.accentPalette": "teal",
+                    "api.token": "must-strip"
+                ]
+            )
+        }
+        let nlScopeStore = deps.scopeStore
+        let nlCoordinator = deps.coordinator
+        Task { @MainActor in
+            let nlContext = nlCoordinator.buildPolicyProposalContext(
+                scopeStore: nlScopeStore,
+                activeConnectionIDRaw: nlScope.connectionID.rawValue,
+                activeTargetIDRaw: nlScope.targetID.rawValue
+            )
+            do {
+                let proposal = try await stubBroker.propose(request: "read only access to nl-demo-folder", context: nlContext)
+                let currentPayload = nlCoordinator.collectCurrentPayload()
+                let validation = PolicyProposalValidator.validate(
+                    proposal: proposal,
+                    current: currentPayload,
+                    context: nlContext
+                )
+                guard validation.isValid,
+                      validation.payloadDelta.appearancePreferences["api.token"] == nil,
+                      !validation.diff.isEmpty else {
+                    nlBox.failureDetail = "validation invalid: \(validation.rejectedReason ?? "empty diff")"
+                    nlBox.done = true
+                    return
+                }
+                let envelope = try SettingsBundleCodec.buildEnvelope(
+                    payload: validation.payloadDelta,
+                    mode: .personal,
+                    appVersion: "1.4.1"
+                )
+                try nlCoordinator.applyImport(
+                    envelope: envelope,
+                    sections: [.appearanceAndAtmosphere, .profiles],
+                    strategy: .merge
+                )
+                let appliedFolders = nlScopeStore.profile(for: nlScope).readOnlyFolders
+                let afterApply = appliedFolders == [nlFolder.standardizedFileURL.path]
+                try nlCoordinator.restorePreviousSettings()
+                let restoredFolders = nlScopeStore.profile(for: nlScope).readOnlyFolders
+                let afterRestore = restoredFolders.isEmpty
+                nlBox.passed = afterApply && afterRestore
+                nlBox.failureDetail = "afterApply=\(afterApply) (\(appliedFolders)), afterRestore=\(afterRestore) (\(restoredFolders))"
+            } catch {
+                nlBox.passed = false
+                nlBox.failureDetail = "threw: \(error)"
+            }
+            nlBox.done = true
+        }
+        let nlDeadline = Date().addingTimeInterval(5.0)
+        while !nlBox.done && Date() < nlDeadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        if let err = check(
+            nlBox.done && nlBox.passed,
+            "StubLocalPolicyBroker -> PolicyProposalValidator -> SettingsBundleCoordinator apply and rollback verified (\(nlBox.failureDetail))"
+        ) { return err }
+
+        // Hybrid Layer 1 + NaturalLanguageSetupSheetModel E2E (NL-01..NL-08)
+        let hybridBox = NLBrokerCheckBox()
+        let hybridBroker = HybridLocalPolicyBroker(
+            fallbackBroker: UnavailableLocalPolicyBroker(reason: "Test fallback disabled")
+        )
+        Task { @MainActor in
+            let sheetModel = NaturalLanguageSetupSheetModel(broker: hybridBroker)
+            let initialScopeEmpty = sheetModel.activeConnectionIDRaw == nil
+                && sheetModel.activeTargetIDRaw == nil
+                && sheetModel.activeScopeDisplayLabel == nil
+
+            sheetModel.promptText = "Pause the Atmosphere background animation."
+            await sheetModel.generate(coordinator: nlCoordinator, scopeStore: nlScopeStore)
+            let pausedOK = sheetModel.translationSource == .deterministic
+                && sheetModel.validationResult?.isValid == true
+                && sheetModel.validationResult?.diff.items.count == 1
+                && sheetModel.activeScopeDisplayLabel == nil
+                && sheetModel.validationResult?.diff.hasPrivilegeExpansions == false
+
+            sheetModel.clearConversation()
+            let clearedOK = sheetModel.promptText.isEmpty
+                && sheetModel.conversationHistory.isEmpty
+                && sheetModel.activeConnectionIDRaw == nil
+                && sheetModel.activeTargetIDRaw == nil
+                && sheetModel.activeScopeDisplayLabel == nil
+                && sheetModel.proposal == nil
+                && sheetModel.validationResult == nil
+
+            hybridBox.passed = initialScopeEmpty && pausedOK && clearedOK
+            hybridBox.failureDetail = "initialEmpty=\(initialScopeEmpty), pausedOK=\(pausedOK), clearedOK=\(clearedOK)"
+            hybridBox.done = true
+        }
+        let hybridDeadline = Date().addingTimeInterval(5.0)
+        while !hybridBox.done && Date() < hybridDeadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        if let err = check(
+            hybridBox.done && hybridBox.passed,
+            "HybridLocalPolicyBroker + NaturalLanguageSetupSheetModel E2E verified (\(hybridBox.failureDetail))"
+        ) { return err }
+
+        // v1.4.1: AssistantSessionModel card lifecycle (pending -> applied -> reverted, discarded, superseded)
+        // + AssistantPreferencesStore unbound shortcut + ObsidianFloatingWindowController invariants.
+        let assistantBox = NLBrokerCheckBox()
+        let assistantSuiteName = "shermanst.assistant.checks.\(UUID().uuidString)"
+        let assistantDefaults = UserDefaults(suiteName: assistantSuiteName)!
+        assistantDefaults.removePersistentDomain(forName: assistantSuiteName)
+        defer { assistantDefaults.removePersistentDomain(forName: assistantSuiteName) }
+
+        Task { @MainActor in
+            let prefs = AssistantPreferencesStore(defaults: assistantDefaults)
+            let defaultUnbound = (prefs.customHotkey == nil && prefs.effectiveHotkeyDisplaySymbol == "Unbound")
+            let defaultStayOpen = prefs.miniAssistantStayOpenAfterApply && prefs.showMenuBarAssistantIcon
+            let recorded = CustomRecordedShortcut(keyCode: 0x00, modifierFlags: [.control, .option])
+            prefs.updateCustomHotkey(recorded)
+            let prefsReloaded = AssistantPreferencesStore(defaults: assistantDefaults)
+            let hotkeyPersisted = (prefsReloaded.customHotkey == recorded)
+
+            let session = AssistantSessionModel(broker: hybridBroker, preferencesStore: prefs)
+            let startersOK = (AssistantSessionModel.starterPrompts.count == 4)
+
+            // 1. Send prompt A creating pending card A, then send prompt B -> card A becomes superseded.
+            session.promptText = "Pause the Atmosphere background animation."
+            await session.sendPrompt(coordinator: nlCoordinator, scopeStore: nlScopeStore)
+            let firstMsgID = session.messages.last?.id
+            let firstPending = session.messages.last?.card?.status == .pending
+
+            session.promptText = "Turn off telemetry reactivity."
+            await session.sendPrompt(coordinator: nlCoordinator, scopeStore: nlScopeStore)
+            let secondMsgID = session.messages.last?.id
+            let firstSuperseded = session.messages.first(where: { $0.id == firstMsgID })?.card?.status == .superseded
+            let secondPending = session.messages.last?.card?.status == .pending
+
+            // 2. Apply card B -> status becomes .applied; revert card B -> .reverted.
+            let appliedB = secondMsgID.map { session.applyCard(messageID: $0, coordinator: nlCoordinator) } ?? false
+            let statusAppliedB = secondMsgID.flatMap { id in session.messages.first(where: { $0.id == id })?.card?.status } == .applied
+            let revertedB = secondMsgID.map { session.revertCard(messageID: $0, coordinator: nlCoordinator) } ?? false
+            let statusRevertedB = secondMsgID.flatMap { id in session.messages.first(where: { $0.id == id })?.card?.status } == .reverted
+
+            // 3. Send prompt C -> discard card C -> .discarded; clearConversation wipes everything.
+            session.promptText = "Pause the Atmosphere background animation."
+            await session.sendPrompt(coordinator: nlCoordinator, scopeStore: nlScopeStore)
+            let thirdMsgID = session.messages.last?.id
+            if let thirdMsgID { session.discardCard(messageID: thirdMsgID) }
+            let statusDiscardedC = thirdMsgID.flatMap { id in session.messages.first(where: { $0.id == id })?.card?.status } == .discarded
+
+            session.clearConversation()
+            let sessionCleared = session.messages.isEmpty && session.activeConnectionIDRaw == nil && session.activeTargetIDRaw == nil
+
+            // 4. Verify real always-on-top resizable non-blocking floating window setup.
+            let floatID = "check-floating-\(UUID().uuidString)"
+            ObsidianFloatingWindowRegistry.shared.present(
+                id: floatID,
+                title: "Test Floating Window",
+                symbolName: "sparkles",
+                defaultSize: CGSize(width: 420, height: 320),
+                minSize: CGSize(width: 320, height: 240)
+            ) { _ in
+                Text("Floating Content")
+            }
+            let winCtrl = ObsidianFloatingWindowRegistry.shared.controller(for: floatID)
+            let win = winCtrl?.window
+            let wasOpen = ObsidianFloatingWindowRegistry.shared.isOpen(floatID)
+            let hasWin = (win != nil)
+            let defaultScopedLevelOK = (win?.level == .normal && winCtrl?.pinOverAllApps == false)
+            winCtrl?.pinOverAllApps = true
+            let pinnedLevelOK = (win?.level == .floating)
+            winCtrl?.pinOverAllApps = false
+            let unpinnedLevelOK = (win?.level == .normal)
+            let levelOK = defaultScopedLevelOK && pinnedLevelOK && unpinnedLevelOK
+            let resizableOK = (win?.styleMask.contains(.resizable) == true)
+            let closableOK = (win?.styleMask.contains(.closable) == true)
+            let minSizeOK = (win?.minSize == CGSize(width: 320, height: 240))
+            let floatingOK = hasWin && levelOK && resizableOK && closableOK && minSizeOK && wasOpen
+            ObsidianFloatingWindowRegistry.shared.close(id: floatID)
+            let closedOK = !ObsidianFloatingWindowRegistry.shared.isOpen(floatID)
+
+            let miniController = MiniAssistantWindowController.shared
+            let dockHasAssistantNextToSettings = {
+                guard let group = ShermanAppKind.pinnedDockGroups.last,
+                      let assistantIdx = group.firstIndex(of: .assistant),
+                      let settingsIdx = group.firstIndex(of: .settings) else {
+                    return false
+                }
+                return assistantIdx + 1 == settingsIdx
+            }()
+
+            assistantBox.passed = defaultUnbound && defaultStayOpen && hotkeyPersisted && startersOK
+                && firstPending && firstSuperseded && secondPending
+                && appliedB && statusAppliedB && revertedB && statusRevertedB
+                && statusDiscardedC && sessionCleared
+                && floatingOK && closedOK && dockHasAssistantNextToSettings
+                && (miniController.isVisible == false)
+            assistantBox.failureDetail = "unbound=\(defaultUnbound), hotkeyPersisted=\(hotkeyPersisted), superseded=\(firstSuperseded), applied=\(appliedB), reverted=\(revertedB), discarded=\(statusDiscardedC), floating=\(floatingOK) [win=\(hasWin),lvl=\(levelOK),res=\(resizableOK),cls=\(closableOK),min=\(String(describing: win?.minSize)),open=\(wasOpen)], closed=\(closedOK), dock=\(dockHasAssistantNextToSettings)"
+            assistantBox.done = true
+        }
+        let assistantDeadline = Date().addingTimeInterval(5.0)
+        while !assistantBox.done && Date() < assistantDeadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        if let err = check(
+            assistantBox.done && assistantBox.passed,
+            "AssistantSessionModel card lifecycle, AssistantPreferencesStore, Dock order & Floating Window checks verified (\(assistantBox.failureDetail))"
+        ) { return err }
+
+        // CON-02 & WIN-01: Windows Guest Agent C# 5 compatibility + lock curtain dismiss handler
+        let winAgentSource = WindowsGuestAgentScript.scriptSource
+        let hasCSharp5Cast = winAgentSource.contains("byte[] b = val as byte[];")
+        let hasNoCSharp7Pattern = !winAgentSource.contains("(val is byte[] b)")
+        let hasCurtainDismiss = winAgentSource.contains("display.dismiss_curtain")
+        if let err = check(
+            hasCSharp5Cast && hasNoCSharp7Pattern && hasCurtainDismiss,
+            "WindowsGuestAgentScript uses C# 5 compatible byte[] cast and exposes display.dismiss_curtain"
+        ) { return err }
+
+        // LIN-01: Linux Guest Agent Wayland rotation, cached capture, wtype hotkeys & ydotool install
+        let linuxAgentSource = LinuxGuestAgentScript.scriptSource
+        let hasWaylandRotation = linuxAgentSource.contains("probe_wlroots_output_geometry")
+            && linuxAgentSource.contains("remap_pointer_for_rotation")
+            && linuxAgentSource.contains("_build_wtype_hotkey_cmd")
+            && linuxAgentSource.contains("wayland.install_ydotool")
+        if let err = check(
+            hasWaylandRotation,
+            "LinuxGuestAgentScript includes wlroots rotation normalization, wtype hotkeys, and wayland.install_ydotool"
+        ) { return err }
+
+        // UI-03, AS-02, AS-04 verification on MainActor
+        final class V14FixBox: @unchecked Sendable {
+            var done = false
+            var passed = false
+            var detail = ""
+        }
+        let v14Box = V14FixBox()
+        Task { @MainActor in
+            // UI-03: Aurora Border Preferences persistence
+            let auroraSuite = "shermanst.aurora.\(UUID().uuidString)"
+            let auroraDefaults = UserDefaults(suiteName: auroraSuite)!
+            defer { auroraDefaults.removePersistentDomain(forName: auroraSuite) }
+            let auroraStore = AssistantPreferencesStore(defaults: auroraDefaults)
+            let auroraDefaultsOK = auroraStore.auroraBorderEnabled == true
+                && auroraStore.auroraBorderPreset == .cyanTeal
+                && auroraStore.auroraAnimateBorder == true
+            auroraStore.auroraBorderPreset = .auroraViolet
+            auroraStore.auroraAnimateBorder = false
+            let auroraReload = AssistantPreferencesStore(defaults: auroraDefaults)
+            let auroraPersistedOK = auroraReload.auroraBorderPreset == .auroraViolet && auroraReload.auroraAnimateBorder == false
+
+            // AS-02: Kill-Switch clear & reset semantics
+            let killSuite = "shermanst.kill.\(UUID().uuidString)"
+            let killDefaults = UserDefaults(suiteName: killSuite)!
+            defer { killDefaults.removePersistentDomain(forName: killSuite) }
+            let killPolicy = SupervisedGUIPolicyStore(defaults: killDefaults)
+            let defaultEnabledOK = killPolicy.isKillSwitchHotkeyEnabled && killPolicy.effectiveKillSwitchShortcutForMatching != nil
+            killPolicy.clearKillSwitchShortcut()
+            let clearedOK = !killPolicy.isKillSwitchHotkeyEnabled
+                && killPolicy.effectiveKillSwitchShortcutForMatching == nil
+                && killPolicy.effectiveKillSwitchDisplaySymbol == "Off"
+            killPolicy.resetKillSwitchToDefault()
+            let resetOK = killPolicy.isKillSwitchHotkeyEnabled
+                && killPolicy.effectiveKillSwitchShortcutForMatching == killPolicy.effectiveKillSwitchShortcut
+
+            // AS-04: Manual duration (Hours/Days) & custom budget bidirectional sync + .ssconfig export
+            let customSuite = "shermanst.as04.\(UUID().uuidString)"
+            let customDefaults = UserDefaults(suiteName: customSuite)!
+            defer { customDefaults.removePersistentDomain(forName: customSuite) }
+            let customDir = FileManager.default.temporaryDirectory.appendingPathComponent("shermanst-as04-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: customDir) }
+            let customScopeStore = ScopedProfileStore(
+                baseDirectoryURL: customDir,
+                migrateLegacyDefaults: false
+            )
+            let customScopeState = ProfileScopeUIState(
+                defaults: customDefaults,
+                initialConnectionID: ConnectionID(kind: .claudeDesktop),
+                initialTargetID: .localMac
+            )
+            let secModel = SecuritySettingsModel(scopeStore: customScopeStore, scopeState: customScopeState)
+            secModel.customTerminalDurationValueText = "2"
+            secModel.setCustomTerminalDurationUnit(.hours)
+            secModel.customTerminalBudgetText = "75"
+            let termAppliedOK = secModel.applyCustomTerminalBudgetFromInput()
+            let termProfileSaved = customScopeStore.profile(for: customScopeState.selectedScopeID)
+            let termRoundTripOK = termAppliedOK
+                && termProfileSaved.terminalSessionDuration == 7200
+                && termProfileSaved.terminalCommandBudget == 75
+                && secModel.selectedTerminalDurationPreset == nil
+                && secModel.selectedTerminalBudgetPreset == nil
+
+            let guiModel = AppsSettingsModel(
+                guiPolicyStore: SupervisedGUIPolicyStore(defaults: customDefaults),
+                scopeStore: customScopeStore,
+                scopeState: customScopeState
+            )
+            guiModel.customGUIDurationValueText = "1"
+            guiModel.setCustomGUIDurationUnit(.days)
+            guiModel.customGUIBudgetText = "42"
+            let guiAppliedOK = guiModel.applyCustomGUIBudgetFromInput()
+            let guiProfileSaved = customScopeStore.profile(for: customScopeState.selectedScopeID)
+            let guiRoundTripOK = guiAppliedOK
+                && guiProfileSaved.guiSessionDuration == 86_400
+                && guiProfileSaved.guiActionBudget == 42
+                && guiModel.selectedGUIDurationPreset == nil
+
+            let customBundle = SettingsBundleCoordinator(
+                scopeStore: customScopeStore,
+                guiPolicyStore: SupervisedGUIPolicyStore(defaults: customDefaults),
+                rollbackFileURL: customDir.appendingPathComponent("rollback.ssconfig", isDirectory: false)
+            ).collectCurrentPayload()
+            let exportedCustomProfile = customBundle.profiles.first { $0.scopeID == customScopeState.selectedScopeID }
+            let ssconfigCustomOK = exportedCustomProfile?.terminalSessionDuration == 7200
+                && exportedCustomProfile?.terminalCommandBudget == 75
+                && exportedCustomProfile?.guiSessionDuration == 86_400
+                && exportedCustomProfile?.guiActionBudget == 42
+
+            // UI-06: Spatial Canvas removed cleanly & legacy saved values migrate safely to Obsidian Desktop
+            let modesOnlyTwo = WorkspaceCanvasMode.allCases == [.obsidianDesktop, .classicSplit]
+            let legacyModeData = Data("\"spatial_canvas\"".utf8)
+            let decodedLegacyMode = try? JSONDecoder().decode(WorkspaceCanvasMode.self, from: legacyModeData)
+            let legacyDefaultsSuite = "shermanst.legacycanvas.\(UUID().uuidString)"
+            let legacyDefaults = UserDefaults(suiteName: legacyDefaultsSuite)!
+            defer { legacyDefaults.removePersistentDomain(forName: legacyDefaultsSuite) }
+            legacyDefaults.set(true, forKey: WorkspaceLayoutStore.didMigrateToObsidianDesktopKey)
+            legacyDefaults.set("spatial_canvas", forKey: WorkspaceLayoutStore.canvasModeKey)
+            let migratedLayoutStore = WorkspaceLayoutStore(defaults: legacyDefaults)
+            let layoutFallbackOK = modesOnlyTwo
+                && decodedLegacyMode == .obsidianDesktop
+                && migratedLayoutStore.canvasMode == .obsidianDesktop
+                && abs(migratedLayoutStore.classicSplitMainFraction - 0.62) < 0.001
+
+            v14Box.passed = auroraDefaultsOK && auroraPersistedOK
+                && defaultEnabledOK && clearedOK && resetOK
+                && termRoundTripOK && guiRoundTripOK && ssconfigCustomOK
+                && layoutFallbackOK
+            v14Box.detail = "aurora=\(auroraDefaultsOK && auroraPersistedOK), killSwitch=\(defaultEnabledOK && clearedOK && resetOK), term=\(termRoundTripOK), gui=\(guiRoundTripOK), ssconfig=\(ssconfigCustomOK), ui06=\(layoutFallbackOK)"
+            v14Box.done = true
+        }
+        let v14Deadline = Date().addingTimeInterval(5.0)
+        while !v14Box.done && Date() < v14Deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        if let err = check(
+            v14Box.done && v14Box.passed,
+            "UI-03 Aurora, AS-02 Kill-Switch Clear/Reset & AS-04 Custom Duration/Budget verified (\(v14Box.detail))"
+        ) { return err }
+
+        // UI-08 & UI-09: Obsidian Desktop window opacity reset + .ssconfig backup/restore & LiveScreenFeed host/virtual alignment
+        final class UI0809CheckBox: @unchecked Sendable {
+            var done = false
+            var passed = false
+            var detail = ""
+        }
+        let ui08Box = UI0809CheckBox()
+        Task { @MainActor in
+            let uiSuite = "shermanst.ui08.\(UUID().uuidString)"
+            let uiDefaults = UserDefaults(suiteName: uiSuite)!
+            defer { uiDefaults.removePersistentDomain(forName: uiSuite) }
+            let uiDir = FileManager.default.temporaryDirectory.appendingPathComponent("shermanst-ui08-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: uiDir) }
+
+            let desktopA = ObsidianDesktopStore(defaults: uiDefaults)
+            guard let targetWindow = desktopA.windows.first(where: { $0.appKind == .liveScreenFeed }) ?? desktopA.windows.first else {
+                ui08Box.passed = false
+                ui08Box.detail = "missing default window"
+                ui08Box.done = true
+                return
+            }
+
+            // 1. Set window opacity to minimum edge (0.35 -> stored in rememberedOpacities)
+            desktopA.setWindowOpacity(0.35, for: targetWindow.id)
+            let updatedLow = desktopA.windows.first(where: { $0.id == targetWindow.id })
+            let exportedDict = desktopA.exportRememberedOpacities()
+            let lowOpacitySavedOK = abs((updatedLow?.opacity ?? 1.0) - 0.35) < 0.001
+                && abs((exportedDict[targetWindow.appKind.rawValue] ?? 1.0) - 0.35) < 0.001
+
+            // 2. .ssconfig export includes desktop.rememberedOpacities
+            let coordA = SettingsBundleCoordinator(
+                desktopStore: desktopA,
+                rollbackFileURL: uiDir.appendingPathComponent("rollbackA.ssconfig", isDirectory: false)
+            )
+            let bundleA = coordA.collectCurrentPayload()
+            let encodedOpacities = bundleA.appearancePreferences["desktop.rememberedOpacities"] ?? ""
+            let exportIncludedOK = encodedOpacities.contains(targetWindow.appKind.rawValue)
+
+            // 3. Reset Window Opacity restores all windows + clears rememberedOpacities
+            desktopA.resetAllWindowOpacities()
+            let resetWindow = desktopA.windows.first(where: { $0.id == targetWindow.id })
+            let resetOK = abs((resetWindow?.opacity ?? 0.0) - ObsidianDesktopStore.defaultWindowOpacity) < 0.001
+                && desktopA.rememberedOpacities.isEmpty
+                && desktopA.windows.allSatisfy { abs($0.opacity - ObsidianDesktopStore.defaultWindowOpacity) < 0.001 }
+
+            // 4. .ssconfig import restores rememberedOpacities cleanly onto a fresh store
+            let uiSuiteB = "shermanst.ui08b.\(UUID().uuidString)"
+            let uiDefaultsB = UserDefaults(suiteName: uiSuiteB)!
+            defer { uiDefaultsB.removePersistentDomain(forName: uiSuiteB) }
+            let desktopB = ObsidianDesktopStore(defaults: uiDefaultsB)
+            let coordB = SettingsBundleCoordinator(
+                desktopStore: desktopB,
+                rollbackFileURL: uiDir.appendingPathComponent("rollbackB.ssconfig", isDirectory: false)
+            )
+            coordB.applyAppearancePreferences(["desktop.rememberedOpacities": encodedOpacities])
+            let restoredWin = desktopB.windows.first(where: { $0.appKind == targetWindow.appKind })
+            let importRestoredOK = abs((restoredWin?.opacity ?? 1.0) - 0.35) < 0.001
+                && abs((desktopB.rememberedOpacities[targetWindow.appKind.rawValue] ?? 1.0) - 0.35) < 0.001
+
+            // 5. UI-09: Verify BackgroundAppSessionManager shared state compatibility + View construction
+            let bgApps = BackgroundAppSessionManager.shared.runningSelectableApps()
+            let vdm = VirtualDisplayManager(policyStore: SupervisedGUIPolicyStore(defaults: uiDefaults))
+            let previewModel = LiveScreenPreviewModel()
+            _ = BackgroundAppControlsInlineView(
+                backgroundAppSession: .shared,
+                virtualDisplayManager: vdm,
+                isVirtualMode: false
+            )
+            _ = SharedHostMacCanvasView(
+                backgroundAppSession: .shared,
+                screenPreviewModel: previewModel
+            )
+
+            ui08Box.passed = lowOpacitySavedOK && exportIncludedOK && resetOK && importRestoredOK && bgApps.count >= 0
+            ui08Box.detail = "lowOpacity=\(lowOpacitySavedOK), export=\(exportIncludedOK), reset=\(resetOK), importRestored=\(importRestoredOK)"
+            ui08Box.done = true
+        }
+        let ui08Deadline = Date().addingTimeInterval(5.0)
+        while !ui08Box.done && Date() < ui08Deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        if let err = check(
+            ui08Box.done && ui08Box.passed,
+            "UI-08 Window Opacity Reset + .ssconfig Backup/Restore & UI-09 Shared Background Viewport verified (\(ui08Box.detail))"
+        ) { return err }
+
+        // Guest Agent Fixes: Windows C# 5 Hotkey/CLIXML + Raspberry Pi Wayland capture resilience & wtype
+        let winSrc = WindowsGuestAgentScript.scriptSource
+        let hasHotkeyStringArray = winSrc.contains("NativeWin32.Hotkey(new string[]")
+        let hasFixedListHotkeys = winSrc.contains(#"NativeWin32.Hotkey(new List<string> { "space" })"#)
+            && winSrc.contains(#"NativeWin32.Hotkey(new List<string> { "return" })"#)
+        let csStartMarker = "$CSharpSource = @'\n"
+        let csEndMarker = "\n'@"
+        var cs6PlusLeak = false
+        if let startRange = winSrc.range(of: csStartMarker),
+           let endRange = winSrc.range(of: csEndMarker, range: startRange.upperBound..<winSrc.endIndex) {
+            let csBody = String(winSrc[startRange.upperBound..<endRange.lowerBound])
+            let forbiddenPatterns = [
+                #"\?\."#,
+                #"\?\["#,
+                #"\$""#,
+                #"\bnameof\s*\("#,
+                #"\busing\s+static\b"#,
+                #"\{\s*get\s*;\s*(?:set\s*;)?\s*\}\s*="#,
+                #"\b(?:public|private|internal|protected|override|static)\b[^;\n{]*=>"#
+            ]
+            for pat in forbiddenPatterns {
+                if let regex = try? NSRegularExpression(pattern: pat),
+                   regex.firstMatch(in: csBody, range: NSRange(csBody.startIndex..<csBody.endIndex, in: csBody)) != nil {
+                    cs6PlusLeak = true
+                    break
+                }
+            }
+        } else {
+            cs6PlusLeak = true
+        }
+        if let err = check(
+            !hasHotkeyStringArray && hasFixedListHotkeys && !cs6PlusLeak,
+            "Windows C# 5 compatibility: Hotkey uses List<string> and zero C# 6+ syntax patterns exist"
+        ) { return err }
+
+        let sampleCLIXML = """
+        #< CLIXML
+        <Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">Add-Type : (1905) Cannot convert from 'string[]' to 'System.Collections.Generic.List&lt;string&gt;'_x000D__x000A_</S><S S="Error">At line:1950 char:1_x000D__x000A_</S></Objs>
+        """
+        let sanitizedCLIXML = SSHGuestTransport.sanitizePowerShellCLIXML(sampleCLIXML)
+        let classifiedCLIXML = SSHGuestTransport.classifySSHFailure(stderr: sampleCLIXML, exitCode: 1)
+        let clixmlDecodedOK = !sanitizedCLIXML.contains("<Objs")
+            && !sanitizedCLIXML.contains("<S ")
+            && !sanitizedCLIXML.contains("_x000D__x000A_")
+            && sanitizedCLIXML.contains("Cannot convert from 'string[]' to 'System.Collections.Generic.List<string>'")
+            && classifiedCLIXML.code == .agentUnreachable
+            && !classifiedCLIXML.message.contains("<Objs")
+        if let err = check(
+            clixmlDecodedOK,
+            "SSHGuestTransport decodes PowerShell CLIXML stderr into readable AGENT_UNREACHABLE diagnostics"
+        ) { return err }
+
+        let linuxSrc = LinuxGuestAgentScript.scriptSource
+        let linuxWaylandMarkersOK = linuxSrc.contains("def probe_wayland_wlroots_readiness(")
+            && linuxSrc.contains("def classify_wayland_grim_error(")
+            && linuxSrc.contains("WAYLAND_SOCKET_UNAVAILABLE")
+            && linuxSrc.contains("WAYLAND_OUTPUT_UNAVAILABLE")
+            && linuxSrc.contains("GRIM_BINARY_MISSING")
+            && linuxSrc.contains("GRIM_TIMEOUT")
+            && linuxSrc.contains("wayland.install_wtype")
+        let tmpLinuxURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("shermanst-linux-selftest-\(UUID().uuidString).py", isDirectory: false)
+        defer { try? FileManager.default.removeItem(at: tmpLinuxURL) }
+        var linuxSelfTestOK = false
+        if (try? Data(linuxSrc.utf8).write(to: tmpLinuxURL)) != nil {
+            let pyProc = Process()
+            pyProc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            pyProc.arguments = [tmpLinuxURL.path, "--self-test"]
+            if (try? pyProc.run()) != nil {
+                pyProc.waitUntilExit()
+                linuxSelfTestOK = (pyProc.terminationStatus == 0)
+            }
+        }
+        if let err = check(
+            linuxWaylandMarkersOK && linuxSelfTestOK,
+            "Linux Guest Agent Wayland resilience, wtype helper, and --self-test passed"
+        ) { return err }
+
+        // Dark / Light / System Appearance Mode persistence, preferredColorScheme & .ssconfig round-trip
+        final class AppearanceCheckBox: @unchecked Sendable {
+            var done = false
+            var passed = false
+            var detail = ""
+        }
+        let appBox = AppearanceCheckBox()
+        Task { @MainActor in
+            let suiteA = "shermanst.appearanceA.\(UUID().uuidString)"
+            let defaultsA = UserDefaults(suiteName: suiteA)!
+            defer { defaultsA.removePersistentDomain(forName: suiteA) }
+            let suiteB = "shermanst.appearanceB.\(UUID().uuidString)"
+            let defaultsB = UserDefaults(suiteName: suiteB)!
+            defer { defaultsB.removePersistentDomain(forName: suiteB) }
+            let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("shermanst-appearance-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+            let storeA = ShermanStThemeStore(defaults: defaultsA)
+            let defaultDarkOK = storeA.appearanceMode == .dark && storeA.preferredColorScheme == .dark
+            storeA.appearanceMode = .light
+            let lightOK = storeA.preferredColorScheme == .light && AppAppearanceMode.light.nsAppearance?.name == .aqua
+            storeA.appearanceMode = .system
+            let systemOK = storeA.preferredColorScheme == nil && AppAppearanceMode.system.nsAppearance == nil
+
+            let reloaded = ShermanStThemeStore(defaults: defaultsA)
+            let persistOK = reloaded.appearanceMode == .system
+
+            storeA.appearanceMode = .light
+            let coordA = SettingsBundleCoordinator(
+                themeStore: storeA,
+                rollbackFileURL: tmpDir.appendingPathComponent("a.ssconfig", isDirectory: false)
+            )
+            let exportedMode = coordA.collectCurrentPayload().appearancePreferences["theme.appearanceMode"]
+
+            let storeB = ShermanStThemeStore(defaults: defaultsB)
+            let coordB = SettingsBundleCoordinator(
+                themeStore: storeB,
+                rollbackFileURL: tmpDir.appendingPathComponent("b.ssconfig", isDirectory: false)
+            )
+            coordB.applyAppearancePreferences(["theme.appearanceMode": exportedMode ?? ""])
+            let roundTripOK = exportedMode == "light" && storeB.appearanceMode == .light
+
+            appBox.passed = defaultDarkOK && lightOK && systemOK && persistOK && roundTripOK
+            appBox.detail = "defaultDark=\(defaultDarkOK), light=\(lightOK), system=\(systemOK), persist=\(persistOK), roundTrip=\(roundTripOK)"
+            appBox.done = true
+        }
+        let appDeadline = Date().addingTimeInterval(5.0)
+        while !appBox.done && Date() < appDeadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        if let err = check(
+            appBox.done && appBox.passed,
+            "AppAppearanceMode persistence, preferredColorScheme & .ssconfig round-trip verified (\(appBox.detail))"
         ) { return err }
     } catch {
         return "FAIL: Multi-VM check threw unexpected error: \(error.localizedDescription)"

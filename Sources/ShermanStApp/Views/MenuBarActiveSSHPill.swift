@@ -119,7 +119,7 @@ struct MenuBarActiveSSHPill: View {
                     .foregroundStyle(pillColor)
                 Text(resolved.title)
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(resolved.isActiveOrAttention ? Color.white.opacity(0.92) : Color.secondary)
+                    .foregroundStyle(resolved.isActiveOrAttention ? ObsidianPalette.primaryText : Color.secondary)
                     .lineLimit(1)
             }
             .padding(.horizontal, 8)
@@ -242,7 +242,7 @@ struct MenuBarActiveSSHPill: View {
             }
 
             if !sshConnectionManager.profiles.isEmpty {
-                Divider().overlay(Color.white.opacity(0.08))
+                Divider().overlay(ObsidianPalette.hairline)
                 Text("// SAVED SSH TARGETS (\(sshConnectionManager.profiles.count))")
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundStyle(.secondary)
@@ -257,7 +257,7 @@ struct MenuBarActiveSSHPill: View {
                 .frame(maxHeight: 168)
             }
 
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(ObsidianPalette.hairline)
 
             HStack(spacing: 8) {
                 Button {
@@ -292,7 +292,7 @@ struct MenuBarActiveSSHPill: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(ObsidianPalette.emerald.opacity(0.28), lineWidth: 1)
         )
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
     }
 
     @ViewBuilder

@@ -180,7 +180,7 @@ struct ArtifactPreviewAppView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color.white.opacity(0.03))
+        .background(ObsidianPalette.subtleFill)
     }
 
     @ViewBuilder

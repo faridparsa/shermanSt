@@ -31,6 +31,7 @@ struct ShermanStApp: App {
     private let hudController: SupervisionHUDController
     private let miniHUDController: MiniSupervisionHUDController
     private let miniHUDHotkeyService: GlobalMiniHUDHotkeyService
+    private let assistantHotkeyService: GlobalAssistantHotkeyService
     private let approvalNotificationCoordinator: ApprovalNotificationCoordinator
     private let floatingController: FloatingViewportWindowController
     private let settingsController: SettingsWindowController
@@ -622,14 +623,7 @@ struct ShermanStApp: App {
                             screenPreviewModel: previewModel
                         )
                     }
-                    if layout.canvasMode == .spatialCanvas {
-                        layout.setNodeOpen(.executionStream, isOpen: true)
-                        layout.setNodeOpen(.screenFeed, isOpen: true)
-                        layout.setNodeOpen(.projectsAndFiles, isOpen: true)
-                        layout.bringToFront(.projectsAndFiles)
-                    } else {
-                        layout.isSplitRightRailVisible = true
-                    }
+                    layout.isSplitRightRailVisible = true
                 }
             },
             onOpenModule: { node in
@@ -647,9 +641,6 @@ struct ShermanStApp: App {
                     case .quickSettings: .quickSettings
                     }
                     _ = desktop.openOrFocusApp(targetKind)
-                } else if layout.canvasMode == .spatialCanvas {
-                    layout.setNodeOpen(node, isOpen: true)
-                    layout.bringToFront(node)
                 } else if node == .projectsAndFiles || node == .activityAndApprovals {
                     layout.isSplitRightRailVisible = true
                 }
@@ -658,6 +649,13 @@ struct ShermanStApp: App {
         miniHUDController = miniHUD
         miniHUDHotkeyService = GlobalMiniHUDHotkeyService {
             miniHUD.toggleFromHotkey()
+        }
+        MiniAssistantWindowController.shared.configure {
+            Self.bringMainWorkspaceWindowForward()
+            _ = desktop.openOrFocusApp(.assistant)
+        }
+        assistantHotkeyService = GlobalAssistantHotkeyService {
+            MiniAssistantWindowController.shared.toggle()
         }
 
         #if arch(arm64)
@@ -688,6 +686,15 @@ struct ShermanStApp: App {
         #endif
         docsController = DocumentationWindowController()
         readinessModel = StartupReadinessModel()
+
+        let adminDeps = AdminCLIRuntimeDeps.shared
+        adminDeps.hudController = hud
+        adminDeps.connectionManager = connManager
+        adminDeps.projectWorkspaceManager = workspaceMgr
+        adminDeps.sshConnectionManager = sshManager
+        #if arch(arm64)
+        adminDeps.agentVMManager = vmManager
+        #endif
     }
 
     private static func bringMainWorkspaceWindowForward() {
@@ -790,6 +797,9 @@ struct ShermanStApp: App {
                 floatingController.dockAll()
                 miniHUDController.hide()
                 miniHUDHotkeyService.shutdown()
+                assistantHotkeyService.shutdown()
+                ObsidianFloatingWindowRegistry.shared.closeAll()
+                MiniAssistantWindowController.shared.hide()
                 virtualDisplayManager.stopSynchronouslyOnAppTermination()
                 agentVMManager.stopSynchronouslyOnAppTermination()
                 sshDiscoveryService.stopBonjourBrowse()
@@ -799,6 +809,8 @@ struct ShermanStApp: App {
                 }
                 connectionManager.stopHTTPMCP()
                 connectionManager.stopLocalMCP()
+                AdminPrivilegedConfirmationModel.shared.markInteractiveUIAvailable(false)
+                AdminCLISocketServer.shared.stop()
             }
             #else
             ShermanStRootView(
@@ -833,6 +845,9 @@ struct ShermanStApp: App {
                 floatingController.dockAll()
                 miniHUDController.hide()
                 miniHUDHotkeyService.shutdown()
+                assistantHotkeyService.shutdown()
+                ObsidianFloatingWindowRegistry.shared.closeAll()
+                MiniAssistantWindowController.shared.hide()
                 virtualDisplayManager.stopSynchronouslyOnAppTermination()
                 sshDiscoveryService.stopBonjourBrowse()
                 Task {
@@ -841,6 +856,8 @@ struct ShermanStApp: App {
                 }
                 connectionManager.stopHTTPMCP()
                 connectionManager.stopLocalMCP()
+                AdminPrivilegedConfirmationModel.shared.markInteractiveUIAvailable(false)
+                AdminCLISocketServer.shared.stop()
             }
             #endif
         }
@@ -901,12 +918,7 @@ struct ShermanStApp: App {
 
                 Divider()
 
-                Button("Snap All Panels to Grid") {
-                    layoutStore.snapNodesToGrid()
-                }
-                .keyboardShortcut("g", modifiers: [.command, .shift])
-
-                Button("Toggle Obsidian Desktop / Split Cockpit") {
+                Button("Toggle Obsidian Desktop / Classic Split") {
                     layoutStore.canvasMode = (layoutStore.canvasMode == .obsidianDesktop) ? .classicSplit : .obsidianDesktop
                 }
                 .keyboardShortcut("\\", modifiers: .command)
@@ -1220,6 +1232,7 @@ private struct ShermanStRootView: View {
     let onToggleTakeover: () -> Void
 
     @StateObject private var approvalPresentation = RootApprovalPresentationState()
+    @ObservedObject private var adminConfirmationModel = AdminPrivilegedConfirmationModel.shared
 
     private var activeApprovalSheetBinding: Binding<ApprovalChallenge?> {
         Binding(
@@ -1279,8 +1292,7 @@ private struct ShermanStRootView: View {
                     if layoutStore.canvasMode == .obsidianDesktop {
                         _ = desktopStore.openOrFocusApp(.approvals)
                     } else {
-                        layoutStore.canvasMode = .spatialCanvas
-                        layoutStore.setNodeOpen(.activityAndApprovals, isOpen: true)
+                        layoutStore.isSplitRightRailVisible = true
                     }
                 },
                 reviewPendingApprovalSheet: { approvalPresentation.suppressApprovalSheet = false },
@@ -1319,8 +1331,7 @@ private struct ShermanStRootView: View {
                     if layoutStore.canvasMode == .obsidianDesktop {
                         _ = desktopStore.openOrFocusApp(.approvals)
                     } else {
-                        layoutStore.canvasMode = .spatialCanvas
-                        layoutStore.setNodeOpen(.activityAndApprovals, isOpen: true)
+                        layoutStore.isSplitRightRailVisible = true
                     }
                 },
                 reviewPendingApprovalSheet: { approvalPresentation.suppressApprovalSheet = false },
@@ -1341,6 +1352,8 @@ private struct ShermanStRootView: View {
         .tint(themeStore.accentColor)
         .onAppear {
             connectionManager.startLocalMCPIfAutoStartEnabled()
+            AdminPrivilegedConfirmationModel.shared.markInteractiveUIAvailable(true)
+            _ = AdminCLISocketServer.shared.start()
             readinessModel.evaluateOnAppear(
                 localMCPRunning: connectionManager.isLocalMCPListening,
                 tunnelID: connectionManager.tunnelID
@@ -1370,89 +1383,148 @@ private struct ShermanStRootView: View {
         .onAppear {
             NSWindow.allowsAutomaticWindowTabbing = false
             Self.stripWindowTabbingMenuItems()
-        }
-        .sheet(isPresented: readinessSheetBinding) {
-            MinimalSetupGuideView(
-                readinessModel: readinessModel,
-                themeStore: themeStore,
-                connectionManager: connectionManager,
-                aiConnector: connectionManager.aiConnector,
-                policyStore: SupervisedGUIPolicyStore.shared,
-                telemetryModel: telemetryModel,
-                onSwitchMode: { mode in
-                    SupervisedGUIPolicyStore.shared.executionTargetMode = mode
-                    if mode == .virtualDisplay && !virtualDisplayManager.isReady {
-                        Task { await virtualDisplayManager.startVirtualDisplay() }
-                    }
-                },
-                onOpenSettingsSection: { section in
-                    if layoutStore.canvasMode == .obsidianDesktop {
-                        desktopStore.openSettings(section: section)
-                    } else {
-                        settingsController.open(section: section)
-                    }
-                },
-                onOpenDocumentationHub: {
-                    openDocumentationHubPreferringDesktop()
-                }
-            )
-        }
-        .sheet(isPresented: $sshConnectionManager.isOnboardingSheetPresented) {
-            SSHOnboardingSheetView(
-                connectionManager: sshConnectionManager,
-                discoveryService: sshDiscoveryService,
-                policyStore: SupervisedGUIPolicyStore.shared,
-                themeStore: themeStore,
-                editingProfile: sshConnectionManager.editingProfileForOnboarding,
-                onDismiss: {
-                    sshConnectionManager.isOnboardingSheetPresented = false
-                }
-            )
-        }
-        .sheet(item: activeApprovalSheetBinding) { challenge in
-            VStack(alignment: .leading, spacing: 10) {
-                if approvalCenterModel.pendingChallenges.count > 1 {
-                    Text("\(approvalCenterModel.pendingChallenges.count) approvals queued — reviewing first")
-                        .font(.system(.caption, design: .monospaced).weight(.semibold))
-                        .lineLimit(1)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(ObsidianPalette.amber.opacity(0.20), in: Capsule())
-                        .overlay(Capsule().stroke(ObsidianPalette.amber.opacity(0.45), lineWidth: 1))
-                }
-                let challengeMeta = approvalCenterModel.metadata(for: challenge.id)
-                ApprovalPromptView(
-                    challenge: challenge,
-                    metadata: challengeMeta,
-                    embedded: false,
-                    onApprove: {
-                        Task { await approvalCenterModel.approve(challengeID: challenge.id) }
-                    },
-                    onApproveAndAddToAllowlist: challengeMeta?.addToAllowlistAction != nil ? {
-                        Task { await approvalCenterModel.approveAndAddToAllowlist(challengeID: challenge.id) }
-                    } : nil,
-                    onDecline: {
-                        Task { await approvalCenterModel.decline(challengeID: challenge.id) }
-                    }
-                )
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(ObsidianPalette.amber.opacity(0.35), lineWidth: 1)
-                )
+            if NSApp.applicationIconImage == nil,
+               let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+               let iconImg = NSImage(contentsOf: iconURL) {
+                NSApp.applicationIconImage = iconImg
             }
-            .padding(16)
-            .frame(minWidth: 580, idealWidth: 620, minHeight: 360, maxHeight: 680)
-            .background {
-                ZStack {
-                    ObsidianPalette.canvas
-                    if themeStore.showsTechnicalDotGrid {
-                        ObsidianTechnicalGridBackground(themeStore: themeStore)
+        }
+        .onChange(of: readinessSheetBinding.wrappedValue) { _, shouldShow in
+            if shouldShow {
+                ObsidianFloatingWindowRegistry.shared.present(
+                    id: "readiness-checklist",
+                    title: "Quick Setup & Readiness",
+                    subtitle: "UTILITY WINDOW",
+                    symbolName: "checklist",
+                    accentColor: ObsidianPalette.cyan,
+                    defaultSize: CGSize(width: 760, height: 660),
+                    minSize: CGSize(width: 680, height: 540),
+                    onDidClose: {
+                        readinessModel.dismissChecklist()
+                    }
+                ) { _ in
+                    MinimalSetupGuideView(
+                        readinessModel: readinessModel,
+                        themeStore: themeStore,
+                        connectionManager: connectionManager,
+                        aiConnector: connectionManager.aiConnector,
+                        policyStore: SupervisedGUIPolicyStore.shared,
+                        telemetryModel: telemetryModel,
+                        onSwitchMode: { mode in
+                            SupervisedGUIPolicyStore.shared.executionTargetMode = mode
+                            if mode == .virtualDisplay && !virtualDisplayManager.isReady {
+                                Task { await virtualDisplayManager.startVirtualDisplay() }
+                            }
+                        },
+                        onOpenSettingsSection: { section in
+                            if layoutStore.canvasMode == .obsidianDesktop {
+                                desktopStore.openSettings(section: section)
+                            } else {
+                                settingsController.open(section: section)
+                            }
+                        },
+                        onOpenDocumentationHub: {
+                            openDocumentationHubPreferringDesktop()
+                        }
+                    )
+                }
+            } else {
+                ObsidianFloatingWindowRegistry.shared.close(id: "readiness-checklist")
+            }
+        }
+        .onChange(of: sshConnectionManager.isOnboardingSheetPresented) { _, presented in
+            if presented {
+                ObsidianFloatingWindowRegistry.shared.present(
+                    id: "ssh-onboarding",
+                    title: "Remote SSH Setup",
+                    subtitle: "UTILITY WINDOW",
+                    symbolName: "network",
+                    accentColor: ObsidianPalette.teal,
+                    defaultSize: CGSize(width: 720, height: 660),
+                    minSize: CGSize(width: 600, height: 520),
+                    onDidClose: {
+                        sshConnectionManager.isOnboardingSheetPresented = false
+                    }
+                ) { _ in
+                    SSHOnboardingSheetView(
+                        connectionManager: sshConnectionManager,
+                        discoveryService: sshDiscoveryService,
+                        policyStore: SupervisedGUIPolicyStore.shared,
+                        themeStore: themeStore,
+                        editingProfile: sshConnectionManager.editingProfileForOnboarding,
+                        onDismiss: {
+                            sshConnectionManager.isOnboardingSheetPresented = false
+                        }
+                    )
+                }
+            } else {
+                ObsidianFloatingWindowRegistry.shared.close(id: "ssh-onboarding")
+            }
+        }
+        .onChange(of: activeApprovalSheetBinding.wrappedValue?.id) { _, activeID in
+            if activeID != nil {
+                ObsidianFloatingWindowRegistry.shared.present(
+                    id: "approval-challenge",
+                    title: "Local Approval Required",
+                    subtitle: "ALWAYS ON TOP",
+                    symbolName: "hand.raised.fill",
+                    accentColor: ObsidianPalette.amber,
+                    defaultSize: CGSize(width: 620, height: 480),
+                    minSize: CGSize(width: 540, height: 380),
+                    onDidClose: {
+                        approvalPresentation.suppressApprovalSheet = true
+                    }
+                ) { _ in
+                    FloatingApprovalPromptHost(
+                        approvalCenterModel: approvalCenterModel,
+                        approvalPresentation: approvalPresentation,
+                        themeStore: themeStore
+                    )
+                }
+            } else {
+                ObsidianFloatingWindowRegistry.shared.close(id: "approval-challenge")
+            }
+        }
+        .onChange(of: adminConfirmationModel.activeRequest?.id) { _, reqID in
+            if reqID != nil {
+                ObsidianFloatingWindowRegistry.shared.present(
+                    id: "admin-cli-confirm",
+                    title: "Admin CLI Confirmation",
+                    subtitle: "ALWAYS ON TOP",
+                    symbolName: "terminal.fill",
+                    accentColor: ObsidianPalette.amber,
+                    defaultSize: CGSize(width: 560, height: 390),
+                    minSize: CGSize(width: 480, height: 330),
+                    onDidClose: {
+                        if let current = adminConfirmationModel.activeRequest {
+                            adminConfirmationModel.resolve(requestID: current.id, approved: false)
+                        }
+                    }
+                ) { _ in
+                    if let request = adminConfirmationModel.activeRequest {
+                        AdminCLIPrivilegeConfirmationSheet(
+                            request: request,
+                            themeStore: themeStore,
+                            onConfirm: {
+                                adminConfirmationModel.resolve(requestID: request.id, approved: true)
+                            },
+                            onDecline: {
+                                adminConfirmationModel.resolve(requestID: request.id, approved: false)
+                            }
+                        )
                     }
                 }
+            } else {
+                ObsidianFloatingWindowRegistry.shared.close(id: "admin-cli-confirm")
             }
-            .preferredColorScheme(themeStore.preferredColorScheme)
-            .tint(themeStore.accentColor)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AdminCLISocketServer.confirmationRequestedNotification)) { _ in
+            NSApp.activate(ignoringOtherApps: true)
+            let mainWindow = NSApp.windows.first { $0.canBecomeMain && !($0 is NSPanel) }
+                ?? NSApp.mainWindow
+                ?? NSApp.windows.first
+            mainWindow?.makeKeyAndOrderFront(nil)
+            NSApp.requestUserAttention(.criticalRequest)
         }
         .onChange(of: approvalCenterModel.pendingChallenges.map(\.id)) { oldIDs, newIDs in
             approvalNotificationCoordinator.syncNotifications(with: approvalCenterModel.pendingChallenges)
@@ -1514,6 +1586,64 @@ private struct ShermanStRootView: View {
             ]
             for item in viewSubmenu.items where tabbingTitles.contains(item.title) {
                 viewSubmenu.removeItem(item)
+            }
+        }
+    }
+}
+
+private struct FloatingApprovalPromptHost: View {
+    let approvalCenterModel: LocalApprovalCenterModel
+    @ObservedObject var approvalPresentation: RootApprovalPresentationState
+    @ObservedObject var themeStore: ShermanStThemeStore
+
+    var body: some View {
+        ZStack {
+            ObsidianPalette.canvas
+            if themeStore.showsTechnicalDotGrid {
+                ObsidianTechnicalGridBackground(themeStore: themeStore)
+            }
+
+            if let challenge = approvalCenterModel.pendingChallenges.first {
+                VStack(alignment: .leading, spacing: 10) {
+                    if approvalCenterModel.pendingChallenges.count > 1 {
+                        Text("\(approvalCenterModel.pendingChallenges.count) approvals queued — reviewing first")
+                            .font(.system(.caption, design: .monospaced).weight(.semibold))
+                            .lineLimit(1)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(ObsidianPalette.amber.opacity(0.20), in: Capsule())
+                            .overlay(Capsule().stroke(ObsidianPalette.amber.opacity(0.45), lineWidth: 1))
+                    }
+                    let challengeMeta = approvalCenterModel.metadata(for: challenge.id)
+                    ApprovalPromptView(
+                        challenge: challenge,
+                        metadata: challengeMeta,
+                        embedded: false,
+                        onApprove: {
+                            Task { await approvalCenterModel.approve(challengeID: challenge.id) }
+                        },
+                        onApproveAndAddToAllowlist: challengeMeta?.addToAllowlistAction != nil ? {
+                            Task { await approvalCenterModel.approveAndAddToAllowlist(challengeID: challenge.id) }
+                        } : nil,
+                        onDecline: {
+                            Task { await approvalCenterModel.decline(challengeID: challenge.id) }
+                        }
+                    )
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(ObsidianPalette.amber.opacity(0.35), lineWidth: 1)
+                    )
+                }
+                .padding(16)
+            }
+        }
+        .frame(minWidth: 540, maxWidth: .infinity, minHeight: 340, maxHeight: .infinity)
+        .preferredColorScheme(themeStore.preferredColorScheme)
+        .tint(themeStore.accentColor)
+        .onChange(of: approvalCenterModel.pendingChallenges.isEmpty) { _, isEmpty in
+            if isEmpty {
+                ObsidianFloatingWindowRegistry.shared.close(id: "approval-challenge")
             }
         }
     }

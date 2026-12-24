@@ -1,4 +1,5 @@
 import AppKit
+import ShermanStCore
 import SwiftUI
 
 enum ObsidianContextMenuItem: Identifiable {
@@ -151,7 +152,7 @@ struct ObsidianMenuPanelView: View {
         )
         .shadow(color: .black.opacity(0.62), radius: 22, x: 0, y: 12)
         .shadow(color: ObsidianPalette.cyan.opacity(0.10), radius: 8, x: 0, y: 0)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
     }
 
     @ViewBuilder
@@ -167,7 +168,7 @@ struct ObsidianMenuPanelView: View {
 
         case .divider:
             Divider()
-                .overlay(Color.white.opacity(0.08))
+                .overlay(ObsidianPalette.hairline)
                 .padding(.vertical, 3)
                 .padding(.horizontal, 6)
 
@@ -447,15 +448,15 @@ struct ObsidianToggleSwitch: View {
         } label: {
             ZStack(alignment: isOn ? .trailing : .leading) {
                 Capsule(style: .continuous)
-                    .fill(isOn ? tint.opacity(0.28) : Color.white.opacity(0.08))
+                    .fill(isOn ? tint.opacity(0.28) : ObsidianPalette.hoverFill)
                     .frame(width: 34, height: 19)
                     .overlay(
                         Capsule(style: .continuous)
-                            .stroke(isOn ? tint.opacity(0.75) : Color.white.opacity(0.18), lineWidth: 1)
+                            .stroke(isOn ? tint.opacity(0.75) : ObsidianPalette.hairlineStrong, lineWidth: 1)
                     )
 
                 Circle()
-                    .fill(isOn ? tint : Color.white.opacity(0.62))
+                    .fill(isOn ? tint : ObsidianPalette.secondaryText)
                     .frame(width: 13, height: 13)
                     .padding(.horizontal, 3)
                     .shadow(color: isOn ? tint.opacity(0.55) : .clear, radius: 4)
@@ -708,7 +709,7 @@ struct ObsidianTextFieldStyle: TextFieldStyle {
         configuration
             .textFieldStyle(.plain)
             .font(.system(size: compact ? 11 : 12, design: monospaced ? .monospaced : .default))
-            .foregroundStyle(.white.opacity(0.94))
+            .foregroundStyle(ObsidianPalette.primaryText)
             .padding(.horizontal, compact ? 8 : 10)
             .padding(.vertical, compact ? 5 : 6.5)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -756,15 +757,15 @@ struct ObsidianToggleStyle: ToggleStyle {
                 Spacer(minLength: 8)
                 ZStack(alignment: configuration.isOn ? .trailing : .leading) {
                     Capsule(style: .continuous)
-                        .fill(configuration.isOn ? tint.opacity(0.28) : Color.white.opacity(0.08))
+                        .fill(configuration.isOn ? tint.opacity(0.28) : ObsidianPalette.hoverFill)
                         .frame(width: 34, height: 19)
                         .overlay(
                             Capsule(style: .continuous)
-                                .stroke(configuration.isOn ? tint.opacity(0.75) : Color.white.opacity(0.18), lineWidth: 1)
+                                .stroke(configuration.isOn ? tint.opacity(0.75) : ObsidianPalette.hairlineStrong, lineWidth: 1)
                         )
 
                     Circle()
-                        .fill(configuration.isOn ? tint : Color.white.opacity(0.62))
+                        .fill(configuration.isOn ? tint : ObsidianPalette.secondaryText)
                         .frame(width: 13, height: 13)
                         .padding(.horizontal, 3)
                         .shadow(color: configuration.isOn ? tint.opacity(0.55) : .clear, radius: 4)
@@ -828,7 +829,7 @@ struct ObsidianRadioGroup<Option: Hashable>: View {
 
                 if index < options.count - 1 {
                     Rectangle()
-                        .fill((isSelected || nextSelected) ? Color.clear : Color.white.opacity(0.10))
+                        .fill((isSelected || nextSelected) ? Color.clear : ObsidianPalette.hoverFill)
                         .frame(width: 1, height: 14)
                 }
             }
@@ -840,8 +841,217 @@ struct ObsidianRadioGroup<Option: Hashable>: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                .stroke(ObsidianPalette.hairlineStrong, lineWidth: 1)
         )
+    }
+}
+
+/// Optional-selection variant of `ObsidianRadioGroup` so when a custom manual value is active
+/// none of the preset buttons highlight falsely.
+struct ObsidianOptionalRadioGroup<Option: Hashable>: View {
+    let options: [Option]
+    let selection: Option?
+    let onSelect: (Option) -> Void
+    let label: (Option) -> String
+    var tint: Color = ObsidianPalette.cyan
+    var equalWidth: Bool = false
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(Array(options.enumerated()), id: \.offset) { index, option in
+                let isSelected = (selection == option)
+                let nextSelected = index + 1 < options.count && selection == options[index + 1]
+
+                Button {
+                    onSelect(option)
+                } label: {
+                    Text(label(option))
+                        .font(.system(size: 10, weight: isSelected ? .bold : .medium, design: .monospaced))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: !equalWidth, vertical: false)
+                        .foregroundStyle(isSelected ? tint : Color.secondary.opacity(0.92))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5.5)
+                        .frame(maxWidth: equalWidth ? .infinity : nil)
+                        .contentShape(Rectangle())
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(isSelected ? tint.opacity(0.20) : Color.clear)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(isSelected ? tint.opacity(0.62) : Color.clear, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+
+                if index < options.count - 1 {
+                    Rectangle()
+                        .fill((isSelected || nextSelected) ? Color.clear : ObsidianPalette.hoverFill)
+                        .frame(width: 1, height: 14)
+                }
+            }
+        }
+        .padding(3)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(ObsidianPalette.terminalBg.opacity(0.94))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(ObsidianPalette.hairlineStrong, lineWidth: 1)
+        )
+    }
+}
+
+/// Reusable Obsidian custom numeric duration input bar with Minutes/Hours/Days unit picker.
+struct ObsidianCustomDurationInputRow: View {
+    @Binding var valueText: String
+    let unit: SupervisedDurationUnit
+    let onChangeUnit: (SupervisedDurationUnit) -> Void
+    let effectiveSeconds: Int
+    let errorMessage: String?
+    var tint: Color = ObsidianPalette.cyan
+    let onCommit: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Text("Custom:")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                TextField("0", text: $valueText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .multilineTextAlignment(.trailing)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(width: 64)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(ObsidianPalette.terminalBg.opacity(0.95))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke((errorMessage != nil ? ObsidianPalette.crimson : tint).opacity(0.45), lineWidth: 1)
+                    )
+                    .onSubmit {
+                        onCommit()
+                    }
+                    .onChange(of: valueText) { _, newValue in
+                        if !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            onCommit()
+                        }
+                    }
+
+                ObsidianRadioGroup(
+                    options: SupervisedDurationUnit.allCases,
+                    selection: Binding(
+                        get: { unit },
+                        set: { onChangeUnit($0) }
+                    ),
+                    label: { $0.displayName },
+                    tint: tint
+                )
+
+                ObsidianActionButton(title: "Apply", tint: tint, compact: true) {
+                    onCommit()
+                }
+
+                Text(SupervisedDurationUnit.formatCompactDuration(seconds: effectiveSeconds))
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(tint)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                Spacer(minLength: 0)
+            }
+
+            if let errorMessage, !errorMessage.isEmpty {
+                Text(errorMessage)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(ObsidianPalette.crimson)
+            } else {
+                Text("0 = Per-command (always prompt). Maximum 30 days.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// Reusable Obsidian custom numeric count budget input bar (`0 = Unlimited`).
+struct ObsidianCustomBudgetInputRow: View {
+    @Binding var valueText: String
+    let unitNoun: String
+    let effectiveCount: Int
+    let errorMessage: String?
+    var tint: Color = ObsidianPalette.cyan
+    let onCommit: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Text("Custom:")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                TextField("0", text: $valueText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .multilineTextAlignment(.trailing)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(width: 72)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(ObsidianPalette.terminalBg.opacity(0.95))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke((errorMessage != nil ? ObsidianPalette.crimson : tint).opacity(0.45), lineWidth: 1)
+                    )
+                    .onSubmit {
+                        onCommit()
+                    }
+                    .onChange(of: valueText) { _, newValue in
+                        if !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            onCommit()
+                        }
+                    }
+
+                Text(unitNoun)
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                ObsidianActionButton(title: "Apply", tint: tint, compact: true) {
+                    onCommit()
+                }
+
+                Text(effectiveCount == 0 ? "Unlimited" : "\(effectiveCount) \(unitNoun)")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(tint)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                Spacer(minLength: 0)
+            }
+
+            if let errorMessage, !errorMessage.isEmpty {
+                Text(errorMessage)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(ObsidianPalette.crimson)
+            } else {
+                Text("Enter 0 for Unlimited, or any positive integer limit.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 }
 
@@ -869,7 +1079,7 @@ struct ObsidianSegmentedControl<Option: Hashable>: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                    .stroke(ObsidianPalette.hairline, lineWidth: 1)
             )
         }
     }
@@ -884,8 +1094,8 @@ struct ObsidianSegmentedControl<Option: Hashable>: View {
     @ViewBuilder
     private func pillButton(for option: Option) -> some View {
         let isSelected = (selection == option)
-        let fillColor: Color = isSelected ? tint.opacity(0.18) : (wrap ? Color.white.opacity(0.04) : Color.clear)
-        let strokeColor: Color = isSelected ? tint.opacity(0.55) : (wrap ? Color.white.opacity(0.09) : Color.clear)
+        let fillColor: Color = isSelected ? tint.opacity(0.18) : (wrap ? ObsidianPalette.subtleFill : Color.clear)
+        let strokeColor: Color = isSelected ? tint.opacity(0.55) : (wrap ? ObsidianPalette.hoverFill : Color.clear)
         Button {
             selection = option
         } label: {
@@ -931,7 +1141,7 @@ struct ObsidianGroupCard<Content: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(Color.white.opacity(0.03))
+                .fill(ObsidianPalette.subtleFill)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -998,7 +1208,7 @@ struct ObsidianDropdownMenuButton: View {
                 onDismiss: { model.isPresented = false }
             )
             .background(ObsidianPalette.canvas)
-            .preferredColorScheme(.dark)
+            .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
         }
     }
 }

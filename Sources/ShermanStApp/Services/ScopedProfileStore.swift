@@ -341,6 +341,52 @@ private final class ScopedProfileBackingStore: @unchecked Sendable {
         lock.unlock()
     }
 
+    func replaceAll(
+        routingConfigs: [ConnectionRoutingConfig],
+        profiles: [ScopedConnectionTargetProfile]
+    ) {
+        replaceRoutings(routingConfigs)
+        replaceProfiles(profiles)
+    }
+
+    func replaceRoutings(_ routingConfigs: [ConnectionRoutingConfig]) {
+        lock.lock()
+        var nextRouting: [ConnectionID: ConnectionRoutingConfig] = [:]
+        for var item in routingConfigs {
+            item.normalize()
+            nextRouting[item.connectionID] = item
+        }
+        lockedRouting = nextRouting
+        persistRoutingLocked()
+        lock.unlock()
+    }
+
+    func replaceProfiles(_ profiles: [ScopedConnectionTargetProfile]) {
+        lock.lock()
+        var nextProfiles: [ProfileScopeID: ScopedConnectionTargetProfile] = [:]
+        for item in profiles {
+            nextProfiles[item.scopeID] = item
+        }
+        lockedProfiles = nextProfiles
+
+        let activeFileNames = Set(nextProfiles.keys.map { "\($0.storageKey).json" })
+        if let existingFiles = try? FileManager.default.contentsOfDirectory(
+            at: pairsDirectoryURL,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) {
+            for fileURL in existingFiles where fileURL.pathExtension.lowercased() == "json" {
+                if !activeFileNames.contains(fileURL.lastPathComponent) {
+                    try? FileManager.default.removeItem(at: fileURL)
+                }
+            }
+        }
+        for profile in nextProfiles.values {
+            persistProfileLocked(profile)
+        }
+        lock.unlock()
+    }
+
     private func loadFromDisk() {
         lock.lock()
         defer { lock.unlock() }
@@ -893,6 +939,24 @@ final class ScopedProfileStore: ObservableObject {
     func resetToStrict(scopeID: ProfileScopeID) {
         let strict = ScopedConnectionTargetProfile.strictDefault(for: scopeID)
         updateProfile(strict)
+    }
+
+    func replaceAll(
+        routingConfigs: [ConnectionRoutingConfig],
+        profiles: [ScopedConnectionTargetProfile]
+    ) {
+        backing.replaceAll(routingConfigs: routingConfigs, profiles: profiles)
+        publishLockedSnapshotOnMain()
+    }
+
+    func replaceRoutings(_ routingConfigs: [ConnectionRoutingConfig]) {
+        backing.replaceRoutings(routingConfigs)
+        publishLockedSnapshotOnMain()
+    }
+
+    func replaceProfiles(_ profiles: [ScopedConnectionTargetProfile]) {
+        backing.replaceProfiles(profiles)
+        publishLockedSnapshotOnMain()
     }
 
     func postureSummary(for scopeID: ProfileScopeID) -> (label: String, isStrict: Bool) {

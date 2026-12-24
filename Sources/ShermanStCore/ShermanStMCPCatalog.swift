@@ -141,13 +141,14 @@ public enum ShermanStMCPCatalog {
             ],
             [
                 "name": "screen.capture",
-                "description": "Capture a screenshot (full display or cropped region/zoom, with optional coordinate grid overlay) of the active execution target with Sherman St and sensitive-app windows redacted. Returns capture_id (for capture_id-pinned image coordinates), image dimensions, logical dimensions, saved_path, and captured_at. Requires an active Supervised GUI Session.",
+                "description": "Capture a screenshot (full display or cropped region/zoom, with optional coordinate grid overlay) of the active execution target with Sherman St and sensitive-app windows redacted. Accepts optional resolution ('low' | 'medium' | 'high' | 'native') or max_width (320-3840) for output-only scaling without changing OS display settings. Always returns logical_width, logical_height, scale_factor, image_width, image_height, capture_id, saved_path, and captured_at so gui.click coordinates remain strictly in logical screen coordinates. Requires an active Supervised GUI Session.",
                 "inputSchema": [
                     "type": "object",
                     "additionalProperties": false,
                     "properties": [
                         "display_id": ["type": "integer", "description": "Optional CGDirectDisplayID (defaults to active target display)"],
-                        "max_width": ["type": "integer", "description": "Optional max image width in pixels (320-1920, default 1280)"],
+                        "max_width": ["type": "integer", "description": "Optional max image width in pixels (320-3840, default 1280). Output scaling only."],
+                        "resolution": ["type": "string", "enum": ["low", "medium", "high", "native"], "description": "Optional resolution preset: 'low' (640px), 'medium' (1280px, default), 'high' (1920px), or 'native' (up to 3840px). Output scaling only; never alters OS display mode."],
                         "format": ["type": "string", "enum": ["jpeg", "png"], "description": "Image format (default 'jpeg')"],
                         "label": ["type": "string", "description": "Optional short slug (max 64 chars) included in the auto-saved screenshot filename"],
                         "save_path": ["type": "string", "description": "Optional relative path inside the active project (e.g., 'shared/homepage.png' or 'runs/<run>/artifacts/homepage.png') validated via O_NOFOLLOW"],

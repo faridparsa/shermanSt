@@ -379,6 +379,16 @@ final class SSHGuestConnectionManager: ObservableObject {
     @Published private(set) var isConnectingWaylandPortal: Bool = false
     @Published private(set) var isSettingUpUnattendedWayland: Bool = false
     @Published private(set) var needsSudoPasswordForWaylandSetup: Bool = false
+    @Published private(set) var isInstallingYdotool: Bool = false
+    @Published private(set) var needsSudoPasswordForYdotool: Bool = false
+    @Published private(set) var isInstallingWtype: Bool = false
+    @Published private(set) var needsSudoPasswordForWtype: Bool = false
+    @Published private(set) var ydotooldRunning: Bool = false
+    @Published private(set) var wtypeAvailable: Bool = false
+    @Published private(set) var waylandPointerReady: Bool = false
+    @Published private(set) var rotationDegrees: Int = 0
+    @Published private(set) var isDismissingWindowsCurtain: Bool = false
+    @Published private(set) var windowsCurtainStatusMessage: String? = nil
     @Published private(set) var isBinaryVideoStreamActive: Bool = false
     @Published private(set) var livePreviewImage: NSImage? = nil
     @Published private(set) var livePreviewLogicalSize: CGSize = CGSize(width: 1440, height: 900)
@@ -426,6 +436,22 @@ final class SSHGuestConnectionManager: ObservableObject {
             return match
         }
         return profiles.first
+    }
+
+    var isWindowsTarget: Bool {
+        if displayBackend.isWindows { return true }
+        if lastHelloMetadata["platform"]?.stringValue?.lowercased() == "windows" { return true }
+        if lastHelloMetadata["os"]?.stringValue?.lowercased().contains("windows") == true { return true }
+        return false
+    }
+
+    func isProfileWindows(_ profile: SSHTargetProfile) -> Bool {
+        if let session = sessionsByTargetID[profile.id] {
+            if session.displayBackend.isWindows { return true }
+            if session.lastHelloMetadata["platform"]?.stringValue?.lowercased() == "windows" { return true }
+            if session.lastHelloMetadata["os"]?.stringValue?.lowercased().contains("windows") == true { return true }
+        }
+        return profile.alias.lowercased().contains("windows")
     }
 
     var isConnected: Bool {
@@ -1279,6 +1305,10 @@ final class SSHGuestConnectionManager: ObservableObject {
            w > 0, h > 0 {
             livePreviewLogicalSize = CGSize(width: w, height: h)
         }
+        rotationDegrees = meta["rotation_degrees"]?.intValue ?? 0
+        ydotooldRunning = meta["ydotoold_running"]?.boolValue ?? false
+        wtypeAvailable = meta["wtype_available"]?.boolValue ?? false
+        waylandPointerReady = meta["wayland_pointer_ready"]?.boolValue ?? (ydotooldRunning || (displayBackend != .waylandWlroots))
     }
 
     private func applyUpdatedHelloMetadata(_ meta: [String: AgentVMJSONValue], on transport: SSHGuestTransport) {
@@ -1440,6 +1470,123 @@ final class SSHGuestConnectionManager: ObservableObject {
                 if err.contains("SUDO_PASSWORD_REQUIRED") || err.contains("SUDO_PASSWORD_INVALID") {
                     needsSudoPasswordForWaylandSetup = true
                     guiToolsProvisionStatus = err.contains("INVALID") ? "Incorrect sudo password. Please try again." : "Enter your one-time sudo password to configure Unattended Wayland."
+                } else {
+                    guiToolsProvisionStatus = nil
+                    livePreviewError = err
+                }
+            }
+        } catch {
+            guiToolsProvisionStatus = nil
+            livePreviewError = error.localizedDescription
+        }
+    }
+
+    func dismissWindowsLockCurtain() async {
+        guard let transport = activeTransport, isConnected, !isDismissingWindowsCurtain else { return }
+        isDismissingWindowsCurtain = true
+        windowsCurtainStatusMessage = nil
+        livePreviewError = nil
+        defer { isDismissingWindowsCurtain = false }
+        do {
+            let resp = try await transport.dispatchRPC(
+                method: "display.dismiss_curtain",
+                timeoutSeconds: 10
+            )
+            if let meta = resp.metadata {
+                applyUpdatedHelloMetadata(meta, on: transport)
+            }
+            if resp.ok {
+                windowsCurtainStatusMessage = resp.text ?? "Dismissed lock screen curtain."
+                await refreshTelemetryNow()
+                if capabilities.screen && displayState == .active && isLivePreviewActive {
+                    startLivePreviewLoop()
+                }
+            } else {
+                windowsCurtainStatusMessage = resp.errorMessage
+                    ?? "Windows is on the Winlogon secure desktop. Unlock locally on the PC or via RDP (Windows UIPI blocks unelevated SSH input from typing passwords)."
+            }
+        } catch {
+            windowsCurtainStatusMessage = error.localizedDescription
+        }
+    }
+
+    func installAndStartYdotool(sudoPassword: String?) async {
+        guard let transport = activeTransport, isConnected, !isInstallingYdotool else { return }
+        isInstallingYdotool = true
+        needsSudoPasswordForYdotool = false
+        needsSudoPasswordForWtype = false
+        livePreviewError = nil
+        guiToolsProvisionStatus = "Installing ydotool + wtype and starting ydotoold daemon…"
+        defer { isInstallingYdotool = false }
+        var args: [String: AgentVMJSONValue] = [:]
+        if let pw = sudoPassword, !pw.isEmpty {
+            args["sudo_password"] = .string(pw)
+        }
+        do {
+            let resp = try await transport.dispatchRPC(
+                method: "wayland.install_ydotool",
+                arguments: args,
+                timeoutSeconds: 180
+            )
+            if let meta = resp.metadata {
+                applyUpdatedHelloMetadata(meta, on: transport)
+            }
+            if resp.ok {
+                oneTimeSudoPasswordInput = ""
+                needsSudoPasswordForYdotool = false
+                guiToolsProvisionStatus = resp.text ?? "ydotool daemon active."
+                await refreshTelemetryNow()
+            } else {
+                let err = resp.errorMessage ?? "Failed to install/start ydotool."
+                if err.contains("SUDO_PASSWORD_REQUIRED") || err.contains("SUDO_PASSWORD_INVALID") {
+                    needsSudoPasswordForYdotool = true
+                    guiToolsProvisionStatus = err.contains("INVALID")
+                        ? "Incorrect sudo password. Please try again."
+                        : "Enter one-time sudo password to install and start ydotoold."
+                } else {
+                    guiToolsProvisionStatus = nil
+                    livePreviewError = err
+                }
+            }
+        } catch {
+            guiToolsProvisionStatus = nil
+            livePreviewError = error.localizedDescription
+        }
+    }
+
+    func installWtype(sudoPassword: String?) async {
+        guard let transport = activeTransport, isConnected, !isInstallingWtype else { return }
+        isInstallingWtype = true
+        needsSudoPasswordForWtype = false
+        needsSudoPasswordForYdotool = false
+        livePreviewError = nil
+        guiToolsProvisionStatus = "Installing wtype for Wayland keyboard input…"
+        defer { isInstallingWtype = false }
+        var args: [String: AgentVMJSONValue] = [:]
+        if let pw = sudoPassword, !pw.isEmpty {
+            args["sudo_password"] = .string(pw)
+        }
+        do {
+            let resp = try await transport.dispatchRPC(
+                method: "wayland.install_wtype",
+                arguments: args,
+                timeoutSeconds: 180
+            )
+            if let meta = resp.metadata {
+                applyUpdatedHelloMetadata(meta, on: transport)
+            }
+            if resp.ok {
+                oneTimeSudoPasswordInput = ""
+                needsSudoPasswordForWtype = false
+                guiToolsProvisionStatus = resp.text ?? "wtype installed for Wayland keyboard control."
+                await refreshTelemetryNow()
+            } else {
+                let err = resp.errorMessage ?? "Failed to install wtype."
+                if err.contains("SUDO_PASSWORD_REQUIRED") || err.contains("SUDO_PASSWORD_INVALID") {
+                    needsSudoPasswordForWtype = true
+                    guiToolsProvisionStatus = err.contains("INVALID")
+                        ? "Incorrect sudo password. Please try again."
+                        : "Enter one-time sudo password to install wtype."
                 } else {
                     guiToolsProvisionStatus = nil
                     livePreviewError = err

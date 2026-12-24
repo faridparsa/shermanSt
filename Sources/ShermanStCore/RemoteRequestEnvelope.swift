@@ -334,4 +334,46 @@ public enum RemoteRequestDecoder {
     }
 }
 
+/// Safe AI-selectable capture resolution presets (`CAP-01`).
+/// Controls output image scaling width only; never modifies OS display resolution or coordinates.
+public enum ScreenCaptureResolutionPreset: String, CaseIterable, Equatable, Sendable {
+    case low
+    case medium
+    case high
+    case native
+
+    public static let minimumWidth: Int = 320
+    public static let defaultWidth: Int = 1280
+    public static let maximumWidth: Int = 3840
+
+    public var maxWidth: Int {
+        switch self {
+        case .low: return 640
+        case .medium: return 1280
+        case .high: return 1920
+        case .native: return 3840
+        }
+    }
+
+    /// Resolves effective maxWidth from optional `max_width` (`320...3840`) and/or `resolution` preset.
+    /// Explicit `max_width` takes precedence; returns `nil` if an invalid preset name or out-of-range width is given.
+    public static func resolveMaxWidth(explicitMaxWidth: Int?, resolutionPresetRaw: String?) -> Int? {
+        if let resolutionPresetRaw {
+            guard ScreenCaptureResolutionPreset(rawValue: resolutionPresetRaw) != nil else {
+                return nil
+            }
+        }
+        if let explicitMaxWidth {
+            guard (minimumWidth...maximumWidth).contains(explicitMaxWidth) else {
+                return nil
+            }
+            return explicitMaxWidth
+        }
+        if let resolutionPresetRaw, let preset = ScreenCaptureResolutionPreset(rawValue: resolutionPresetRaw) {
+            return preset.maxWidth
+        }
+        return defaultWidth
+    }
+}
+
 import CoreFoundation

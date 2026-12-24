@@ -785,7 +785,7 @@ enum GuestAgentRuntime {
 
         case "screen.capture":
             let displayID = request.arguments["display_id"]?.intValue
-            let maxWidth = min(max(320, request.arguments["max_width"]?.intValue ?? 1280), 1920)
+            let maxWidth = min(max(320, request.arguments["max_width"]?.intValue ?? 1280), 3840)
             let format = request.arguments["format"]?.stringValue == "png" ? "png" : "jpeg"
             return await captureScreen(requestID: request.id, displayID: displayID, maxWidth: maxWidth, format: format)
 
@@ -1158,7 +1158,14 @@ enum GuestAgentRuntime {
             let filter = SCContentFilter(display: display, excludingWindows: excluded)
             let logicalWidth = max(1, display.width)
             let logicalHeight = max(1, display.height)
-            let clampedWidth = min(max(320, maxWidth), logicalWidth)
+            let selectedDisplayID = display.displayID
+            let scaleFactor = await MainActor.run {
+                NSScreen.screens.first {
+                    ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == selectedDisplayID
+                }?.backingScaleFactor ?? 2.0
+            }
+            let maxNativePixels = min(3840, max(logicalWidth, Int(round(Double(logicalWidth) * Double(scaleFactor)))))
+            let clampedWidth = min(max(320, maxWidth), maxNativePixels)
             let targetHeight = max(1, Int(round(Double(logicalHeight) * Double(clampedWidth) / Double(logicalWidth))))
 
             let config = SCStreamConfiguration()
@@ -1167,14 +1174,8 @@ enum GuestAgentRuntime {
             config.showsCursor = true
             config.capturesAudio = false
 
-            let selectedDisplayID = display.displayID
             let excludedCount = excluded.count
             let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-            let scaleFactor = await MainActor.run {
-                NSScreen.screens.first {
-                    ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == selectedDisplayID
-                }?.backingScaleFactor ?? 2.0
-            }
 
             guard let encoded = encodeBoundedImage(cgImage: cgImage, preferredFormat: format) else {
                 return AgentVMVsockResponse(id: requestID, kind: .error, ok: false, errorMessage: "Failed to encode VM screenshot within 1 MiB transport frame limit.")

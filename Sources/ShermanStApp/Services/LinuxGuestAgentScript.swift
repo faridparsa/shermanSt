@@ -531,10 +531,35 @@ def has_kmsgrab_access(env=None) -> bool:
     return False
 
 
+def is_ydotoold_running(env=None) -> bool:
+    search_env = env or ensure_standard_path(os.environ.copy())
+    sock_candidates = [
+        search_env.get("YDOTOOL_SOCKET") or "",
+        "/tmp/.ydotool_socket",
+        "/run/ydotoold/socket",
+    ]
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    if uid is not None:
+        sock_candidates.append(f"/run/user/{uid}/.ydotool_socket")
+    for candidate in sock_candidates:
+        if candidate and os.path.exists(candidate):
+            return True
+    pgrep_bin = shutil.which("pgrep", path=search_env.get("PATH") or DEFAULT_PATH)
+    if pgrep_bin:
+        try:
+            p = subprocess.run([pgrep_bin, "-x", "ydotoold"], env=search_env, capture_output=True, timeout=1.5)
+            if p.returncode == 0:
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def has_gui_input_tools(env=None, backend: str = "x11") -> bool:
     search_path = (env or ensure_standard_path(os.environ.copy())).get("PATH") or DEFAULT_PATH
     if backend == "wayland_wlroots":
-        return shutil.which("ydotool", path=search_path) is not None or shutil.which("wtype", path=search_path) is not None or has_uinput_access()
+        ydotool_ready = (shutil.which("ydotool", path=search_path) is not None and is_ydotoold_running(env)) or has_uinput_access()
+        return ydotool_ready or (shutil.which("wtype", path=search_path) is not None)
     if backend == "wayland_portal":
         if WAYLAND_PORTAL_SESSION.is_active:
             return True
@@ -695,7 +720,258 @@ def classify_wayland_compositor(desktop_env: str, proc_comms: set) -> str:
     return "wayland_portal"
 
 
-def discover_wayland_session(base_env: dict):
+def parse_wayland_transform(raw_transform) -> tuple:
+    """Normalizes Wayland compositor transform values into `(rotation_degrees, flipped)`."""
+    if isinstance(raw_transform, (int, float)):
+        deg = int(raw_transform) % 360
+        if deg in (0, 90, 180, 270):
+            return deg, False
+        return 0, False
+    s = str(raw_transform or "").strip().lower()
+    if not s or s == "normal" or s == "0":
+        return 0, False
+    flipped = "flipped" in s
+    for deg_str, deg_val in (("270", 270), ("180", 180), ("90", 90)):
+        if deg_str in s:
+            return deg_val, flipped
+    return 0, flipped
+
+
+def parse_image_dimensions(raw_bytes: bytes):
+    """Pure-Python PNG/JPEG header dimension extractor without external dependencies."""
+    if not raw_bytes or len(raw_bytes) < 24:
+        return None
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n") and raw_bytes[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", raw_bytes[16:24])
+        return (w, h) if w > 0 and h > 0 else None
+    if raw_bytes.startswith(b"\xff\xd8"):
+        pos = 2
+        n = len(raw_bytes)
+        while pos + 4 <= n:
+            if raw_bytes[pos] != 0xFF:
+                pos += 1
+                continue
+            while pos < n and raw_bytes[pos] == 0xFF:
+                pos += 1
+            if pos >= n:
+                break
+            marker = raw_bytes[pos]
+            pos += 1
+            if marker in (0xD8, 0xD9, 0x00) or (0xD0 <= marker <= 0xD7):
+                continue
+            if pos + 2 > n:
+                break
+            seg_len = struct.unpack(">H", raw_bytes[pos:pos + 2])[0]
+            if seg_len < 2 or pos + seg_len > n:
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                if pos + 7 <= n:
+                    h, w = struct.unpack(">HH", raw_bytes[pos + 3:pos + 7])
+                    return (w, h) if w > 0 and h > 0 else None
+                break
+            pos += seg_len
+    return None
+
+
+def remap_pointer_for_rotation(x: int, y: int, logical_w: int, logical_h: int, rotation_degrees: int) -> tuple:
+    """Maps coordinates from normalized upright screenshot logical space back to physical compositor output space."""
+    rot = int(rotation_degrees or 0) % 360
+    lw = max(1, int(logical_w or 1))
+    lh = max(1, int(logical_h or 1))
+    ix = max(0, min(lw - 1, int(x)))
+    iy = max(0, min(lh - 1, int(y)))
+    if rot == 90:
+        return iy, max(0, lw - 1 - ix)
+    if rot == 180:
+        return max(0, lw - 1 - ix), max(0, lh - 1 - iy)
+    if rot == 270:
+        return max(0, lh - 1 - iy), ix
+    return ix, iy
+
+
+def normalize_wayland_image_if_needed(raw_path: str, out_path: str, env: dict, convert_bin, ctx: dict) -> tuple:
+    """Normalizes captured raw Wayland output if compositor/tool omitted output rotation.
+    Returns `(image_path, logical_w, logical_h)`."""
+    logical_w = max(1, int(ctx.get("width") or 1920))
+    logical_h = max(1, int(ctx.get("height") or 1080))
+    rot = int(ctx.get("rotation_degrees") or 0) % 360
+    if not os.path.exists(raw_path):
+        return raw_path, logical_w, logical_h
+    with open(raw_path, "rb") as fh:
+        header = fh.read(65536)
+    dims = parse_image_dimensions(header)
+    if dims and rot in (90, 270):
+        cap_w, cap_h = dims
+        if (cap_w > cap_h) != (logical_w > logical_h):
+            if convert_bin:
+                deg = "90" if rot == 90 else "270"
+                r = subprocess.run([convert_bin, raw_path, "-rotate", deg, out_path], env=env, capture_output=True, timeout=5)
+                if r.returncode == 0 and os.path.exists(out_path):
+                    return out_path, logical_w, logical_h
+            # If convert is missing, keep accurate image aspect dimensions as logical dims
+            return raw_path, cap_w, cap_h
+    if dims:
+        cap_w, cap_h = dims
+        if rot == 0 and cap_w > 0 and cap_h > 0:
+            logical_w, logical_h = cap_w, cap_h
+    return raw_path, logical_w, logical_h
+
+
+def probe_wlroots_output_geometry(env: dict) -> dict:
+    """Probes wlroots output size, transform/rotation, and output selector via wlr-randr or swaymsg."""
+    search_path = env.get("PATH") or DEFAULT_PATH
+    wlr_randr = shutil.which("wlr-randr", path=search_path)
+    if wlr_randr:
+        try:
+            p = subprocess.run([wlr_randr, "--json"], env=env, capture_output=True, text=True, timeout=2)
+            if p.returncode == 0:
+                outs = json.loads(p.stdout or "[]")
+                for o in outs:
+                    if not isinstance(o, dict) or not o.get("enabled", True):
+                        continue
+                    out_name = o.get("name")
+                    rot, flipped = parse_wayland_transform(o.get("transform"))
+                    pw, ph = 0, 0
+                    for m in (o.get("modes") or []):
+                        if isinstance(m, dict) and m.get("current"):
+                            pw = int(m.get("width") or 0)
+                            ph = int(m.get("height") or 0)
+                            break
+                    if pw > 0 and ph > 0:
+                        lw, lh = (ph, pw) if rot in (90, 270) else (pw, ph)
+                        return {
+                            "width": lw,
+                            "height": lh,
+                            "physical_width": pw,
+                            "physical_height": ph,
+                            "rotation_degrees": rot,
+                            "flipped": flipped,
+                            "output_name": out_name,
+                        }
+        except Exception:
+            pass
+        try:
+            p = subprocess.run([wlr_randr], env=env, capture_output=True, text=True, timeout=2)
+            if p.returncode == 0 and p.stdout:
+                cur_name = None
+                cur_enabled = True
+                cur_pw, cur_ph = 0, 0
+                cur_rot, cur_flipped = 0, False
+                for line in p.stdout.splitlines():
+                    if line and not line[0].isspace():
+                        if cur_name and cur_enabled and cur_pw > 0 and cur_ph > 0:
+                            lw, lh = (cur_ph, cur_pw) if cur_rot in (90, 270) else (cur_pw, cur_ph)
+                            return {
+                                "width": lw,
+                                "height": lh,
+                                "physical_width": cur_pw,
+                                "physical_height": cur_ph,
+                                "rotation_degrees": cur_rot,
+                                "flipped": cur_flipped,
+                                "output_name": cur_name,
+                            }
+                        cur_name = line.split()[0]
+                        cur_enabled = True
+                        cur_pw, cur_ph = 0, 0
+                        cur_rot, cur_flipped = 0, False
+                    else:
+                        stripped = line.strip()
+                        if stripped.startswith("Enabled:"):
+                            cur_enabled = "yes" in stripped.lower()
+                        elif stripped.startswith("Transform:"):
+                            cur_rot, cur_flipped = parse_wayland_transform(stripped.split(":", 1)[1])
+                        elif "(current)" in stripped:
+                            m = re.search(r"(\d+)x(\d+)\s+px", stripped)
+                            if m:
+                                cur_pw, cur_ph = int(m.group(1)), int(m.group(2))
+                if cur_name and cur_enabled and cur_pw > 0 and cur_ph > 0:
+                    lw, lh = (cur_ph, cur_pw) if cur_rot in (90, 270) else (cur_pw, cur_ph)
+                    return {
+                        "width": lw,
+                        "height": lh,
+                        "physical_width": cur_pw,
+                        "physical_height": cur_ph,
+                        "rotation_degrees": cur_rot,
+                        "flipped": cur_flipped,
+                        "output_name": cur_name,
+                    }
+        except Exception:
+            pass
+
+    swaymsg = shutil.which("swaymsg", path=search_path)
+    if swaymsg:
+        try:
+            p = subprocess.run([swaymsg, "-t", "get_outputs"], env=env, capture_output=True, text=True, timeout=2)
+            if p.returncode == 0:
+                outs = json.loads(p.stdout)
+                for o in outs:
+                    if not isinstance(o, dict) or not o.get("active"):
+                        continue
+                    out_name = o.get("name")
+                    rot, flipped = parse_wayland_transform(o.get("transform"))
+                    mode = o.get("current_mode") if isinstance(o.get("current_mode"), dict) else {}
+                    pw = int(mode.get("width") or 1920)
+                    ph = int(mode.get("height") or 1080)
+                    rect = o.get("rect") if isinstance(o.get("rect"), dict) else None
+                    if rect and int(rect.get("width") or 0) > 0 and int(rect.get("height") or 0) > 0:
+                        lw = int(rect["width"])
+                        lh = int(rect["height"])
+                    else:
+                        lw, lh = (ph, pw) if rot in (90, 270) else (pw, ph)
+                    return {
+                        "width": lw,
+                        "height": lh,
+                        "physical_width": pw,
+                        "physical_height": ph,
+                        "rotation_degrees": rot,
+                        "flipped": flipped,
+                        "output_name": out_name,
+                    }
+        except Exception:
+            pass
+
+    return {"width": 1920, "height": 1080, "physical_width": 1920, "physical_height": 1080, "rotation_degrees": 0, "flipped": False, "output_name": None}
+
+
+def probe_wayland_wlroots_readiness(env: dict, out_name=None) -> tuple:
+    """Fast preflight check for Wayland socket and enabled wlroots output before invoking grim."""
+    uid = os.getuid() if hasattr(os, "getuid") else 1000
+    runtime_dir = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+    wayland_disp = (env.get("WAYLAND_DISPLAY") or "").strip()
+    if not wayland_disp:
+        return False, "WAYLAND_SOCKET_UNAVAILABLE: WAYLAND_DISPLAY is not set."
+    sock_path = os.path.join(runtime_dir, wayland_disp)
+    if not os.path.exists(sock_path):
+        return False, f"WAYLAND_SOCKET_UNAVAILABLE: Wayland compositor socket '{sock_path}' is not ready."
+
+    search_path = env.get("PATH") or DEFAULT_PATH
+    wlr_randr = shutil.which("wlr-randr", path=search_path)
+    if wlr_randr:
+        try:
+            p = subprocess.run([wlr_randr, "--json"], env=env, capture_output=True, text=True, timeout=1.5)
+            if p.returncode == 0:
+                outs = json.loads(p.stdout or "[]")
+                if isinstance(outs, list):
+                    enabled = [o.get("name") for o in outs if isinstance(o, dict) and o.get("enabled", True)]
+                    if not enabled:
+                        return False, "WAYLAND_OUTPUT_UNAVAILABLE: No enabled Wayland display output is ready."
+        except Exception:
+            pass
+    return True, None
+
+
+def classify_wayland_grim_error(err_text: str) -> str:
+    """Maps grim failure text into distinct error codes (output vs socket vs general capture error)."""
+    detail = (err_text or "").strip()
+    low = detail.lower()
+    if any(k in low for k in ("unknown output", "invalid output", "no output", "failed to create output", "no enabled")):
+        return f"WAYLAND_OUTPUT_UNAVAILABLE: {detail or 'Wayland output is unavailable.'}"
+    if any(k in low for k in ("failed to connect", "wayland_display", "xdg_runtime_dir", "no wayland compositor")):
+        return f"WAYLAND_SOCKET_UNAVAILABLE: {detail or 'Wayland compositor socket is unavailable.'}"
+    return f"GRIM_CAPTURE_FAILED: {detail or 'grim screen capture failed.'}"
+
+
+def discover_wayland_session(base_env: dict, include_wlroots_meta: bool = False):
     uid = os.getuid() if hasattr(os, "getuid") else 1000
     runtime_dir = base_env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
     wayland_disp = base_env.get("WAYLAND_DISPLAY") or ""
@@ -739,21 +1015,13 @@ def discover_wayland_session(base_env: dict):
     env["XDG_RUNTIME_DIR"] = runtime_dir
     env["WAYLAND_DISPLAY"] = wayland_disp
     backend = classify_wayland_compositor(desktop_env, proc_comms)
-    w, h = 1920, 1080
+    wl_meta = {"width": 1920, "height": 1080, "physical_width": 1920, "physical_height": 1080, "rotation_degrees": 0, "flipped": False, "output_name": None}
     if backend == "wayland_wlroots":
-        swaymsg = shutil.which("swaymsg", path=env.get("PATH") or DEFAULT_PATH)
-        if swaymsg:
-            try:
-                p = subprocess.run([swaymsg, "-t", "get_outputs"], env=env, capture_output=True, text=True, timeout=2)
-                if p.returncode == 0:
-                    outs = json.loads(p.stdout)
-                    for o in outs:
-                        if o.get("active") and isinstance(o.get("current_mode"), dict):
-                            w = int(o["current_mode"].get("width") or 1920)
-                            h = int(o["current_mode"].get("height") or 1080)
-                            break
-            except Exception:
-                pass
+        wl_meta = probe_wlroots_output_geometry(env)
+    w = int(wl_meta["width"] or 1920)
+    h = int(wl_meta["height"] or 1080)
+    if include_wlroots_meta:
+        return env, w, h, backend, wl_meta
     return env, w, h, backend
 
 
@@ -1387,9 +1655,9 @@ def _resolve_display_context_uncached(preferred_mode: str = "existing") -> dict:
                 "virtual_desktop_available": True,
             }
 
-    wl = discover_wayland_session(base_env)
+    wl = discover_wayland_session(base_env, include_wlroots_meta=True)
     if wl is not None:
-        w_env, ww, wh, w_backend = wl
+        w_env, ww, wh, w_backend, wl_meta = wl
         if w_backend == "wayland_portal":
             if WAYLAND_PORTAL_SESSION.is_active:
                 pw, ph = WAYLAND_PORTAL_SESSION.logical_size
@@ -1437,6 +1705,10 @@ def _resolve_display_context_uncached(preferred_mode: str = "existing") -> dict:
             "env": w_env,
             "width": ww,
             "height": wh,
+            "physical_width": int(wl_meta.get("physical_width") or ww),
+            "physical_height": int(wl_meta.get("physical_height") or wh),
+            "rotation_degrees": int(wl_meta.get("rotation_degrees") or 0),
+            "output_name": wl_meta.get("output_name"),
             "has_display": True,
             "display_backend": "wayland_wlroots",
             "display_state": "active",
@@ -3420,7 +3692,7 @@ class LiveVideoStreamer:
         if gate_err:
             return False, gate_err
         fps = max(1, min(30, int(fps or 10)))
-        max_width = max(320, min(1920, int(max_width or 1280)))
+        max_width = max(320, min(3840, int(max_width or 1280)))
         quality = max(30, min(95, int(quality or 75)))
         self._stop_event.clear()
         self._thread = threading.Thread(
@@ -3592,26 +3864,37 @@ class LiveVideoStreamer:
         last_digest = [None, 0.0, 0.0]
         with tempfile.TemporaryDirectory() as tmpdir:
             raw_path = os.path.join(tmpdir, "frame.jpg")
+            rot_path = os.path.join(tmpdir, "frame_rot.jpg")
             scaled_path = os.path.join(tmpdir, "scaled.jpg")
+            out_name = ctx.get("output_name")
             while not self._stop_event.is_set():
                 t0 = time.monotonic()
                 ok = False
+                emit_lw, emit_lh = logical_w, logical_h
                 try:
                     if backend == "wayland_wlroots" and grim_bin:
-                        p = subprocess.run([grim_bin, "-t", "jpeg", "-q", str(quality), raw_path], env=env, capture_output=True, timeout=4)
+                        gcmd = [grim_bin, "-t", "jpeg", "-q", str(quality)]
+                        if out_name:
+                            gcmd.extend(["-o", str(out_name)])
+                        gcmd.append(raw_path)
+                        p = subprocess.run(gcmd, env=env, capture_output=True, timeout=4)
+                        if p.returncode != 0 and out_name:
+                            p = subprocess.run([grim_bin, "-t", "jpeg", "-q", str(quality), raw_path], env=env, capture_output=True, timeout=4)
                         ok = (p.returncode == 0 and os.path.exists(raw_path))
                     elif scrot_bin:
                         p = subprocess.run([scrot_bin, "-o", "-z", "-q", str(quality), raw_path], env=env, capture_output=True, timeout=4)
                         ok = (p.returncode == 0 and os.path.exists(raw_path))
                     if ok:
                         out_p = raw_path
-                        if convert_bin and logical_w > max_width:
-                            cp = subprocess.run([convert_bin, raw_path, "-resize", f"{max_width}x>", "-quality", str(quality), scaled_path], env=env, capture_output=True, timeout=4)
+                        if backend == "wayland_wlroots":
+                            out_p, emit_lw, emit_lh = normalize_wayland_image_if_needed(raw_path, rot_path, env, convert_bin, ctx)
+                        if convert_bin and emit_lw > max_width:
+                            cp = subprocess.run([convert_bin, out_p, "-resize", f"{max_width}x>", "-quality", str(quality), scaled_path], env=env, capture_output=True, timeout=4)
                             if cp.returncode == 0 and os.path.exists(scaled_path):
                                 out_p = scaled_path
                         with open(out_p, "rb") as fh:
                             data = fh.read()
-                        if not self._emit_jpeg(logical_w, logical_h, data, last_digest):
+                        if not self._emit_jpeg(emit_lw, emit_lh, data, last_digest):
                             break
                 except Exception:
                     pass
@@ -3654,6 +3937,11 @@ class AgentSession:
         gui_ready = has_display and has_gui_input_tools(env, backend)
         capture_ready = has_display and has_screen_capture_tools(env, backend)
         clip_ready = has_display and has_clipboard_tools(env, backend)
+        search_path = env.get("PATH") or DEFAULT_PATH
+        ydotool_bin = shutil.which("ydotool", path=search_path)
+        wtype_bin = shutil.which("wtype", path=search_path)
+        ydotoold_up = is_ydotoold_running(env)
+        wayland_pointer_ready = (backend != "wayland_wlroots") or has_uinput_access() or (ydotool_bin is not None and ydotoold_up)
         meta = {
             "status": "ready",
             "protocol_version": 2,
@@ -3669,10 +3957,14 @@ class AgentSession:
             "has_display": has_display,
             "logical_width": ctx["width"],
             "logical_height": ctx["height"],
+            "rotation_degrees": int(ctx.get("rotation_degrees") or 0),
             "display_backend": backend,
             "display_state": ctx["display_state"],
             "active_desktop_mode": ctx["active_desktop_mode"],
             "virtual_desktop_available": ctx["virtual_desktop_available"],
+            "ydotoold_running": ydotoold_up,
+            "wtype_available": wtype_bin is not None,
+            "wayland_pointer_ready": wayland_pointer_ready,
             "accessibility_granted": gui_ready,
             "screen_recording_granted": capture_ready,
             "guest_pid": os.getpid(),
@@ -3943,6 +4235,10 @@ class AgentSession:
             resp = self._handle_wayland_start_portal(req_id, args)
         elif method == "wayland.setup_unattended":
             resp = self._handle_wayland_setup_unattended(req_id, args)
+        elif method == "wayland.install_ydotool":
+            resp = self._handle_wayland_install_ydotool(req_id, args)
+        elif method == "wayland.install_wtype":
+            resp = self._handle_wayland_install_wtype(req_id, args)
         elif method == "gui.inspect_target":
             ctx = self.current_display_context()
             gate_err = check_display_context_usable(ctx)
@@ -4095,6 +4391,130 @@ class AgentSession:
             text="Configured Unattended Wayland (/dev/uinput udev rule, input/video/render groups, ffmpeg, PipeWire GStreamer, python3-gi). Reconnect or log out/in if group membership just changed.",
             metadata=self.build_hello_metadata(),
         )
+
+    def _run_wayland_privileged_shell(self, req_id: str, args: dict, shell_script: str, sudo_prompt_msg: str, timeout_msg: str, fail_prefix: str, check_ok_fn=None):
+        env = ensure_standard_path(os.environ.copy())
+        search_path = env.get("PATH") or DEFAULT_PATH
+        is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+        sudo_bin = shutil.which("sudo", path=search_path)
+        sudo_pw = args.get("sudo_password")
+        stdin_bytes = None
+        if is_root:
+            cmd = ["/bin/sh", "-c", shell_script]
+        elif sudo_bin:
+            can_nopass = False
+            try:
+                chk = subprocess.run([sudo_bin, "-n", "true"], env=env, capture_output=True, timeout=4)
+                can_nopass = (chk.returncode == 0)
+            except Exception:
+                can_nopass = False
+            if can_nopass:
+                cmd = [sudo_bin, "-n", "/bin/sh", "-c", shell_script]
+            elif isinstance(sudo_pw, str) and sudo_pw:
+                cmd = [sudo_bin, "-S", "-p", "", "/bin/sh", "-c", shell_script]
+                stdin_bytes = (sudo_pw + "\n").encode("utf-8")
+            else:
+                return make_result(req_id, ok=False, error=f"SUDO_PASSWORD_REQUIRED: {sudo_prompt_msg}", metadata=self.build_hello_metadata())
+        else:
+            return make_result(req_id, ok=False, error="SUDO_UNAVAILABLE: sudo is not installed on target host.", metadata=self.build_hello_metadata())
+
+        try:
+            proc = subprocess.run(cmd, env=env, input=stdin_bytes, capture_output=True, timeout=180)
+        except subprocess.TimeoutExpired:
+            return make_result(req_id, ok=False, error=timeout_msg, metadata=self.build_hello_metadata())
+        extra_ok = bool(check_ok_fn(env)) if check_ok_fn is not None else False
+        if proc.returncode != 0 and not extra_ok:
+            err = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace").strip()[-300:]
+            if "incorrect password" in err.lower() or "sorry, try again" in err.lower():
+                return make_result(req_id, ok=False, error="SUDO_PASSWORD_INVALID: Incorrect sudo password.", metadata=self.build_hello_metadata())
+            return make_result(req_id, ok=False, error=f"{fail_prefix}: {err}", metadata=self.build_hello_metadata())
+        return None
+
+    def _pkg_install_command(self, search_path: str, packages: str, fallback_packages: str = "") -> str:
+        if shutil.which("apt-get", path=search_path):
+            primary = f"DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq {packages}"
+            if fallback_packages:
+                return f"{primary} || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq {fallback_packages}"
+            return primary
+        if shutil.which("dnf", path=search_path):
+            return f"dnf install -y {packages}"
+        if shutil.which("pacman", path=search_path):
+            return f"pacman -Sy --noconfirm {packages}"
+        if shutil.which("apk", path=search_path):
+            return f"apk add --no-cache {packages}"
+        if shutil.which("zypper", path=search_path):
+            return f"zypper --non-interactive install {packages}"
+        return ""
+
+    def _handle_wayland_install_wtype(self, req_id: str, args: dict) -> dict:
+        env = ensure_standard_path(os.environ.copy())
+        search_path = env.get("PATH") or DEFAULT_PATH
+        if shutil.which("wtype", path=search_path) is not None:
+            invalidate_display_context_cache()
+            return make_result(req_id, ok=True, text="wtype is already installed.", metadata=self.build_hello_metadata())
+
+        install_cmd = self._pkg_install_command(search_path, "wtype")
+        if not install_cmd:
+            return make_result(req_id, ok=False, error="UNSUPPORTED_PKG_MANAGER: No supported package manager found to install wtype.")
+
+        err_resp = self._run_wayland_privileged_shell(
+            req_id=req_id,
+            args=args,
+            shell_script=install_cmd,
+            sudo_prompt_msg="One-time sudo password needed to install wtype for Wayland keyboard input.",
+            timeout_msg="Timed out installing wtype.",
+            fail_prefix="Failed to install wtype",
+            check_ok_fn=lambda e: shutil.which("wtype", path=e.get("PATH") or DEFAULT_PATH) is not None,
+        )
+        if err_resp is not None:
+            return err_resp
+        invalidate_display_context_cache()
+        meta = self.build_hello_metadata()
+        if not meta.get("wtype_available"):
+            return make_result(req_id, ok=False, error="wtype package install finished, but wtype binary was not found in PATH.", metadata=meta)
+        return make_result(req_id, ok=True, text="Installed wtype for Wayland keyboard control.", metadata=meta)
+
+    def _handle_wayland_install_ydotool(self, req_id: str, args: dict) -> dict:
+        env = ensure_standard_path(os.environ.copy())
+        search_path = env.get("PATH") or DEFAULT_PATH
+        has_ydotool = shutil.which("ydotool", path=search_path) is not None
+        has_wtype = shutil.which("wtype", path=search_path) is not None
+        if has_ydotool and has_wtype and is_ydotoold_running(env):
+            invalidate_display_context_cache()
+            return make_result(req_id, ok=True, text="ydotool, ydotoold, and wtype are already active.", metadata=self.build_hello_metadata())
+
+        install_cmd = ""
+        if not (has_ydotool and has_wtype):
+            if shutil.which("apt-get", path=search_path):
+                install_cmd = self._pkg_install_command(search_path, "ydotool ydotoold wtype", fallback_packages="ydotool wtype")
+            else:
+                install_cmd = self._pkg_install_command(search_path, "ydotool wtype")
+            if not install_cmd:
+                return make_result(req_id, ok=False, error="UNSUPPORTED_PKG_MANAGER: No supported package manager found to install ydotool/wtype.")
+
+        start_daemon_cmd = (
+            "if command -v systemctl >/dev/null 2>&1; then "
+            "systemctl enable --now ydotool >/dev/null 2>&1 || systemctl enable --now ydotoold >/dev/null 2>&1 || true; "
+            "fi; "
+            "if ! pgrep -x ydotoold >/dev/null 2>&1 && command -v ydotoold >/dev/null 2>&1; then "
+            "nohup ydotoold --socket-path=/tmp/.ydotool_socket --socket-perm=0666 >/dev/null 2>&1 </dev/null & "
+            "sleep 0.6; "
+            "fi"
+        )
+        shell_script = f"{install_cmd}; {start_daemon_cmd}" if install_cmd else start_daemon_cmd
+        err_resp = self._run_wayland_privileged_shell(
+            req_id=req_id,
+            args=args,
+            shell_script=shell_script,
+            sudo_prompt_msg="One-time sudo password needed to install/start ydotool and ydotoold.",
+            timeout_msg="Timed out installing/starting ydotool.",
+            fail_prefix="Failed to install/start ydotool",
+            check_ok_fn=lambda e: is_ydotoold_running(e),
+        )
+        if err_resp is not None:
+            return err_resp
+        invalidate_display_context_cache()
+        return make_result(req_id, ok=True, text="Installed and started ydotool/ydotoold for Wayland pointer control.", metadata=self.build_hello_metadata())
 
     def _handle_display_wake(self, req_id: str, args: dict) -> dict:
         invalidate_display_context_cache()
@@ -4699,30 +5119,74 @@ def handle_screen_capture(req_id: str, args: dict, ctx=None, streamer=None) -> d
     backend = ctx["display_backend"]
     search_path = env.get("PATH") or DEFAULT_PATH
     convert_bin = shutil.which("convert", path=search_path)
-    max_width = max(320, min(1920, int(args.get("max_width") or 1280)))
+    max_width = max(320, min(3840, int(args.get("max_width") or 1280)))
     fmt = "png" if args.get("format") == "png" else "jpeg"
     ext = "png" if fmt == "png" else "jpg"
     mime = "image/png" if fmt == "png" else "image/jpeg"
+    rot_deg = int(ctx.get("rotation_degrees") or 0)
 
-    if streamer is not None and fmt == "jpeg" and streamer.latest_frame is not None:
-        lw, lh, jpeg_data, ts = streamer.latest_frame
-        if (time.monotonic() - ts) < 1.2 and len(jpeg_data) <= MAX_IMAGE_RAW_BYTES:
-            return make_result(
-                req_id,
-                ok=True,
-                image_b64=base64.b64encode(jpeg_data).decode("ascii"),
-                image_mime="image/jpeg",
-                metadata={
-                    "display_id": 1,
-                    "logical_width": lw,
-                    "logical_height": lh,
-                    "scale_factor": 1.0,
-                    "image_width": lw,
-                    "image_height": lh,
-                    "display_backend": backend,
-                    "redacted_window_count": 0,
-                },
-            )
+    def _encode_cached_live_frame(lw, lh, jpeg_data, target_fmt="jpeg"):
+        out_bytes = jpeg_data
+        out_mime = "image/jpeg"
+        dims = parse_image_dimensions(out_bytes) or (lw, lh)
+        img_w, img_h = dims
+        needs_convert = (target_fmt == "png") or (img_w > max_width)
+        if convert_bin and needs_convert:
+            out_ext = "png" if target_fmt == "png" else "jpg"
+            with tempfile.TemporaryDirectory() as cache_tmp:
+                in_p = os.path.join(cache_tmp, "in.jpg")
+                out_p = os.path.join(cache_tmp, f"out.{out_ext}")
+                with open(in_p, "wb") as fh:
+                    fh.write(out_bytes)
+                conv_cmd = [convert_bin, in_p]
+                target_h = img_h
+                if img_w > max_width:
+                    target_h = max(1, round(lh * max_width / max(1, lw)))
+                    conv_cmd.extend(["-resize", f"{max_width}x{target_h}!"])
+                if out_ext == "jpg":
+                    conv_cmd.extend(["-quality", "80"])
+                conv_cmd.append(out_p)
+                r = subprocess.run(conv_cmd, env=env, capture_output=True, timeout=4)
+                if r.returncode == 0 and os.path.exists(out_p):
+                    with open(out_p, "rb") as fh:
+                        scaled_bytes = fh.read()
+                    if len(scaled_bytes) <= MAX_IMAGE_RAW_BYTES:
+                        out_bytes = scaled_bytes
+                        out_mime = "image/png" if out_ext == "png" else "image/jpeg"
+                        img_w, img_h = parse_image_dimensions(out_bytes) or (
+                            min(img_w, max_width),
+                            target_h,
+                        )
+        if len(out_bytes) > MAX_IMAGE_RAW_BYTES:
+            return None
+        return make_result(
+            req_id,
+            ok=True,
+            image_b64=base64.b64encode(out_bytes).decode("ascii"),
+            image_mime=out_mime,
+            metadata={
+                "display_id": 1,
+                "logical_width": lw,
+                "logical_height": lh,
+                "scale_factor": round(img_w / max(1.0, float(lw)), 4),
+                "image_width": img_w,
+                "image_height": img_h,
+                "rotation_degrees": rot_deg,
+                "display_backend": backend,
+                "redacted_window_count": 0,
+            },
+        )
+
+    def _try_cached_live_fallback(max_age_sec: float):
+        if streamer is not None and streamer.latest_frame is not None:
+            lw, lh, jpeg_data, ts = streamer.latest_frame
+            if (time.monotonic() - ts) < max_age_sec and len(jpeg_data) <= MAX_IMAGE_RAW_BYTES:
+                return _encode_cached_live_frame(lw, lh, jpeg_data, target_fmt=fmt)
+        return None
+
+    fast_cached = _try_cached_live_fallback(2.0)
+    if fast_cached is not None:
+        return fast_cached
 
     with tempfile.TemporaryDirectory() as tmpdir:
         if backend == "wayland_portal":
@@ -4754,12 +5218,54 @@ def handle_screen_capture(req_id: str, args: dict, ctx=None, streamer=None) -> d
         elif backend == "wayland_wlroots":
             grim_bin = shutil.which("grim", path=search_path)
             if not grim_bin:
-                return make_result(req_id, ok=False, error="grim is not installed for Wayland capture.")
+                cached_res = _try_cached_live_fallback(4.0)
+                if cached_res is not None:
+                    return cached_res
+                return make_result(req_id, ok=False, error="GRIM_BINARY_MISSING: grim is not installed for Wayland capture.")
             raw_path = os.path.join(tmpdir, "capture.png")
+            rot_path = os.path.join(tmpdir, "capture_rot.png")
             scaled_path = os.path.join(tmpdir, f"scaled.{ext}")
             if not convert_bin:
                 mime = "image/png"
-            proc = subprocess.run([grim_bin, raw_path], env=env, capture_output=True, text=True, timeout=6)
+            out_name = ctx.get("output_name")
+            ready_ok, ready_err = probe_wayland_wlroots_readiness(env, out_name=out_name)
+            if not ready_ok:
+                cached_res = _try_cached_live_fallback(4.0)
+                if cached_res is not None:
+                    return cached_res
+                return make_result(req_id, ok=False, error=ready_err)
+
+            max_attempts = 2
+            last_timed_out = False
+            proc = None
+            for attempt in range(max_attempts):
+                last_timed_out = False
+                gcmd = [grim_bin, "-o", str(out_name), raw_path] if (out_name and attempt == 0) else [grim_bin, raw_path]
+                try:
+                    proc = subprocess.run(gcmd, env=env, capture_output=True, text=True, timeout=5)
+                    if proc.returncode != 0 and out_name and attempt == 0:
+                        proc_unscoped = subprocess.run([grim_bin, raw_path], env=env, capture_output=True, text=True, timeout=5)
+                        if proc_unscoped.returncode == 0 and os.path.exists(raw_path):
+                            proc = proc_unscoped
+                    if proc.returncode == 0 and os.path.exists(raw_path):
+                        break
+                except subprocess.TimeoutExpired:
+                    last_timed_out = True
+                    proc = None
+                if attempt + 1 < max_attempts:
+                    time.sleep(0.4)
+
+            if last_timed_out and (proc is None or proc.returncode != 0 or not os.path.exists(raw_path)):
+                cached_res = _try_cached_live_fallback(4.0)
+                if cached_res is not None:
+                    return cached_res
+                return make_result(req_id, ok=False, error="GRIM_TIMEOUT: Timed out capturing Wayland wlroots screen after 2 attempts.")
+            if proc is None or proc.returncode != 0 or not os.path.exists(raw_path):
+                cached_res = _try_cached_live_fallback(4.0)
+                if cached_res is not None:
+                    return cached_res
+                err_text = (proc.stderr or proc.stdout or "").strip() if proc is not None else ""
+                return make_result(req_id, ok=False, error=classify_wayland_grim_error(err_text))
         else:
             scrot_bin = shutil.which("scrot", path=search_path)
             import_bin = shutil.which("import", path=search_path)
@@ -4792,8 +5298,13 @@ def handle_screen_capture(req_id: str, args: dict, ctx=None, streamer=None) -> d
                 )
             return make_result(req_id, ok=False, error=f"DISPLAY_DISCONNECTED: Screen capture failed: {err_text}")
 
+        if backend == "wayland_wlroots":
+            raw_path, logical_w, logical_h = normalize_wayland_image_if_needed(raw_path, rot_path if 'rot_path' in locals() else raw_path, env, convert_bin, ctx)
+
         final_path = raw_path
-        img_w, img_h = logical_w, logical_h
+        with open(final_path, "rb") as fh_hdr:
+            cap_dims = parse_image_dimensions(fh_hdr.read(65536))
+        img_w, img_h = cap_dims if cap_dims else (logical_w, logical_h)
         if convert_bin:
             target_w = min(max_width, logical_w)
             target_h = max(1, round(logical_h * target_w / max(1, logical_w)))
@@ -4813,6 +5324,7 @@ def handle_screen_capture(req_id: str, args: dict, ctx=None, streamer=None) -> d
                 with open(fallback_jpg, "rb") as fh:
                     data = fh.read()
                 mime = "image/jpeg"
+                img_w, img_h = parse_image_dimensions(data) or (img_w, img_h)
 
         if len(data) > MAX_IMAGE_RAW_BYTES:
             return make_result(req_id, ok=False, error="Screenshot exceeded 1 MiB transport frame budget.")
@@ -4826,9 +5338,10 @@ def handle_screen_capture(req_id: str, args: dict, ctx=None, streamer=None) -> d
                 "display_id": 1,
                 "logical_width": logical_w,
                 "logical_height": logical_h,
-                "scale_factor": 1.0,
+                "scale_factor": round(img_w / max(1.0, float(logical_w)), 4),
                 "image_width": img_w,
                 "image_height": img_h,
+                "rotation_degrees": rot_deg,
                 "display_backend": backend,
                 "redacted_window_count": 0,
             },
@@ -5328,6 +5841,47 @@ def handle_gui_action(req_id: str, method: str, args: dict, ctx=None) -> dict:
 
     if backend == "wayland_wlroots":
         wtype = shutil.which("wtype", path=search_path)
+        ydotool = shutil.which("ydotool", path=search_path)
+        rot_deg = int(ctx.get("rotation_degrees") or 0)
+        phys_w = int(ctx.get("physical_width") or logical_w or 1920)
+        phys_h = int(ctx.get("physical_height") or logical_h or 1080)
+
+        def _wtype_key_token(raw_key: str) -> str:
+            low = str(raw_key or "").strip().lower()
+            mapping = {
+                "esc": "Escape", "escape": "Escape",
+                "return": "Return", "enter": "Return",
+                "tab": "Tab", "space": "space",
+                "backspace": "BackSpace", "delete": "Delete",
+                "up": "Up", "down": "Down", "left": "Left", "right": "Right",
+                "home": "Home", "end": "End", "pageup": "Prior", "pagedown": "Next",
+            }
+            if low in mapping:
+                return mapping[low]
+            return str(raw_key or "").strip()
+
+        def _build_wtype_hotkey_cmd(wtype_path: str, keys: list) -> list:
+            mods = []
+            normal_keys = []
+            mod_map = {"ctrl": "ctrl", "control": "ctrl", "alt": "alt", "option": "alt", "shift": "shift", "cmd": "logo", "super": "logo", "win": "logo", "meta": "logo"}
+            for k in (keys or []):
+                low = str(k or "").strip().lower()
+                if low in mod_map:
+                    mods.append(mod_map[low])
+                elif low:
+                    normal_keys.append(_wtype_key_token(str(k)))
+            cmd = [wtype_path]
+            for m in mods:
+                cmd.extend(["-M", m])
+            if normal_keys:
+                for nk in normal_keys:
+                    cmd.extend(["-k", nk])
+            elif mods:
+                cmd.extend(["-k", mods[-1]])
+            for m in reversed(mods):
+                cmd.extend(["-m", m])
+            return cmd
+
         if method == "gui.type" and wtype:
             text = args.get("text")
             if not isinstance(text, str):
@@ -5338,7 +5892,78 @@ def handle_gui_action(req_id: str, method: str, args: dict, ctx=None) -> dict:
             if bool(args.get("press_enter", False)):
                 subprocess.run([wtype, "-k", "Return"], env=env, capture_output=True, timeout=3)
             return make_result(req_id, ok=True, text=f"Typed {len(text)} char(s) via wtype.")
-        return make_result(req_id, ok=False, error="Wayland wlroots pointer/hotkey injection requires Virtual Desktop mode or ydotool daemon.")
+
+        if method == "gui.hotkey" and wtype:
+            keys = args.get("keys") or []
+            if not isinstance(keys, list) or not keys:
+                return make_result(req_id, ok=False, error="gui.hotkey requires non-empty keys array.")
+            cmd = _build_wtype_hotkey_cmd(wtype, keys)
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=6)
+            if proc.returncode != 0:
+                return make_result(req_id, ok=False, error=proc.stderr.strip() or "wtype hotkey failed.")
+            return make_result(req_id, ok=True, text=f"Sent hotkey {'+'.join(str(k) for k in keys)} via wtype.")
+
+        if method in ("gui.key_down", "gui.key_up") and wtype:
+            raw_key = str(args.get("key") or "")
+            if not raw_key:
+                return make_result(req_id, ok=False, error=f"{method} requires key.")
+            tok = _wtype_key_token(raw_key)
+            flag = "-P" if method == "gui.key_down" else "-p"
+            proc = subprocess.run([wtype, flag, tok], env=env, capture_output=True, text=True, timeout=4)
+            if proc.returncode != 0:
+                return make_result(req_id, ok=False, error=proc.stderr.strip() or f"wtype {method} failed.")
+            return make_result(req_id, ok=True, text=f"{method} {tok} via wtype.")
+
+        # Pointer injection on wlroots: prefer /dev/uinput, then ydotoold daemon
+        use_uinput = has_uinput_access()
+        ydotoold_up = (ydotool is not None and is_ydotoold_running(env))
+        if use_uinput or ydotoold_up:
+            if method == "gui.click":
+                x, y = args.get("x"), args.get("y")
+                if x is None or y is None:
+                    return make_result(req_id, ok=False, error="gui.click requires numeric x and y.")
+                button = str(args.get("button") or "left").lower()
+                ix, iy = int(round(float(x))), int(round(float(y)))
+                px, py = remap_pointer_for_rotation(ix, iy, logical_w, logical_h, rot_deg)
+                ok = FAST_UINPUT.click(px, py, button, phys_w, phys_h) if use_uinput else False
+                if not ok and ydotoold_up:
+                    btn_code = "0xC1" if button == "right" else ("0xC2" if button == "middle" else "0xC0")
+                    subprocess.run([ydotool, "mousemove", "--absolute", "-x", str(px), "-y", str(py)], env=env, capture_output=True, timeout=3)
+                    r = subprocess.run([ydotool, "click", btn_code], env=env, capture_output=True, timeout=3)
+                    ok = (r.returncode == 0)
+                if ok:
+                    return make_result(req_id, ok=True, text=f"Clicked ({ix}, {iy}) [{button}] via Wayland {'uinput' if use_uinput else 'ydotool'}.", metadata={"logical_width": logical_w, "logical_height": logical_h})
+            elif method == "gui.move":
+                x, y = args.get("x"), args.get("y")
+                if x is None or y is None:
+                    return make_result(req_id, ok=False, error="gui.move requires numeric x and y.")
+                ix, iy = int(round(float(x))), int(round(float(y)))
+                px, py = remap_pointer_for_rotation(ix, iy, logical_w, logical_h, rot_deg)
+                if use_uinput and FAST_UINPUT.move(px, py, phys_w, phys_h):
+                    return make_result(req_id, ok=True, text=f"Moved pointer to ({ix}, {iy}).", metadata={"logical_width": logical_w, "logical_height": logical_h})
+                if ydotoold_up:
+                    r = subprocess.run([ydotool, "mousemove", "--absolute", "-x", str(px), "-y", str(py)], env=env, capture_output=True, timeout=3)
+                    if r.returncode == 0:
+                        return make_result(req_id, ok=True, text=f"Moved pointer to ({ix}, {iy}) via ydotool.", metadata={"logical_width": logical_w, "logical_height": logical_h})
+            elif method == "gui.drag" and use_uinput:
+                sx, sy, ex, ey = args.get("start_x"), args.get("start_y"), args.get("end_x"), args.get("end_y")
+                if None not in (sx, sy, ex, ey):
+                    button = str(args.get("button") or "left").lower()
+                    px1, py1 = remap_pointer_for_rotation(int(round(float(sx))), int(round(float(sy))), logical_w, logical_h, rot_deg)
+                    px2, py2 = remap_pointer_for_rotation(int(round(float(ex))), int(round(float(ey))), logical_w, logical_h, rot_deg)
+                    if FAST_UINPUT.drag(px1, py1, px2, py2, button, phys_w, phys_h):
+                        return make_result(req_id, ok=True, text=f"Dragged ({int(sx)}, {int(sy)}) -> ({int(ex)}, {int(ey)}).", metadata={"logical_width": logical_w, "logical_height": logical_h})
+            elif method == "gui.scroll" and use_uinput:
+                x, y = args.get("x"), args.get("y")
+                if x is not None and y is not None:
+                    dx, dy = int(args.get("delta_x") or 0), int(args.get("delta_y") or 0)
+                    px, py = remap_pointer_for_rotation(int(round(float(x))), int(round(float(y))), logical_w, logical_h, rot_deg)
+                    if FAST_UINPUT.scroll(px, py, dx, dy, phys_w, phys_h):
+                        return make_result(req_id, ok=True, text=f"Scrolled at ({int(x)}, {int(y)}).", metadata={"logical_width": logical_w, "logical_height": logical_h})
+
+        if method in ("gui.hotkey", "gui.type", "gui.key_down", "gui.key_up") and not wtype:
+            return make_result(req_id, ok=False, error="Wayland wlroots keyboard injection requires wtype (or switch to Virtual Desktop mode).")
+        return make_result(req_id, ok=False, error="Wayland wlroots pointer injection requires ydotoold daemon (click 'Install & Start ydotool') or Virtual Desktop mode.")
 
     # Fast in-process X11 XTest path (<5ms) before falling back to xdotool subprocess
     if method == "gui.click":
@@ -6121,7 +6746,22 @@ def run_self_test() -> int:
             ])
             assert len(cleaned_apps) == 1 and cleaned_apps[0]["pid"] == 200 and cleaned_apps[0]["name"] == "firefox"
 
-            print("PASS: shermanst-guest-agent.py self-test succeeded (19 checks).")
+            # 20. LIN-01 Wayland transform parsing, pointer rotation remap & PNG header parser
+            assert parse_wayland_transform("90") == (90, False)
+            assert parse_wayland_transform("flipped-270") == (270, True)
+            assert remap_pointer_for_rotation(100, 200, 1080, 1920, 90) == (200, 979)
+            assert remap_pointer_for_rotation(100, 200, 1080, 1920, 270) == (1719, 100)
+            png_header = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 1080, 1920) + b"\x08\x02\x00\x00\x00"
+            assert parse_image_dimensions(png_header) == (1080, 1920)
+
+            # 21. Wayland wlroots readiness precheck & grim error classification
+            ok_miss, err_miss = probe_wayland_wlroots_readiness({"XDG_RUNTIME_DIR": tmp, "WAYLAND_DISPLAY": "wayland-missing-99"})
+            assert not ok_miss and "WAYLAND_SOCKET_UNAVAILABLE" in (err_miss or "")
+            assert classify_wayland_grim_error("unknown output DSI-1").startswith("WAYLAND_OUTPUT_UNAVAILABLE:")
+            assert classify_wayland_grim_error("failed to connect to compositor").startswith("WAYLAND_SOCKET_UNAVAILABLE:")
+            assert classify_wayland_grim_error("unexpected exit 1").startswith("GRIM_CAPTURE_FAILED:")
+
+            print("PASS: shermanst-guest-agent.py self-test succeeded (21 checks).")
             return 0
         finally:
             try:

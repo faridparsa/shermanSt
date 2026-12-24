@@ -154,13 +154,13 @@ struct VMCreateCatalogSheetView: View {
                 footerBar
             }
         }
-        .frame(width: 680, height: 560)
+        .frame(minWidth: 600, idealWidth: 680, maxWidth: .infinity, minHeight: 500, idealHeight: 560, maxHeight: .infinity)
         .background(ObsidianPalette.canvas)
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(ObsidianPalette.cyan.opacity(0.28), lineWidth: 1)
         )
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
         .onAppear {
             model.applyRecommendedHardwareAndName()
         }
@@ -208,7 +208,7 @@ struct VMCreateCatalogSheetView: View {
             Text(title)
                 .font(.system(size: 10, weight: active ? .bold : .medium))
         }
-        .foregroundStyle(active || done ? Color.white.opacity(0.95) : Color.secondary)
+        .foregroundStyle(active || done ? ObsidianPalette.primaryText : Color.secondary)
         .padding(.horizontal, 7)
         .padding(.vertical, 4)
         .background(color.opacity(active ? 0.14 : 0.05), in: Capsule())
@@ -278,7 +278,7 @@ struct VMCreateCatalogSheetView: View {
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(isSelected ? tint.opacity(0.65) : Color.white.opacity(0.12), lineWidth: 1)
+                                .strokeBorder(isSelected ? tint.opacity(0.65) : ObsidianPalette.hairlineStrong, lineWidth: 1)
                         )
                         .contentShape(Rectangle())
                     }
@@ -329,7 +329,7 @@ struct VMCreateCatalogSheetView: View {
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .strokeBorder(isSelected ? ObsidianPalette.cyan.opacity(0.55) : Color.white.opacity(0.10), lineWidth: 1)
+                                .strokeBorder(isSelected ? ObsidianPalette.cyan.opacity(0.55) : ObsidianPalette.hairline, lineWidth: 1)
                         )
                         .contentShape(Rectangle())
                     }
@@ -397,7 +397,7 @@ struct VMCreateCatalogSheetView: View {
                                 )
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                        .strokeBorder(selected ? ObsidianPalette.cyan.opacity(0.55) : Color.white.opacity(0.10), lineWidth: 1)
+                                        .strokeBorder(selected ? ObsidianPalette.cyan.opacity(0.55) : ObsidianPalette.hairline, lineWidth: 1)
                                 )
                                 .contentShape(Rectangle())
                             }
@@ -463,7 +463,7 @@ struct VMCreateCatalogSheetView: View {
             }
             .padding(12)
             .background(ObsidianPalette.canvas.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(ObsidianPalette.hairline, lineWidth: 1))
 
             HStack(spacing: 10) {
                 Image(systemName: agentVMManager.storageInfo.isExternalVolume ? "externaldrive.fill" : "internaldrive.fill")
@@ -661,7 +661,7 @@ struct VMCreateCatalogSheetView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(tint.opacity(0.28), lineWidth: 1))
     }
 

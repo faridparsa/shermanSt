@@ -135,14 +135,14 @@ struct ActivityView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(Color.white.opacity(0.02))
+            .background(ObsidianPalette.subtleFill)
 
             if liveTerminal.hasContent {
-                Divider().overlay(Color.white.opacity(0.08))
+                Divider().overlay(ObsidianPalette.hairline)
                 liveTerminalDrawer
             }
 
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(ObsidianPalette.hairline)
 
             if filteredEntries.isEmpty {
                 VStack(spacing: 8) {
@@ -239,8 +239,8 @@ struct ActivityView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .contentShape(Rectangle())
-                .background(isSelected ? tint.opacity(0.15) : Color.white.opacity(0.03), in: Capsule())
-                .overlay(Capsule().strokeBorder(isSelected ? tint.opacity(0.42) : Color.white.opacity(0.08), lineWidth: 1))
+                .background(isSelected ? tint.opacity(0.15) : ObsidianPalette.subtleFill, in: Capsule())
+                .overlay(Capsule().strokeBorder(isSelected ? tint.opacity(0.42) : ObsidianPalette.hairline, lineWidth: 1))
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
@@ -319,11 +319,11 @@ struct ActivityView: View {
             }
             .frame(maxHeight: 140)
             .background(ObsidianPalette.terminalBg, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ObsidianPalette.hairline, lineWidth: 1))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(Color.white.opacity(0.02))
+        .background(ObsidianPalette.subtleFill)
     }
 
     private func color(for outcome: ActivityOutcome) -> Color {

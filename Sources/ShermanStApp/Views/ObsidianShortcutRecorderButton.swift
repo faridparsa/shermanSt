@@ -129,18 +129,25 @@ struct ObsidianShortcutRecorderButton: View {
 
                 shortcutRecorderTriggerButton
 
-                if currentSymbol != defaultSymbol {
+                if onClear != nil {
+                    ObsidianActionButton(title: "Reset", symbol: "arrow.counterclockwise", tint: .secondary, compact: true) {
+                        performReset()
+                    }
+                    .disabled(currentSymbol == defaultSymbol)
+                    .opacity(currentSymbol == defaultSymbol ? 0.45 : 1.0)
+                    .help("Reset shortcut to default (\(defaultSymbol))")
+
+                    ObsidianActionButton(title: "Clear", tint: .secondary, compact: true) {
+                        performClear()
+                    }
+                    .disabled(currentSymbol == "Off" || currentSymbol == "Unbound")
+                    .opacity((currentSymbol == "Off" || currentSymbol == "Unbound") ? 0.45 : 1.0)
+                    .help("Disable global shortcut")
+                } else if currentSymbol != defaultSymbol {
                     ObsidianActionButton(title: "Reset", symbol: "arrow.counterclockwise", tint: .secondary, compact: true) {
                         performReset()
                     }
                     .help("Reset shortcut to default (\(defaultSymbol))")
-                }
-
-                if onClear != nil, currentSymbol != "Off" {
-                    ObsidianActionButton(title: "Clear", tint: .secondary, compact: true) {
-                        performClear()
-                    }
-                    .help("Disable global shortcut")
                 }
             }
 

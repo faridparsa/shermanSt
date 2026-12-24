@@ -48,7 +48,7 @@ func runGUIPrimitivesAndGeometryChecks() -> Int {
     if let capDef = defs.first(where: { ($0["name"] as? String) == "screen.capture" }),
        let schema = capDef["inputSchema"] as? [String: Any],
        let props = schema["properties"] as? [String: Any] {
-        check(props["region"] != nil && props["zoom"] != nil && props["grid_overlay"] != nil, "screen.capture schema exposes region, zoom, and grid_overlay")
+        check(props["region"] != nil && props["zoom"] != nil && props["grid_overlay"] != nil && props["resolution"] != nil, "screen.capture schema exposes region, zoom, grid_overlay, and resolution")
     } else {
         check(false, "screen.capture schema exists cleanly")
     }

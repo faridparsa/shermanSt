@@ -183,7 +183,15 @@ struct ObsidianDesktopView: View {
                             DesktopPointerAndFocusMonitorBridge(
                                 desktopStore: desktopStore,
                                 backdropStore: backdropStore,
-                                menuController: menuController
+                                menuController: menuController,
+                                sshConnectionManager: sshConnectionManager,
+                                agentVMManager: {
+                                    #if arch(arm64)
+                                    return agentVMManager
+                                    #else
+                                    return nil
+                                    #endif
+                                }()
                             )
                         )
                         .onAppear {
@@ -251,12 +259,133 @@ struct ObsidianDesktopView: View {
                 }
             }
         }
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
         .onChange(of: desktopStore.requestedSettingsSection) { _, newSection in
             embeddedSettingsState.selectedSection = newSection
         }
-        .sheet(isPresented: $desktopStore.isAboutPresented) {
-            aboutShermanStSheet
+        .onAppear {
+            AssistantSessionModel.shared.configureProjectNamesProvider {
+                projectWorkspaceManager.projects.map(\.name)
+            }
+            AssistantSessionModel.shared.syncActiveProjectContext(
+                projectName: projectWorkspaceManager.activeProject.name,
+                runName: projectWorkspaceManager.activeRun?.title
+            )
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AssistantSessionModel.navigateNotification)) { note in
+            guard let raw = note.userInfo?["targetRaw"] as? String,
+                  let target = AssistantNavigationTarget(rawValue: raw) else {
+                return
+            }
+            if target == .hud {
+                miniHUDController.toggleFromHotkey()
+            } else {
+                desktopStore.navigate(to: target)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AssistantSessionModel.executeActionsNotification)) { note in
+            guard let steps = note.userInfo?["steps"] as? [AssistantParsedActionStep] else {
+                return
+            }
+            for step in steps {
+                switch step.command {
+                case .setScope(let connRaw, let targetRaw), .connect(let connRaw, let targetRaw):
+                    if let conn = ConnectionID.parse(connRaw), let tgt = TargetID.parse(targetRaw) {
+                        ProfileScopeUIState.shared.focus(scopeID: ProfileScopeID(connectionID: conn, targetID: tgt))
+                    }
+                case .reconnect:
+                    if let ssh = sshConnectionManager, let profile = ssh.selectedProfile {
+                        Task { await ssh.connect(profile: profile, focusInUI: false) }
+                    }
+                case .disconnect:
+                    if let ssh = sshConnectionManager {
+                        Task { await ssh.disconnect(targetID: ssh.selectedProfile?.id) }
+                    }
+                case .setTargetMode(let mode):
+                    if let execMode = ExecutionTargetMode(rawValue: mode.executionTargetModeRaw) {
+                        SupervisedGUIPolicyStore.shared.executionTargetMode = execMode
+                    }
+                case .createProject(let name):
+                    if let created = projectWorkspaceManager.createProject(name: name) {
+                        projectWorkspaceManager.selectProject(id: created.id)
+                    }
+                case .useProject(let name):
+                    let needle = name.lowercased()
+                    if let match = projectWorkspaceManager.projects.first(where: {
+                        $0.name.lowercased() == needle || $0.slug.lowercased() == needle
+                    }) {
+                        projectWorkspaceManager.selectProject(id: match.id)
+                    } else if let match = projectWorkspaceManager.projects.first(where: {
+                        $0.name.lowercased().contains(needle)
+                    }) {
+                        projectWorkspaceManager.selectProject(id: match.id)
+                    }
+                case .startRun(let optionalName):
+                    _ = projectWorkspaceManager.startNewRun(title: optionalName)
+                case .exportRun:
+                    desktopStore.navigate(to: .projects)
+                case .setLayout(let presetKey):
+                    let map: [String: ObsidianDesktopLayoutPreset] = [
+                        "sherman-default": .shermanDefault,
+                        "gui-supervision": .guiSupervision,
+                        "assistant-focus": .assistantFocus,
+                        "remote-ops": .remoteOps,
+                        "all-in-one": .allInOneCommand,
+                        "coding": .coding,
+                        "security-audit": .securityAudit,
+                        "run-review": .runReview
+                    ]
+                    if let preset = map[presetKey] {
+                        desktopStore.applyPreset(preset)
+                    }
+                case .setWorkspaceMode(let modeKey):
+                    layoutStore.canvasMode = (modeKey == "split") ? .classicSplit : .obsidianDesktop
+                case .setOpacity(let percent):
+                    if let pct = percent {
+                        if let focusedID = desktopStore.focusedWindowID {
+                            desktopStore.setWindowOpacity(Double(pct) / 100.0, for: focusedID)
+                        }
+                    } else {
+                        desktopStore.resetAllWindowOpacities()
+                    }
+                case .resetTarget(let target):
+                    if target == "opacity" {
+                        desktopStore.resetAllWindowOpacities()
+                    } else if target == "layout" {
+                        desktopStore.resetDefaultLayout()
+                    }
+                case .emergencyStop:
+                    hudController.triggerEmergencyKillSwitch()
+                case .configureShell, .configureGUI, .setAtmosphere, .setAppearanceMode, .clearContext, .showStatus, .showHelp:
+                    break
+                }
+            }
+            AssistantSessionModel.shared.syncActiveProjectContext(
+                projectName: projectWorkspaceManager.activeProject.name,
+                runName: projectWorkspaceManager.activeRun?.title
+            )
+        }
+        .onChange(of: desktopStore.isAboutPresented) { _, presented in
+            if presented {
+                ObsidianFloatingWindowRegistry.shared.present(
+                    id: "about-shermanst",
+                    title: "About Sherman St",
+                    subtitle: "OBSIDIAN OS",
+                    symbolName: "shield.lefthalf.filled",
+                    accentColor: ObsidianPalette.cyan,
+                    defaultSize: CGSize(width: 540, height: 460),
+                    minSize: CGSize(width: 460, height: 380),
+                    onDidClose: {
+                        if desktopStore.isAboutPresented {
+                            desktopStore.isAboutPresented = false
+                        }
+                    }
+                ) { closeFn in
+                    aboutShermanStContent(onClose: closeFn)
+                }
+            } else {
+                ObsidianFloatingWindowRegistry.shared.close(id: "about-shermanst")
+            }
         }
     }
 
@@ -314,6 +443,7 @@ struct ObsidianDesktopView: View {
                     liveTerminal: liveTerminalModel,
                     themeStore: themeStore,
                     isCompact: false,
+                    isFloating: floatingController.isTerminalFloating,
                     onSaveTranscriptSnapshot: {
                         _ = projectWorkspaceManager.saveTerminalTranscript(
                             command: liveTerminalModel.commandSummary.isEmpty ? "manual-snapshot" : liveTerminalModel.commandSummary,
@@ -508,6 +638,15 @@ struct ObsidianDesktopView: View {
                 }
             )
 
+        case .assistant:
+            AssistantChatView(
+                session: AssistantSessionModel.shared,
+                coordinator: SettingsBundleCoordinator.shared,
+                themeStore: themeStore,
+                preferencesStore: AssistantPreferencesStore.shared,
+                mode: .fullWindow
+            )
+
         case .settings:
             #if arch(arm64)
             SettingsAppContentView(
@@ -672,59 +811,61 @@ struct ObsidianDesktopView: View {
         }
     }
 
-    private var aboutShermanStSheet: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                TintedIconBadge(systemName: "shield.lefthalf.filled", color: ObsidianPalette.cyan, size: 46)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Sherman St · Obsidian OS")
-                        .font(.title3.weight(.bold))
-                    Text("Native macOS 14.0+ arm64 Security-First AI Control Plane")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+    private func aboutShermanStContent(onClose: @escaping () -> Void) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 12) {
+                    TintedIconBadge(systemName: "shield.lefthalf.filled", color: ObsidianPalette.cyan, size: 46)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Sherman St · Obsidian OS")
+                            .font(.title3.weight(.bold))
+                        Text("Native macOS 14.0+ arm64 Security-First AI Control Plane")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Divider().overlay(ObsidianPalette.cyan.opacity(0.22))
+
+                VStack(alignment: .leading, spacing: 9) {
+                    aboutFeatureRow(
+                        symbol: "point.3.connected.trianglepath.dotted",
+                        tint: ObsidianPalette.cyan,
+                        title: "Tri-Transport MCP & AI Connections Hub",
+                        detail: "Local Unix Stdio (`--local-mode`), loopback HTTP/SSE with DNS-rebinding protection & Bearer auth, and OpenAI Secure MCP Tunnel."
+                    )
+                    aboutFeatureRow(
+                        symbol: "book.pages.fill",
+                        tint: ObsidianPalette.emerald,
+                        title: "Minimal 4-Step Onboarding & Searchable Docs Hub",
+                        detail: "Single-source Markdown user guides bundled inside Sherman St with ranked search and contextual `?` deep links."
+                    )
+                    aboutFeatureRow(
+                        symbol: "display.2",
+                        tint: ObsidianPalette.teal,
+                        title: "Three-Tier Execution Spectrum",
+                        detail: "Local Mac, Host Virtual Extended Display (`CGVirtualDisplay` + sub-6ms snap-back), and Multi-VM Apple Silicon `Virtualization.framework` Studio (macOS + ARM64 Linux with native QCOW2 conversion over `AF_VSOCK`)."
+                    )
+                    aboutFeatureRow(
+                        symbol: "checkmark.shield.fill",
+                        tint: ObsidianPalette.amber,
+                        title: "Hardened Containment & Audit Lifecycle",
+                        detail: "Descriptor-pinned `O_NOFOLLOW` roots, linearizable `CanonicalCommitAuthority`, Anti-Self-Approval, Managed Projects & Runs lifecycle, and interactive Atmosphere desktop."
+                    )
+                }
+
+                HStack {
+                    Spacer()
+                    ObsidianActionButton(title: "Done", tint: ObsidianPalette.cyan, filled: true) {
+                        desktopStore.isAboutPresented = false
+                        onClose()
+                    }
                 }
             }
-
-            Divider().overlay(ObsidianPalette.cyan.opacity(0.22))
-
-            VStack(alignment: .leading, spacing: 9) {
-                aboutFeatureRow(
-                    symbol: "point.3.connected.trianglepath.dotted",
-                    tint: ObsidianPalette.cyan,
-                    title: "Tri-Transport MCP & AI Connections Hub",
-                    detail: "Local Unix Stdio (`--local-mode`), loopback HTTP/SSE with DNS-rebinding protection & Bearer auth, and OpenAI Secure MCP Tunnel."
-                )
-                aboutFeatureRow(
-                    symbol: "book.pages.fill",
-                    tint: ObsidianPalette.emerald,
-                    title: "Minimal 4-Step Onboarding & Searchable Docs Hub",
-                    detail: "Single-source Markdown user guides bundled inside Sherman St with ranked search and contextual `?` deep links."
-                )
-                aboutFeatureRow(
-                    symbol: "display.2",
-                    tint: ObsidianPalette.teal,
-                    title: "Three-Tier Execution Spectrum",
-                    detail: "Local Mac, Host Virtual Extended Display (`CGVirtualDisplay` + sub-6ms snap-back), and Multi-VM Apple Silicon `Virtualization.framework` Studio (macOS + ARM64 Linux with native QCOW2 conversion over `AF_VSOCK`)."
-                )
-                aboutFeatureRow(
-                    symbol: "checkmark.shield.fill",
-                    tint: ObsidianPalette.amber,
-                    title: "Hardened Containment & Audit Lifecycle",
-                    detail: "Descriptor-pinned `O_NOFOLLOW` roots, linearizable `CanonicalCommitAuthority`, Anti-Self-Approval, Managed Projects & Runs lifecycle, and interactive Atmosphere desktop."
-                )
-            }
-
-            HStack {
-                Spacer()
-                ObsidianActionButton(title: "Done", tint: ObsidianPalette.cyan, filled: true) {
-                    desktopStore.isAboutPresented = false
-                }
-            }
+            .padding(24)
         }
-        .padding(24)
-        .frame(width: 520)
         .background(ObsidianPalette.canvas)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
     }
 
     private func aboutFeatureRow(symbol: String, tint: Color, title: String, detail: String) -> some View {
@@ -827,7 +968,7 @@ private struct DesktopTaskCompletionBanner: View {
     }
 }
 
-private struct DesktopSupervisedTerminalStrip: View {
+struct DesktopSupervisedTerminalStrip: View {
     @ObservedObject var hudController: SupervisionHUDController
 
     var body: some View {
@@ -863,7 +1004,7 @@ private struct DesktopSupervisedTerminalStrip: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 5)
-        .background(Color.white.opacity(0.025))
+        .background(ObsidianPalette.subtleFill)
     }
 }
 
@@ -873,9 +1014,21 @@ private struct DesktopPointerAndFocusMonitorBridge: NSViewRepresentable {
     let desktopStore: ObsidianDesktopStore
     let backdropStore: BackdropStudioStore
     let menuController: ObsidianMenuOverlayController
+    let sshConnectionManager: SSHGuestConnectionManager?
+    #if arch(arm64)
+    let agentVMManager: AgentVMManager?
+    #else
+    let agentVMManager: AnyObject?
+    #endif
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(desktopStore: desktopStore, backdropStore: backdropStore, menuController: menuController)
+        Coordinator(
+            desktopStore: desktopStore,
+            backdropStore: backdropStore,
+            menuController: menuController,
+            sshConnectionManager: sshConnectionManager,
+            agentVMManager: agentVMManager
+        )
     }
 
     func makeNSView(context: Context) -> DesktopEventProbeNSView {
@@ -885,6 +1038,8 @@ private struct DesktopPointerAndFocusMonitorBridge: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: DesktopEventProbeNSView, context: Context) {
+        context.coordinator.sshConnectionManager = sshConnectionManager
+        context.coordinator.agentVMManager = agentVMManager
         context.coordinator.attach(to: nsView)
     }
 
@@ -897,19 +1052,45 @@ private struct DesktopPointerAndFocusMonitorBridge: NSViewRepresentable {
         let desktopStore: ObsidianDesktopStore
         let backdropStore: BackdropStudioStore
         let menuController: ObsidianMenuOverlayController
+        weak var sshConnectionManager: SSHGuestConnectionManager?
+        #if arch(arm64)
+        weak var agentVMManager: AgentVMManager?
+        #else
+        weak var agentVMManager: AnyObject?
+        #endif
 
         private weak var hostView: DesktopEventProbeNSView?
         private var token: Any?
 
+        #if arch(arm64)
         init(
             desktopStore: ObsidianDesktopStore,
             backdropStore: BackdropStudioStore,
-            menuController: ObsidianMenuOverlayController
+            menuController: ObsidianMenuOverlayController,
+            sshConnectionManager: SSHGuestConnectionManager?,
+            agentVMManager: AgentVMManager?
         ) {
             self.desktopStore = desktopStore
             self.backdropStore = backdropStore
             self.menuController = menuController
+            self.sshConnectionManager = sshConnectionManager
+            self.agentVMManager = agentVMManager
         }
+        #else
+        init(
+            desktopStore: ObsidianDesktopStore,
+            backdropStore: BackdropStudioStore,
+            menuController: ObsidianMenuOverlayController,
+            sshConnectionManager: SSHGuestConnectionManager?,
+            agentVMManager: AnyObject?
+        ) {
+            self.desktopStore = desktopStore
+            self.backdropStore = backdropStore
+            self.menuController = menuController
+            self.sshConnectionManager = sshConnectionManager
+            self.agentVMManager = agentVMManager
+        }
+        #endif
 
         func attach(to view: DesktopEventProbeNSView) {
             self.hostView = view
@@ -971,13 +1152,22 @@ private struct DesktopPointerAndFocusMonitorBridge: NSViewRepresentable {
                             desktopStore.focusWindow(id: hit.id)
                         }
                     }
-                    // Dismiss stray blue system focus rectangles when clicking outside an active text editor.
+                    // Dismiss stray blue system focus rectangles when clicking outside text editors or direct VM/SSH surfaces.
                     let hitNSView = window.contentView?.hitTest(event.locationInWindow)
                     let isTextInput = (hitNSView is NSTextView) || (hitNSView is NSTextField)
-                    if !isTextInput {
+                    let isDirectControlHit = DirectControlFocusHelper.isDirectControlView(hitNSView)
+                    if !isDirectControlHit {
+                        sshConnectionManager?.isDirectControlKeyboardFocused = false
+                        #if arch(arm64)
+                        agentVMManager?.isDirectControlKeyboardFocused = false
+                        #endif
+                    }
+                    if !isTextInput && !isDirectControlHit {
                         DispatchQueue.main.async { [weak window] in
                             guard let window else { return }
-                            if !(window.firstResponder is NSTextView) && !(window.firstResponder is NSTextField) {
+                            if !(window.firstResponder is NSTextView)
+                                && !(window.firstResponder is NSTextField)
+                                && !DirectControlFocusHelper.isDirectControlResponder(window.firstResponder) {
                                 if window.firstResponder !== window {
                                     window.makeFirstResponder(nil)
                                 }
@@ -1007,6 +1197,18 @@ private struct DesktopPointerAndFocusMonitorBridge: NSViewRepresentable {
         }
 
         private func handleKeyDown(_ event: NSEvent, window: NSWindow) -> NSEvent? {
+            let vmFocused: Bool = {
+                #if arch(arm64)
+                return agentVMManager?.isDirectControlKeyboardFocused == true
+                #else
+                return false
+                #endif
+            }()
+            if sshConnectionManager?.isDirectControlKeyboardFocused == true
+                || vmFocused
+                || DirectControlFocusHelper.isDirectControlResponder(window.firstResponder) {
+                return event
+            }
             let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
             let isTypingInText = (window.firstResponder is NSTextView) || (window.firstResponder is NSTextField)
 

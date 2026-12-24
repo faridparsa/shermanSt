@@ -521,7 +521,7 @@ struct SpatialCanvasWorkspaceView: View {
                     )
                     .overlay(
                         Capsule()
-                            .strokeBorder(isOpen ? activeTint.opacity(0.42) : Color.white.opacity(0.06), lineWidth: 1)
+                            .strokeBorder(isOpen ? activeTint.opacity(0.42) : ObsidianPalette.hairline, lineWidth: 1)
                     )
                 }
                 .buttonStyle(.plain)
@@ -736,6 +736,7 @@ struct SpatialCanvasWorkspaceView: View {
             liveTerminal: liveTerminalModel,
             themeStore: themeStore,
             isCompact: false,
+            isFloating: floatingController.isTerminalFloating,
             onSaveTranscriptSnapshot: {
                 _ = projectWorkspaceManager.saveTerminalTranscript(
                     command: liveTerminalModel.commandSummary.isEmpty ? "manual-snapshot" : liveTerminalModel.commandSummary,
@@ -849,10 +850,10 @@ struct LiveExecutionMatrixContentView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(Color.white.opacity(0.025))
+                .background(ObsidianPalette.subtleFill)
 
                 Divider()
-                    .overlay(Color.white.opacity(0.06))
+                    .overlay(ObsidianPalette.hairline)
             }
 
             if displayedSteps.isEmpty {
@@ -958,7 +959,7 @@ struct LiveExecutionMatrixContentView: View {
 
             if isExpanded {
                 Divider()
-                    .overlay(Color.white.opacity(0.06))
+                    .overlay(ObsidianPalette.hairline)
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 6) {
@@ -1050,14 +1051,14 @@ struct LiveExecutionMatrixContentView: View {
         }
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isSelectedFrame ? ObsidianPalette.cyan.opacity(0.14) : Color.white.opacity(0.03))
+                .fill(isSelectedFrame ? ObsidianPalette.cyan.opacity(0.14) : ObsidianPalette.subtleFill)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(
                     isSelectedFrame
                         ? ObsidianPalette.cyan.opacity(0.55)
-                        : (isError ? ObsidianPalette.crimson.opacity(0.35) : (isExpanded ? ObsidianPalette.cyan.opacity(0.35) : Color.white.opacity(0.06))),
+                        : (isError ? ObsidianPalette.crimson.opacity(0.35) : (isExpanded ? ObsidianPalette.cyan.opacity(0.35) : ObsidianPalette.hoverFill)),
                     lineWidth: 1
                 )
         )
@@ -1149,6 +1150,7 @@ struct LiveScreenFeedContentView: View {
     @ObservedObject var floatingController: FloatingViewportWindowController
     @ObservedObject var projectWorkspaceManager: ProjectWorkspaceManager
     @ObservedObject var telemetryModel: ExecutionTelemetryModel
+    @ObservedObject private var backgroundAppSession = BackgroundAppSessionManager.shared
     var showReplayDeck: Bool = true
     let onToggleTakeover: () -> Void
     let onOpenSettingsSection: (SettingsSection) -> Void
@@ -1161,9 +1163,14 @@ struct LiveScreenFeedContentView: View {
                 Circle()
                     .fill(selectedMode.modeAccentColor)
                     .frame(width: 7, height: 7)
-                Text(selectedMode.displayName)
+                Text(
+                    selectedMode == .hostMac
+                        ? (backgroundAppSession.boundApp.map { "Local App · \($0.displayName)" } ?? "My Mac Shared Desktop")
+                        : selectedMode.displayName
+                )
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundStyle(selectedMode.modeAccentColor)
+                    .lineLimit(1)
 
                 if selectedMode == .virtualDisplay && virtualDisplayManager.isReady {
                     Text(String(format: "%.0f FPS", virtualDisplayManager.liveFPS))
@@ -1171,13 +1178,38 @@ struct LiveScreenFeedContentView: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(ObsidianPalette.teal.opacity(0.18), in: Capsule())
+                } else if selectedMode == .hostMac, let bound = backgroundAppSession.boundApp {
+                    Text("\(Int(bound.windowFrame.width))×\(Int(bound.windowFrame.height))")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 } else if !screenPreviewModel.latestResolutionText.isEmpty {
                     Text(screenPreviewModel.latestResolutionText)
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
 
                 Spacer()
+
+                if selectedMode == .hostMac || selectedMode == .virtualDisplay {
+                    BackgroundAppControlsInlineView(
+                        backgroundAppSession: backgroundAppSession,
+                        virtualDisplayManager: virtualDisplayManager,
+                        isVirtualMode: selectedMode == .virtualDisplay,
+                        tint: selectedMode.modeAccentColor
+                    )
+
+                    if selectedMode == .hostMac
+                        && backgroundAppSession.boundApp == nil
+                        && screenPreviewModel.latestImage != nil {
+                        Button("Clear Frame") {
+                            screenPreviewModel.clear()
+                        }
+                        .buttonStyle(.obsidian(tint: .secondary, compact: true))
+                        .help("Clear the last captured desktop frame")
+                    }
+                }
 
                 if selectedMode == .virtualDisplay {
                     if virtualDisplayManager.isReady || virtualDisplayManager.state == .starting {
@@ -1262,7 +1294,11 @@ struct LiveScreenFeedContentView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .background(Color.white.opacity(0.03))
+            .background(ObsidianPalette.subtleFill)
+
+            if selectedMode == .hostMac || selectedMode == .virtualDisplay {
+                IncompatibleAppNoticeBannerView(backgroundAppSession: backgroundAppSession)
+            }
 
             if let toast = screenPreviewModel.snapshotToastMessage {
                 HStack(spacing: 6) {
@@ -1348,7 +1384,7 @@ struct LiveScreenFeedContentView: View {
             .obsidianContextMenu(
                 controller: .shared,
                 title: "Live Screen Feed",
-                isEnabled: !isInteractiveRemoteDesktopActive
+                isEnabled: !isInteractiveDirectViewportActive
             ) {
                 liveScreenMenuItems()
             }
@@ -1363,12 +1399,25 @@ struct LiveScreenFeedContentView: View {
         }
     }
 
-    private var isInteractiveRemoteDesktopActive: Bool {
-        selectedMode == .remoteSSH
-            && sshConnectionManager?.isConnected == true
-            && sshConnectionManager?.capabilities.gui == true
-            && sshConnectionManager?.displayState == .active
-            && (!showReplayDeck || screenPreviewModel.displayedFlightFrame == nil)
+    private var isInteractiveDirectViewportActive: Bool {
+        guard !showReplayDeck || screenPreviewModel.displayedFlightFrame == nil else {
+            return false
+        }
+        switch selectedMode {
+        case .remoteSSH:
+            return sshConnectionManager?.isConnected == true
+                && sshConnectionManager?.capabilities.gui == true
+                && sshConnectionManager?.displayState == .active
+        case .agentVM:
+            #if arch(arm64)
+            return agentVMManager.virtualMachineForDisplay != nil
+                && (agentVMManager.vmState == .running || agentVMManager.vmState == .paused)
+            #else
+            return false
+            #endif
+        case .hostMac, .virtualDisplay:
+            return false
+        }
     }
 
     private func liveScreenMenuItems() -> [ObsidianContextMenuItem] {
@@ -1447,11 +1496,11 @@ struct LiveScreenFeedContentView: View {
         switch selectedMode {
         case .agentVM:
             #if arch(arm64)
-            if let vm = agentVMManager.virtualMachineForDisplay,
+            if agentVMManager.virtualMachineForDisplay != nil,
                agentVMManager.vmState == .running || agentVMManager.vmState == .paused {
-                AgentVMDisplayView(
-                    virtualMachine: vm,
-                    capturesSystemKeys: agentVMManager.captureSystemKeysInView || telemetryModel.isHumanTakeoverActive
+                AgentVMLiveViewportCard(
+                    agentVMManager: agentVMManager,
+                    isHumanTakeoverActive: telemetryModel.isHumanTakeoverActive
                 )
             } else {
                 compactVMSetupView
@@ -1485,6 +1534,10 @@ struct LiveScreenFeedContentView: View {
                                         )
                                     }
                             )
+                        BackgroundAgentCursorOverlayView(
+                            backgroundAppSession: backgroundAppSession,
+                            size: proxy.size
+                        )
                     }
                 } else {
                     VStack(spacing: 12) {
@@ -1576,24 +1629,14 @@ struct LiveScreenFeedContentView: View {
             }
 
         case .hostMac:
-            if let image = screenPreviewModel.latestImage {
-                Image(nsImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .padding(6)
-            } else {
-                VStack(spacing: 10) {
-                    TintedIconBadge(systemName: "camera.viewfinder", color: ObsidianPalette.amber, size: 42)
-                    Text("Local Mac Supervision Canvas")
-                        .font(.headline)
-                    Text("Approved `screen.capture` frames appear live here with click reticles and Flight Recorder history.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 360)
-                }
-                .padding()
-            }
+            SharedHostMacCanvasView(
+                backgroundAppSession: backgroundAppSession,
+                screenPreviewModel: screenPreviewModel,
+                cornerRadius: 10,
+                paddingAmount: 6,
+                strokeColor: ObsidianPalette.hairlineStrong,
+                accentColor: ObsidianPalette.amber
+            )
         }
     }
 
@@ -1623,7 +1666,7 @@ struct LiveScreenFeedContentView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8))
 
                 if agentVMManager.vmState == .downloadingRestoreImage || agentVMManager.vmState == .installingMacOS {
                     ProgressView(value: agentVMManager.progressFraction, total: 1.0)
@@ -1738,7 +1781,7 @@ struct LiveScreenFeedContentView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(Color.white.opacity(0.03))
+        .background(ObsidianPalette.subtleFill)
     }
 }
 
@@ -1827,7 +1870,7 @@ private final class QuickSettingsPanelModel: ObservableObject {
         let profile = scopeStore.profile(for: scopeState.selectedScopeID)
         self.selectedSessionDuration = SupervisedGUISessionDuration(rawValue: profile.guiSessionDuration) ?? .perCommand
         self.selectedKillSwitch = policyStore.killSwitchShortcut
-        self.effectiveKillSwitchSymbol = policyStore.effectiveKillSwitchShortcut.displaySymbol
+        self.effectiveKillSwitchSymbol = policyStore.effectiveKillSwitchDisplaySymbol
         self.selectedActionBudget = SupervisedGUIActionBudget(rawValue: profile.guiActionBudget) ?? .fifteen
         self.selectedTerminalDuration = SupervisedTerminalSessionDuration(rawValue: profile.terminalSessionDuration) ?? .perCommand
         self.selectedTerminalBudget = SupervisedTerminalCommandBudget(rawValue: profile.terminalCommandBudget) ?? .twentyFive
@@ -1847,7 +1890,7 @@ private final class QuickSettingsPanelModel: ObservableObject {
         let profile = scopeStore.profile(for: scopeState.selectedScopeID)
         selectedSessionDuration = SupervisedGUISessionDuration(rawValue: profile.guiSessionDuration) ?? .perCommand
         selectedKillSwitch = policyStore.killSwitchShortcut
-        effectiveKillSwitchSymbol = policyStore.effectiveKillSwitchShortcut.displaySymbol
+        effectiveKillSwitchSymbol = policyStore.effectiveKillSwitchDisplaySymbol
         selectedActionBudget = SupervisedGUIActionBudget(rawValue: profile.guiActionBudget) ?? .fifteen
         selectedTerminalDuration = SupervisedTerminalSessionDuration(rawValue: profile.terminalSessionDuration) ?? .perCommand
         selectedTerminalBudget = SupervisedTerminalCommandBudget(rawValue: profile.terminalCommandBudget) ?? .twentyFive
@@ -1867,7 +1910,7 @@ private final class QuickSettingsPanelModel: ObservableObject {
     func setKillSwitch(_ shortcut: EmergencyKillSwitchShortcut) {
         selectedKillSwitch = shortcut
         policyStore.killSwitchShortcut = shortcut
-        effectiveKillSwitchSymbol = policyStore.effectiveKillSwitchShortcut.displaySymbol
+        effectiveKillSwitchSymbol = policyStore.effectiveKillSwitchDisplaySymbol
     }
 
     func setCustomKillSwitch(_ recorded: CustomRecordedShortcut) {
@@ -1878,7 +1921,12 @@ private final class QuickSettingsPanelModel: ObservableObject {
     func resetKillSwitchToDefault() {
         policyStore.resetKillSwitchToDefault()
         selectedKillSwitch = .controlOptionK
-        effectiveKillSwitchSymbol = policyStore.effectiveKillSwitchShortcut.displaySymbol
+        effectiveKillSwitchSymbol = policyStore.effectiveKillSwitchDisplaySymbol
+    }
+
+    func clearKillSwitchShortcut() {
+        policyStore.clearKillSwitchShortcut()
+        effectiveKillSwitchSymbol = policyStore.effectiveKillSwitchDisplaySymbol
     }
 
     func setActionBudget(_ budget: SupervisedGUIActionBudget) {
@@ -2000,13 +2048,14 @@ struct SpatialQuickSettingsModuleView: View {
                             menuController: .shared,
                             conflictsWith: { policyStore.effectiveMiniHUDHotkey },
                             onRecord: { quickModel.setCustomKillSwitch($0) },
-                            onReset: { quickModel.resetKillSwitchToDefault() }
+                            onReset: { quickModel.resetKillSwitchToDefault() },
+                            onClear: { quickModel.clearKillSwitchShortcut() }
                         )
                     }
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 10))
+                .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(ObsidianPalette.amber.opacity(0.20), lineWidth: 1))
                 .onReceive(NotificationCenter.default.publisher(for: SupervisedGUIPolicyStore.killSwitchDidChangeNotification)) { _ in
                     quickModel.reload()
@@ -2067,7 +2116,7 @@ struct SpatialQuickSettingsModuleView: View {
                     }
                 }
                 .padding(10)
-                .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 10))
+                .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(ObsidianPalette.teal.opacity(0.20), lineWidth: 1))
 
                 // Runs & AI Completion Alerts
@@ -2108,7 +2157,7 @@ struct SpatialQuickSettingsModuleView: View {
                     }
                 }
                 .padding(10)
-                .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 10))
+                .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(ObsidianPalette.emerald.opacity(0.20), lineWidth: 1))
 
                 // Mini HUD & Floating PiP Controls
@@ -2143,7 +2192,7 @@ struct SpatialQuickSettingsModuleView: View {
                         )
                     }
 
-                    Divider().overlay(Color.white.opacity(0.07))
+                    Divider().overlay(ObsidianPalette.hairline)
 
                     HStack(spacing: 10) {
                         Text("Screen PiP")
@@ -2176,7 +2225,7 @@ struct SpatialQuickSettingsModuleView: View {
                     }
                 }
                 .padding(10)
-                .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 10))
+                .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(ObsidianPalette.cyan.opacity(0.20), lineWidth: 1))
             }
             .padding(14)
@@ -2205,10 +2254,10 @@ struct SpatialQuickSettingsModuleView: View {
                             .padding(.vertical, 6)
                             .frame(maxWidth: .infinity)
                             .contentShape(Rectangle())
-                            .background(isSelected ? mode.modeAccentColor.opacity(0.24) : Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+                            .background(isSelected ? mode.modeAccentColor.opacity(0.24) : ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8)
-                                    .strokeBorder(isSelected ? mode.modeAccentColor.opacity(0.75) : Color.white.opacity(0.08), lineWidth: 1)
+                                    .strokeBorder(isSelected ? mode.modeAccentColor.opacity(0.75) : ObsidianPalette.hairline, lineWidth: 1)
                             )
                     }
                     .buttonStyle(.plain)
@@ -2217,7 +2266,7 @@ struct SpatialQuickSettingsModuleView: View {
             }
         }
         .padding(10)
-        .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 10))
+        .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(ObsidianPalette.cyan.opacity(0.18), lineWidth: 1))
     }
 
@@ -2243,8 +2292,8 @@ struct SpatialQuickSettingsModuleView: View {
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4.5)
                                 .contentShape(Rectangle())
-                                .background(active ? themeStore.accentColor.opacity(0.16) : Color.white.opacity(0.03), in: Capsule())
-                                .overlay(Capsule().strokeBorder(active ? themeStore.accentColor.opacity(0.60) : Color.white.opacity(0.08), lineWidth: 1))
+                                .background(active ? themeStore.accentColor.opacity(0.16) : ObsidianPalette.subtleFill, in: Capsule())
+                                .overlay(Capsule().strokeBorder(active ? themeStore.accentColor.opacity(0.60) : ObsidianPalette.hairline, lineWidth: 1))
                         }
                         .buttonStyle(.plain)
                         .focusEffectDisabled()
@@ -2278,7 +2327,7 @@ struct SpatialQuickSettingsModuleView: View {
             }
         }
         .padding(10)
-        .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 10))
+        .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(ObsidianPalette.cyan.opacity(0.18), lineWidth: 1))
     }
 }
@@ -2560,7 +2609,7 @@ private struct SpatialFloatingModuleCard<Content: View>: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .frame(height: 36)
-                .background(Color.white.opacity(0.04))
+                .background(ObsidianPalette.subtleFill)
                 .contentShape(Rectangle())
                 .onTapGesture(count: 2) {
                     withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
@@ -2655,7 +2704,7 @@ private struct SpatialFloatingModuleCard<Content: View>: View {
         }
         .padding(12)
         .background(ObsidianPalette.canvas)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
     }
 
     private func moduleHeaderMenuItems(
@@ -2835,7 +2884,6 @@ private struct MouseDownCanvasZOrderBridge: NSViewRepresentable {
             guard let hostView,
                   let window = hostView.window,
                   event.window === window,
-                  layoutStore.canvasMode == .spatialCanvas,
                   layoutStore.maximizedNodeID == nil else {
                 return
             }
@@ -2913,7 +2961,7 @@ struct TelemetryGaugeTile: View {
         }
         .padding(8)
         .frame(maxWidth: .infinity)
-        .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+        .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(color.opacity(0.22), lineWidth: 1))
     }
 }

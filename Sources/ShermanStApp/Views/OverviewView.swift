@@ -57,7 +57,7 @@ struct OverviewView: View {
                                 .font(.system(size: 28, weight: .medium))
                                 .foregroundStyle(connectionManager.isLocalMCPListening ? ObsidianPalette.emerald : .secondary)
                                 .frame(width: 44, height: 44)
-                                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                                .background(ObsidianPalette.hoverFill, in: RoundedRectangle(cornerRadius: 10))
 
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("Direct Local MCP Stdio")
@@ -71,7 +71,7 @@ struct OverviewView: View {
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(Color.white.opacity(0.08), in: Capsule())
+                                .background(ObsidianPalette.hoverFill, in: Capsule())
                         }
 
                         HStack(spacing: 10) {
@@ -112,7 +112,7 @@ struct OverviewView: View {
                                 .font(.system(size: 28, weight: .medium))
                                 .foregroundStyle(tunnelIconColor)
                                 .frame(width: 44, height: 44)
-                                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                                .background(ObsidianPalette.hoverFill, in: RoundedRectangle(cornerRadius: 10))
 
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(connectionManager.tunnelState.title)
@@ -126,7 +126,7 @@ struct OverviewView: View {
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(Color.white.opacity(0.08), in: Capsule())
+                                .background(ObsidianPalette.hoverFill, in: Capsule())
                         }
 
                         HStack(spacing: 10) {
@@ -253,7 +253,7 @@ struct OverviewView: View {
                                 .foregroundStyle(item.active ? .primary : .secondary)
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 5)
-                                .background(Color.white.opacity(0.08), in: Capsule())
+                                .background(ObsidianPalette.hoverFill, in: Capsule())
                         }
                         .padding(.vertical, 6)
                     }
@@ -275,7 +275,7 @@ struct OverviewView: View {
             .frame(maxWidth: 920, alignment: .leading)
         }
         .background(ObsidianPalette.canvas)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
         .navigationTitle("Overview")
         .onAppear {
             permissions.refresh()

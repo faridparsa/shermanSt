@@ -460,5 +460,79 @@ func runSupervisedGUISessionChecks() async -> Int {
     check(secondExhaustion == .actionBudgetExhausted(count: 15, limit: 15),
           "fresh 15-action window enforces exact limit again on action 16")
 
+    // 9. AS-04 Custom Numeric Durations (Minutes/Hours/Days) & Custom Budgets in Authority
+    check(SupervisedDurationUnit.seconds(for: 2, unit: .hours) == 7200, "2 hours converts to 7200 seconds")
+    check(SupervisedDurationUnit.seconds(for: 1, unit: .days) == 86_400, "1 day converts to 86400 seconds")
+    check(SupervisedDurationUnit.seconds(for: 999, unit: .days) == SupervisedDurationUnit.maximumDurationSeconds,
+          "duration clamps to 30 days maximum")
+    let decHours = SupervisedDurationUnit.decompose(seconds: 7200)
+    check(decHours.value == 2 && decHours.unit == .hours, "7200 seconds decomposes to 2 hours")
+    let decDays = SupervisedDurationUnit.decompose(seconds: 86_400)
+    check(decDays.value == 1 && decDays.unit == .days, "86400 seconds decomposes to 1 day")
+    check(SupervisedDurationUnit.formatLongDuration(seconds: 7200) == "2 hours", "7200 seconds formats as 2 hours")
+    check(SupervisedDurationUnit.formatCompactDuration(seconds: 86_400) == "1d", "86400 seconds compacts to 1d")
+
+    let customAuthority = CanonicalCommitAuthority()
+    let guiDecision = customAuthority.evaluateGUIOperation(
+        antiSelfApprovalHit: nil,
+        destructiveReason: nil,
+        sensitiveAppReason: nil,
+        requestedDurationSeconds: 7200,
+        actionBudgetLimit: 40,
+        now: now
+    )
+    check(guiDecision == .requireSessionApproval(durationSeconds: 7200),
+          "evaluateGUIOperation requests custom 7200s GUI session")
+    let guiChallenge = ApprovalChallenge(
+        id: "custom-gui-2h",
+        requestID: "req-custom-gui-2h",
+        requirement: .supervisedGUISession(durationSeconds: 7200),
+        binding: .supervisedGUISession(durationSeconds: 7200, triggerSummary: "click", requestFingerprint: "fp-gui-2h"),
+        issuedAt: now,
+        expiresAt: now.addingTimeInterval(60)
+    )
+    check(customAuthority.issueApproval(guiChallenge, now: now), "custom 7200s GUI approval issues")
+    check(customAuthority.approveLocally(id: guiChallenge.id, requestID: guiChallenge.requestID, binding: guiChallenge.binding, now: now),
+          "custom 7200s GUI approval approves locally")
+    let startedGUI2h = customAuthority.startApprovedGUISession(
+        approvalID: guiChallenge.id,
+        requestID: guiChallenge.requestID,
+        binding: guiChallenge.binding,
+        durationSeconds: 7200,
+        actionBudget: 40,
+        now: now
+    )
+    check(startedGUI2h != nil && startedGUI2h?.actionBudget == 40 && startedGUI2h?.expiresAt == now.addingTimeInterval(7200),
+          "startApprovedGUISession preserves custom 7200s expiry and custom 40 action budget")
+
+    let termDecision = customAuthority.evaluateTerminalOperation(
+        requestedDurationSeconds: 86_400,
+        commandBudgetLimit: 75,
+        now: now
+    )
+    check(termDecision == .requireSessionApproval(durationSeconds: 86_400),
+          "evaluateTerminalOperation requests custom 86400s (1 day) terminal session")
+    let termChallenge = ApprovalChallenge(
+        id: "custom-term-1d",
+        requestID: "req-custom-term-1d",
+        requirement: .supervisedTerminalSession(durationSeconds: 86_400),
+        binding: .supervisedTerminalSession(durationSeconds: 86_400, triggerSummary: "uname -a", requestFingerprint: "fp-term-1d"),
+        issuedAt: now,
+        expiresAt: now.addingTimeInterval(60)
+    )
+    check(customAuthority.issueApproval(termChallenge, now: now), "custom 86400s terminal approval issues")
+    check(customAuthority.approveLocally(id: termChallenge.id, requestID: termChallenge.requestID, binding: termChallenge.binding, now: now),
+          "custom 86400s terminal approval approves locally")
+    let startedTerm1d = customAuthority.startApprovedTerminalSession(
+        approvalID: termChallenge.id,
+        requestID: termChallenge.requestID,
+        binding: termChallenge.binding,
+        durationSeconds: 86_400,
+        commandBudget: 75,
+        now: now
+    )
+    check(startedTerm1d != nil && startedTerm1d?.commandBudget == 75 && startedTerm1d?.expiresAt == now.addingTimeInterval(86_400),
+          "startApprovedTerminalSession preserves custom 86400s expiry and custom 75 command budget")
+
     return checks
 }

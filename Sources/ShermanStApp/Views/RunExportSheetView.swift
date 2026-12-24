@@ -140,13 +140,13 @@ struct RunExportSheetView: View {
                                     .foregroundStyle(selected ? ObsidianPalette.cyan : .secondary)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 3)
-                                    .background(Color.white.opacity(0.06), in: Capsule())
+                                    .background(ObsidianPalette.hoverFill, in: Capsule())
                             }
                             .padding(8)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .contentShape(Rectangle())
-                            .background(selected ? ObsidianPalette.cyan.opacity(0.14) : Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(selected ? ObsidianPalette.cyan.opacity(0.55) : Color.white.opacity(0.08), lineWidth: 1))
+                            .background(selected ? ObsidianPalette.cyan.opacity(0.14) : ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(selected ? ObsidianPalette.cyan.opacity(0.55) : ObsidianPalette.hairline, lineWidth: 1))
                         }
                         .buttonStyle(.plain)
                     }
@@ -164,7 +164,7 @@ struct RunExportSheetView: View {
                     Toggle("Include Step-by-Step Trace", isOn: $model.options.includeTrace)
                         .toggleStyle(.obsidian(tint: ObsidianPalette.teal))
                     if scope.isProjectScope {
-                        Divider().overlay(Color.white.opacity(0.08))
+                        Divider().overlay(ObsidianPalette.hairline)
                         Toggle("Include Project shared/ Files", isOn: $model.options.includeSharedFiles)
                             .toggleStyle(.obsidian(tint: ObsidianPalette.emerald))
                     }
@@ -235,9 +235,9 @@ struct RunExportSheetView: View {
             }
         }
         .padding(20)
-        .frame(width: 560)
+        .frame(minWidth: 480, maxWidth: .infinity, minHeight: 420, maxHeight: .infinity)
         .background(ObsidianPalette.canvas)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
     }
 }
 
@@ -376,7 +376,7 @@ struct RunBriefReadOnlyCardView: View {
             }
         }
         .padding(10)
-        .background(Color.white.opacity(0.025))
+        .background(ObsidianPalette.subtleFill)
     }
 }
 

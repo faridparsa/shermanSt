@@ -104,7 +104,7 @@ struct ProFlightReplayDeckView: View {
                         .lineLimit(1)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(Color.white.opacity(0.06), in: Capsule())
+                        .background(ObsidianPalette.hoverFill, in: Capsule())
                         .help("Operation recorded for this frame: \(activeFrame.actionLabel)")
 
                     if let savedRel = activeFrame.savedRelativePath {
@@ -154,7 +154,7 @@ struct ProFlightReplayDeckView: View {
                                             .overlay(
                                                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                                                     .strokeBorder(
-                                                        isSelected ? ObsidianPalette.cyan : Color.white.opacity(0.14),
+                                                        isSelected ? ObsidianPalette.cyan : ObsidianPalette.hairlineStrong,
                                                         lineWidth: isSelected ? 2 : 1
                                                     )
                                             )

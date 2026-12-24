@@ -3,7 +3,6 @@ import SwiftUI
 
 enum WorkspaceCanvasMode: String, CaseIterable, Identifiable, Codable, Sendable {
     case obsidianDesktop = "obsidian_desktop"
-    case spatialCanvas = "spatial_canvas"
     case classicSplit = "classic_split"
 
     var id: String { rawValue }
@@ -11,9 +10,14 @@ enum WorkspaceCanvasMode: String, CaseIterable, Identifiable, Codable, Sendable 
     var displayName: String {
         switch self {
         case .obsidianDesktop: return "Obsidian Desktop"
-        case .spatialCanvas: return "Spatial Canvas"
         case .classicSplit: return "Classic Split"
         }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? ""
+        self = WorkspaceCanvasMode(rawValue: raw) ?? .obsidianDesktop
     }
 }
 
@@ -460,7 +464,7 @@ struct SavedWorkspaceLayoutProfile: Codable, Equatable, Identifiable, Sendable {
         id: String,
         name: String,
         isBuiltIn: Bool,
-        canvasMode: WorkspaceCanvasMode = .spatialCanvas,
+        canvasMode: WorkspaceCanvasMode = .obsidianDesktop,
         canvasZoom: Double = 1.0,
         canvasPanX: Double = 0.0,
         canvasPanY: Double = 0.0,
@@ -513,7 +517,7 @@ struct SavedWorkspaceLayoutProfile: Codable, Equatable, Identifiable, Sendable {
         id = try c.decode(String.self, forKey: .id)
         name = try c.decode(String.self, forKey: .name)
         isBuiltIn = try c.decode(Bool.self, forKey: .isBuiltIn)
-        canvasMode = try c.decodeIfPresent(WorkspaceCanvasMode.self, forKey: .canvasMode) ?? .spatialCanvas
+        canvasMode = try c.decodeIfPresent(WorkspaceCanvasMode.self, forKey: .canvasMode) ?? .obsidianDesktop
         canvasZoom = try c.decodeIfPresent(Double.self, forKey: .canvasZoom) ?? 1.0
         canvasPanX = try c.decodeIfPresent(Double.self, forKey: .canvasPanX) ?? 0.0
         canvasPanY = try c.decodeIfPresent(Double.self, forKey: .canvasPanY) ?? 0.0
@@ -541,7 +545,7 @@ struct SavedWorkspaceLayoutProfile: Codable, Equatable, Identifiable, Sendable {
             id: "builtin.default_stack",
             name: "Obsidian Spatial",
             isBuiltIn: true,
-            canvasMode: .spatialCanvas,
+            canvasMode: .obsidianDesktop,
             arrangement: .screenTopTerminalBottom,
             splitRatio: WorkspaceLayoutStore.defaultSplitRatio,
             isTerminalCollapsed: false,
@@ -598,7 +602,7 @@ struct SavedWorkspaceLayoutProfile: Codable, Equatable, Identifiable, Sendable {
             id: "builtin.corner_pip_focus",
             name: "Corner PiP Focus",
             isBuiltIn: true,
-            canvasMode: .spatialCanvas,
+            canvasMode: .obsidianDesktop,
             arrangement: .screenTopTerminalBottom,
             splitRatio: WorkspaceLayoutStore.defaultSplitRatio,
             isTerminalCollapsed: false,
@@ -639,6 +643,7 @@ final class WorkspaceLayoutStore: ObservableObject {
     static let splitLeftFractionKey = "workspace.layout.splitLeftFraction"
     static let splitRightFractionKey = "workspace.layout.splitRightFraction"
     static let splitLeftBottomFractionKey = "workspace.layout.splitLeftBottomFraction"
+    static let classicSplitMainFractionKey = "workspace.layout.classicSplitMainFraction"
     static let splitRightRailVisibleKey = "workspace.layout.splitRightRailVisible"
     static let arrangementKey = "workspace.layout.arrangement"
     static let splitRatioKey = "workspace.layout.splitRatio"
@@ -747,6 +752,14 @@ final class WorkspaceLayoutStore: ObservableObject {
             let clamped = min(max(splitLeftBottomFraction, 0.22), 0.65)
             if clamped != splitLeftBottomFraction { splitLeftBottomFraction = clamped; return }
             defaults.set(clamped, forKey: Self.splitLeftBottomFractionKey)
+        }
+    }
+
+    @Published var classicSplitMainFraction: Double {
+        didSet {
+            let clamped = min(max(classicSplitMainFraction, 0.38), 0.78)
+            if clamped != classicSplitMainFraction { classicSplitMainFraction = clamped; return }
+            defaults.set(clamped, forKey: Self.classicSplitMainFractionKey)
         }
     }
 
@@ -881,6 +894,9 @@ final class WorkspaceLayoutStore: ObservableObject {
         self.splitLeftBottomFraction = defaults.object(forKey: Self.splitLeftBottomFractionKey) != nil
             ? min(max(defaults.double(forKey: Self.splitLeftBottomFractionKey), 0.22), 0.65)
             : 0.38
+        self.classicSplitMainFraction = defaults.object(forKey: Self.classicSplitMainFractionKey) != nil
+            ? min(max(defaults.double(forKey: Self.classicSplitMainFractionKey), 0.38), 0.78)
+            : 0.62
         self.isSplitRightRailVisible = defaults.object(forKey: Self.splitRightRailVisibleKey) != nil
             ? defaults.bool(forKey: Self.splitRightRailVisibleKey)
             : true
@@ -1112,6 +1128,7 @@ final class WorkspaceLayoutStore: ObservableObject {
         splitLeftColumnFraction = 0.24
         splitRightColumnFraction = 0.27
         splitLeftBottomFraction = 0.38
+        classicSplitMainFraction = 0.62
         splitRatio = Self.defaultSplitRatio
     }
 

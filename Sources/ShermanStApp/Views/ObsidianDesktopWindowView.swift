@@ -119,7 +119,7 @@ struct ObsidianDesktopWindowView<Content: View>: View {
 
             if !window.isShaded {
                 Rectangle()
-                    .fill(isFocused ? accent.opacity(0.28) : Color.white.opacity(0.08))
+                    .fill(isFocused ? accent.opacity(0.28) : ObsidianPalette.hoverFill)
                     .frame(height: 1)
 
                 content()
@@ -130,23 +130,28 @@ struct ObsidianDesktopWindowView<Content: View>: View {
         .frame(width: currentFrame.width, height: visibleHeight)
         .background(
             ZStack {
-                Color.black.opacity(0.001)
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(.ultraThinMaterial)
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(ObsidianPalette.canvas.opacity(0.92))
             }
         )
-        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(
-                    isFocused ? accent.opacity(0.55) : Color.white.opacity(0.11),
+                    isFocused ? accent.opacity(0.55) : ObsidianPalette.hairline,
                     lineWidth: isFocused ? 1.25 : 1.0
                 )
         )
         .opacity(window.opacity)
+        // Guarantee full hit-testing across all opacity levels (0.35...1.0) in both Light & Dark modes.
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.primary.opacity(0.008))
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .shadow(
             color: isFocused ? Color.black.opacity(0.58) : Color.black.opacity(0.32),
             radius: isFocused ? 22 : 10,
@@ -173,32 +178,44 @@ struct ObsidianDesktopWindowView<Content: View>: View {
 
     private func obsidianHeaderBar(accent: Color) -> some View {
         HStack(spacing: 7) {
-            Image(systemName: window.appKind.symbolName)
-                .font(.system(size: 11.5, weight: .bold))
-                .foregroundStyle(isFocused ? accent : accent.opacity(0.68))
+            HStack(spacing: 7) {
+                Image(systemName: window.appKind.symbolName)
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundStyle(isFocused ? accent : accent.opacity(0.68))
 
-            Text("// \(window.title.uppercased())")
-                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                .foregroundStyle(isFocused ? .white.opacity(0.94) : .white.opacity(0.68))
-                .lineLimit(1)
-                .truncationMode(.tail)
-
-            if let subtitle = window.subtitle, !subtitle.isEmpty {
-                Text("· \(subtitle)")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.secondary.opacity(0.85))
+                Text("// \(window.title.uppercased())")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(isFocused ? ObsidianPalette.primaryText : ObsidianPalette.secondaryText)
                     .lineLimit(1)
-                    .truncationMode(.middle)
-            }
+                    .truncationMode(.tail)
 
-            if window.isLocked {
-                Image(systemName: "lock.fill")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(ObsidianPalette.amber)
-                    .help("Window locked")
-            }
+                if let subtitle = window.subtitle, !subtitle.isEmpty {
+                    Text("· \(subtitle)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary.opacity(0.85))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
 
-            Spacer(minLength: 8)
+                if window.isLocked {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(ObsidianPalette.amber)
+                        .help("Window locked")
+                }
+
+                Spacer(minLength: 8)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                guard !window.isLocked else { return }
+                onToggleZoom()
+            }
+            .simultaneousGesture(
+                TapGesture().onEnded {
+                    onFocus()
+                }
+            )
 
             headerControlsCluster(accent: accent)
         }
@@ -302,15 +319,6 @@ struct ObsidianDesktopWindowView<Content: View>: View {
                     }
                 }
         )
-        .simultaneousGesture(
-            TapGesture().onEnded {
-                onFocus()
-            }
-        )
-        .onTapGesture(count: 2) {
-            guard !window.isLocked else { return }
-            onToggleZoom()
-        }
         .obsidianContextMenu(
             controller: menuController,
             title: window.title
@@ -421,7 +429,7 @@ struct ObsidianDesktopWindowView<Content: View>: View {
                 .contentShape(Rectangle())
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.white.opacity(0.05))
+                        .fill(ObsidianPalette.subtleFill)
                 )
         }
         .buttonStyle(.plain)
@@ -445,6 +453,9 @@ struct ObsidianDesktopWindowView<Content: View>: View {
                 Text("\(Int(round(window.opacity * 100)))%")
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
                     .foregroundStyle(.white)
+                ObsidianActionButton(title: "Reset", tint: .secondary, compact: true) {
+                    onSetOpacity(ObsidianDesktopStore.defaultWindowOpacity)
+                }
             }
 
             Slider(value: opacityBinding, in: 0.35...1.0, step: 0.01)
@@ -481,7 +492,7 @@ struct ObsidianDesktopWindowView<Content: View>: View {
         .padding(12)
         .frame(width: 236)
         .background(ObsidianPalette.canvas)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
     }
 
     // MARK: - 8-Direction Perimeter Resize Handles

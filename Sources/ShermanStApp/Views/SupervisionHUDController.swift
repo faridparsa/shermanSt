@@ -10,7 +10,7 @@ final class SupervisionHUDController: ObservableObject {
     @Published private(set) var remainingTimeText: String = "00:00"
     @Published private(set) var lastActionSummary: String = "Supervised GUI session ready"
     @Published private(set) var isPaused: Bool = false
-    @Published private(set) var killSwitchSymbol: String = SupervisedGUIPolicyStore.shared.effectiveKillSwitchShortcut.displaySymbol
+    @Published private(set) var killSwitchSymbol: String = SupervisedGUIPolicyStore.shared.effectiveKillSwitchDisplaySymbol
     @Published private(set) var activeTerminalSession: SupervisedTerminalSessionSnapshot?
     @Published private(set) var activeTerminalScopeID: ProfileScopeID? = nil
     @Published private(set) var terminalRemainingTimeText: String = "00:00"
@@ -40,7 +40,7 @@ final class SupervisionHUDController: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let updated = SupervisedGUIPolicyStore.shared.effectiveKillSwitchShortcut.displaySymbol
+                let updated = SupervisedGUIPolicyStore.shared.effectiveKillSwitchDisplaySymbol
                 if self.killSwitchSymbol != updated {
                     self.killSwitchSymbol = updated
                 }
@@ -90,11 +90,11 @@ final class SupervisionHUDController: ObservableObject {
     }
 
     nonisolated private static func isEmergencyKillSwitchEvent(_ event: NSEvent) -> Bool {
-        SupervisedGUIPolicyStore.shared.effectiveKillSwitchShortcut.matches(event)
+        SupervisedGUIPolicyStore.shared.effectiveKillSwitchShortcutForMatching?.matches(event) ?? false
     }
 
     func syncWithAuthority(scopeID: ProfileScopeID? = nil, actionSummary: String? = nil) {
-        let currentSymbol = SupervisedGUIPolicyStore.shared.effectiveKillSwitchShortcut.displaySymbol
+        let currentSymbol = SupervisedGUIPolicyStore.shared.effectiveKillSwitchDisplaySymbol
         if killSwitchSymbol != currentSymbol {
             killSwitchSymbol = currentSymbol
         }
@@ -562,7 +562,7 @@ private struct SupervisionHUDContentView: View {
             Capsule()
                 .strokeBorder(controller.isPaused ? ObsidianPalette.amber.opacity(0.65) : ObsidianPalette.emerald.opacity(0.65), lineWidth: 1.5)
         )
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
     }
 }
 

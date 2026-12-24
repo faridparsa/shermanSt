@@ -30,9 +30,9 @@ struct MountedVolumesView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(Color.white.opacity(0.02))
+            .background(ObsidianPalette.subtleFill)
 
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(ObsidianPalette.hairline)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -52,7 +52,7 @@ struct MountedVolumesView: View {
                             .padding(12)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.07), lineWidth: 1))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ObsidianPalette.hairline, lineWidth: 1))
                         } else {
                             LazyVStack(spacing: 8) {
                                 ForEach(model.volumes, id: \.generation) { volume in
@@ -174,7 +174,7 @@ struct MountedVolumesView: View {
                                     .disabled(model.isCoveredBySelectedAncestor(target.pathComponents) || model.isRequestingApproval)
                                     .padding(7)
                                     .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 7))
-                                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.white.opacity(0.07), lineWidth: 1))
+                                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(ObsidianPalette.hairline, lineWidth: 1))
                                     .accessibilityIdentifier("mountedVolumes.target.\(target.pathComponents.joined(separator: "/"))")
                                 }
                             }
@@ -205,7 +205,7 @@ struct MountedVolumesView: View {
                 .background(ObsidianPalette.amber.opacity(0.08))
             }
 
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(ObsidianPalette.hairline)
 
             HStack {
                 Text("SELECTED ROOTS: \(model.selectedPaths.count)")
@@ -225,7 +225,7 @@ struct MountedVolumesView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(Color.white.opacity(0.02))
+            .background(ObsidianPalette.subtleFill)
         }
         .background(ObsidianPalette.terminalBg.opacity(0.45))
         .task { await model.refreshVolumes() }

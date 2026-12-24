@@ -296,7 +296,7 @@ struct ProjectsAndFilesModuleView: View {
             }
 
             tabPickerBar
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(ObsidianPalette.hairline)
 
             tabBodyContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -304,12 +304,32 @@ struct ProjectsAndFilesModuleView: View {
         .onDrop(of: [UTType.fileURL], isTargeted: $model.isDropTargeted) { providers in
             handleDrop(providers: providers)
         }
-        .sheet(item: $model.presentedExport) { item in
-            RunExportSheetView(
-                scope: item.scope,
-                workspaceManager: workspaceManager,
-                onDismiss: { model.presentedExport = nil }
-            )
+        .onChange(of: model.presentedExport?.id) { _, _ in
+            if let item = model.presentedExport {
+                ObsidianFloatingWindowRegistry.shared.present(
+                    id: "projects-run-export",
+                    title: "Export Run / Project",
+                    subtitle: "UTILITY WINDOW",
+                    symbolName: "square.and.arrow.up.fill",
+                    accentColor: ObsidianPalette.cyan,
+                    defaultSize: CGSize(width: 560, height: 540),
+                    minSize: CGSize(width: 480, height: 420),
+                    onDidClose: {
+                        model.presentedExport = nil
+                    }
+                ) { closeFn in
+                    RunExportSheetView(
+                        scope: item.scope,
+                        workspaceManager: workspaceManager,
+                        onDismiss: {
+                            model.presentedExport = nil
+                            closeFn()
+                        }
+                    )
+                }
+            } else {
+                ObsidianFloatingWindowRegistry.shared.close(id: "projects-run-export")
+            }
         }
     }
 
@@ -593,8 +613,8 @@ struct ProjectsAndFilesModuleView: View {
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
                                 .contentShape(Rectangle())
-                                .background(isSelected ? ObsidianPalette.cyan.opacity(0.14) : Color.white.opacity(0.04), in: Capsule())
-                                .overlay(Capsule().strokeBorder(isSelected ? ObsidianPalette.cyan.opacity(0.42) : Color.white.opacity(0.08), lineWidth: 1))
+                                .background(isSelected ? ObsidianPalette.cyan.opacity(0.14) : ObsidianPalette.subtleFill, in: Capsule())
+                                .overlay(Capsule().strokeBorder(isSelected ? ObsidianPalette.cyan.opacity(0.42) : ObsidianPalette.hairline, lineWidth: 1))
                             }
                             .buttonStyle(.plain)
                             .help("Switch to project '\(project.name)' (right-click for Rename / Duplicate / Trash)")
@@ -608,7 +628,7 @@ struct ProjectsAndFilesModuleView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .background(Color.white.opacity(0.02))
+        .background(ObsidianPalette.subtleFill)
     }
 
     private var quickSearchAndAutoRunBar: some View {
@@ -649,7 +669,7 @@ struct ProjectsAndFilesModuleView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(Color.white.opacity(0.015))
+        .background(ObsidianPalette.subtleFill)
     }
 
     private func projectMenuItems(for project: ShermanProject) -> [ObsidianContextMenuItem] {
@@ -805,7 +825,7 @@ struct ProjectsAndFilesModuleView: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .background(ObsidianPalette.terminalBg, in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.14), lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(ObsidianPalette.hairlineStrong, lineWidth: 1))
                 Button(model.isPullingFromSSH ? "Pulling…" : "Pull to shared/") {
                     let remotePath = model.pullRemotePathDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !remotePath.isEmpty else { return }
@@ -1009,7 +1029,7 @@ struct ProjectsAndFilesModuleView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
 
-                Divider().overlay(Color.white.opacity(0.06))
+                Divider().overlay(ObsidianPalette.hairline)
 
                 if runs.isEmpty {
                     emptyHint(icon: "clock.arrow.circlepath", title: "No Matching Runs", detail: "Runs are created automatically on MCP actions or by clicking New Run.")
@@ -1066,8 +1086,8 @@ struct ProjectsAndFilesModuleView: View {
                                 .padding(8)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .contentShape(Rectangle())
-                                .background((model.isRunSelectionMode && isChecked ? ObsidianPalette.emerald.opacity(0.14) : (isSelected ? ObsidianPalette.cyan.opacity(0.14) : Color.white.opacity(0.03))), in: RoundedRectangle(cornerRadius: 8))
-                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder((model.isRunSelectionMode && isChecked ? ObsidianPalette.emerald.opacity(0.55) : (isSelected ? ObsidianPalette.cyan.opacity(0.45) : Color.white.opacity(0.08))), lineWidth: 1))
+                                .background((model.isRunSelectionMode && isChecked ? ObsidianPalette.emerald.opacity(0.14) : (isSelected ? ObsidianPalette.cyan.opacity(0.14) : ObsidianPalette.subtleFill)), in: RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder((model.isRunSelectionMode && isChecked ? ObsidianPalette.emerald.opacity(0.55) : (isSelected ? ObsidianPalette.cyan.opacity(0.45) : ObsidianPalette.hairline)), lineWidth: 1))
                                 .onTapGesture(count: 2) {
                                     workspaceManager.selectRun(id: run.id)
                                     if let onOpenRunReviewPair {
@@ -1182,7 +1202,7 @@ struct ProjectsAndFilesModuleView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
 
-                Divider().overlay(Color.white.opacity(0.06))
+                Divider().overlay(ObsidianPalette.hairline)
 
                 if let auditMsg = model.auditBundleStatusMessage {
                     HStack(spacing: 8) {
@@ -1209,7 +1229,7 @@ struct ProjectsAndFilesModuleView: View {
 
                 if let run = targetRun {
                     runBriefAndResultCard(for: run)
-                    Divider().overlay(Color.white.opacity(0.06))
+                    Divider().overlay(ObsidianPalette.hairline)
                 }
 
                 if let trace = workspaceManager.selectedRunTrace, !trace.steps.isEmpty {
@@ -1250,7 +1270,7 @@ struct ProjectsAndFilesModuleView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .contentShape(Rectangle())
                                 .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 8))
-                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ObsidianPalette.hairline, lineWidth: 1))
                             }
                         }
                         .padding(8)
@@ -1306,7 +1326,7 @@ struct ProjectsAndFilesModuleView: View {
             .padding(.vertical, 7)
             .background(model.isDropTargeted ? ObsidianPalette.teal.opacity(0.20) : ObsidianPalette.teal.opacity(0.07))
 
-            Divider().overlay(Color.white.opacity(0.06))
+            Divider().overlay(ObsidianPalette.hairline)
 
             managedEntriesBrowser(
                 entries: combined,
@@ -1421,8 +1441,8 @@ struct ProjectsAndFilesModuleView: View {
                                 .padding(8)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .contentShape(Rectangle())
-                                .background(isSelected ? ObsidianPalette.cyan.opacity(0.14) : Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
-                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(isSelected ? ObsidianPalette.cyan.opacity(0.45) : Color.white.opacity(0.08), lineWidth: 1))
+                                .background(isSelected ? ObsidianPalette.cyan.opacity(0.14) : ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(isSelected ? ObsidianPalette.cyan.opacity(0.45) : ObsidianPalette.hairline, lineWidth: 1))
                                 .onTapGesture(count: 2) {
                                     model.inspectEntry(relativePath: entry.relativePath, manager: workspaceManager)
                                     if entry.kind == .file {
@@ -1531,9 +1551,9 @@ struct ProjectsAndFilesModuleView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background(Color.white.opacity(0.03))
+                .background(ObsidianPalette.subtleFill)
 
-                Divider().overlay(Color.white.opacity(0.08))
+                Divider().overlay(ObsidianPalette.hairline)
 
                 if let img = model.previewImage {
                     ScrollView([.horizontal, .vertical]) {
@@ -1732,7 +1752,7 @@ private struct ObsidianPersistentHSplitView<Leading: View, Trailing: View>: View
                     .clipped()
 
                 Rectangle()
-                    .fill((dragState.isHovered || dragState.transientWidth != nil) ? ObsidianPalette.cyan.opacity(0.45) : Color.white.opacity(0.08))
+                    .fill((dragState.isHovered || dragState.transientWidth != nil) ? ObsidianPalette.cyan.opacity(0.45) : ObsidianPalette.hoverFill)
                     .frame(width: 1)
                     .padding(.horizontal, 2.5)
                     .frame(width: dividerWidth, height: geo.size.height)

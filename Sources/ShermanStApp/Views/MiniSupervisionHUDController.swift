@@ -907,7 +907,7 @@ private struct MiniSupervisionHUDView: View {
                 .strokeBorder(accentColor(for: state).opacity(borderOpacity(for: state)), lineWidth: borderWidth(for: state))
         )
         .shadow(color: accentColor(for: state).opacity(shadowOpacity(for: state)), radius: 10)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
         .animation(.spring(response: 0.28, dampingFraction: 0.84), value: state)
         .help("Sherman St Adaptive Mini HUD (\(controller.hotkeySymbol)) — drag to reposition; hover pauses auto-hide")
     }
@@ -1303,7 +1303,7 @@ private struct MiniSupervisionHUDView: View {
                     .foregroundStyle(isRunning ? ObsidianPalette.teal : (exitCode == 0 ? ObsidianPalette.emerald : ObsidianPalette.crimson))
                     .padding(.horizontal, 5)
                     .padding(.vertical, 2)
-                    .background(Color.white.opacity(0.06), in: Capsule())
+                    .background(ObsidianPalette.hoverFill, in: Capsule())
             }
 
             ScrollViewReader { proxy in
@@ -1312,7 +1312,7 @@ private struct MiniSupervisionHUDView: View {
                         if !liveTerminalModel.stdoutText.isEmpty {
                             Text(String(liveTerminalModel.stdoutText.suffix(2_400)))
                                 .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(Color.white.opacity(0.9))
+                                .foregroundStyle(ObsidianPalette.primaryText)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .textSelection(.enabled)
                         }
@@ -1551,7 +1551,7 @@ private struct MiniSupervisionHUDView: View {
         return HStack(spacing: 10) {
             ZStack {
                 Circle()
-                    .fill((localMCP || tunnel) ? ObsidianPalette.cyan.opacity(0.16) : Color.white.opacity(0.06))
+                    .fill((localMCP || tunnel) ? ObsidianPalette.cyan.opacity(0.16) : ObsidianPalette.hoverFill)
                     .frame(width: 34, height: 34)
                 Image(systemName: mode.sfSymbol)
                     .font(.system(size: 14, weight: .semibold))
@@ -1572,7 +1572,7 @@ private struct MiniSupervisionHUDView: View {
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
-                            .background(Color.white.opacity(0.08), in: Capsule())
+                            .background(ObsidianPalette.hoverFill, in: Capsule())
                     }
                 }
                 Text("\(connectionSummary) · Kill \(killSwitch)")

@@ -79,10 +79,10 @@ struct AccessView: View {
                             .padding(.horizontal, 9)
                             .padding(.vertical, 5)
                             .contentShape(Rectangle())
-                            .background(isSelected ? ObsidianPalette.cyan.opacity(0.14) : Color.white.opacity(0.03), in: Capsule())
+                            .background(isSelected ? ObsidianPalette.cyan.opacity(0.14) : ObsidianPalette.subtleFill, in: Capsule())
                             .overlay(
                                 Capsule().strokeBorder(
-                                    isSelected ? ObsidianPalette.cyan.opacity(0.42) : Color.white.opacity(0.08),
+                                    isSelected ? ObsidianPalette.cyan.opacity(0.42) : ObsidianPalette.hoverFill,
                                     lineWidth: 1
                                 )
                             )
@@ -96,7 +96,7 @@ struct AccessView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
-            .background(Color.white.opacity(0.02))
+            .background(ObsidianPalette.subtleFill)
 
             Divider()
                 .overlay(ObsidianPalette.cyan.opacity(0.18))
@@ -138,7 +138,7 @@ struct AccessView: View {
                                 )
                             }
 
-                            Divider().overlay(Color.white.opacity(0.08))
+                            Divider().overlay(ObsidianPalette.hairline)
 
                             HStack(spacing: 10) {
                                 VStack(alignment: .leading, spacing: 2) {
@@ -158,7 +158,7 @@ struct AccessView: View {
                                 )
                             }
 
-                            Divider().overlay(Color.white.opacity(0.08))
+                            Divider().overlay(ObsidianPalette.hairline)
 
                             HStack(spacing: 18) {
                                 HStack(spacing: 8) {
@@ -213,6 +213,12 @@ struct AccessView: View {
             }
         }
         .background(ObsidianPalette.canvas.opacity(0.65))
+        .onReceive(NotificationCenter.default.publisher(for: ObsidianDesktopStore.accessTabDidChangeNotification)) { note in
+            if let raw = note.userInfo?["tabRaw"] as? String,
+               let tab = AccessSectionModel.Tab(rawValue: raw) {
+                tabModel.selectedTab = tab
+            }
+        }
     }
 
     @ViewBuilder
@@ -256,7 +262,7 @@ struct AccessView: View {
                 }
             }
 
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(ObsidianPalette.hairline)
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
@@ -379,7 +385,7 @@ struct AccessView: View {
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+                        .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 6))
                     }
                 } else {
                     Text("No projects granted to this pair yet.")
@@ -404,7 +410,7 @@ struct AccessView: View {
                 }
             }
 
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(ObsidianPalette.hairline)
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("DENIED PATH PATTERNS (\(profile.deniedPathPatterns.count))")
@@ -454,7 +460,7 @@ struct AccessView: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
-                .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+                .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 6))
             }
         }
     }

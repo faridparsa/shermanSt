@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="1.3.0"
+VERSION="1.4.0"
 ARCH="arm64"
 DMG_NAME="ShermanSt-v${VERSION}-${ARCH}.dmg"
 DIST_DIR="$ROOT_DIR/dist"
@@ -56,7 +56,7 @@ Sherman St — First Open on macOS
        VS Code, Windsurf, or Local HTTP MCP in one click.
      - Granting Accessibility & Screen Recording permissions (only needed for
        supervised GUI control or Virtual Display).
-     - Pressing Cmd+? anytime to search the built-in Documentation Hub.
+     - Searching the built-in Documentation Hub from the Help menu or Command Search whenever you need a guide.
 EOF
 
 rm -f "$DMG_PATH" "$SHA_PATH"

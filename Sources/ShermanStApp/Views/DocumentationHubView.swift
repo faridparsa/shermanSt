@@ -52,11 +52,11 @@ struct ObsidianMicroTipButton: View {
                 .frame(width: 20, height: 20)
                 .background(
                     Circle()
-                        .fill(tipState.isPresented ? tint.opacity(0.16) : Color.white.opacity(0.05))
+                        .fill(tipState.isPresented ? tint.opacity(0.16) : ObsidianPalette.subtleFill)
                 )
                 .overlay(
                     Circle()
-                        .strokeBorder(tipState.isPresented ? tint.opacity(0.50) : Color.white.opacity(0.12), lineWidth: 1)
+                        .strokeBorder(tipState.isPresented ? tint.opacity(0.50) : ObsidianPalette.hairlineStrong, lineWidth: 1)
                 )
         }
         .buttonStyle(.plain)
@@ -98,7 +98,7 @@ struct ObsidianMicroTipButton: View {
             .padding(14)
             .frame(width: 320)
             .background(ObsidianPalette.canvas)
-            .preferredColorScheme(.dark)
+            .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
         }
     }
 }
@@ -123,7 +123,7 @@ struct DocumentationHubView: View {
                 .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(ObsidianPalette.terminalBg)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
         .onAppear {
             if docStore.documents.isEmpty {
                 docStore.reload()
@@ -194,7 +194,7 @@ struct DocumentationHubView: View {
                 }
             }
 
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(ObsidianPalette.hairline)
 
             VStack(alignment: .leading, spacing: 6) {
                 ObsidianActionButton(
@@ -270,7 +270,7 @@ struct DocumentationHubView: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(isSelected ? ObsidianPalette.cyan.opacity(0.50) : Color.white.opacity(0.08), lineWidth: 1)
+                    .strokeBorder(isSelected ? ObsidianPalette.cyan.opacity(0.50) : ObsidianPalette.hairline, lineWidth: 1)
             )
             .contentShape(Rectangle())
         }
@@ -391,10 +391,10 @@ struct DocumentationHubView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                .strokeBorder(ObsidianPalette.hairline, lineWidth: 1)
         )
     }
 
@@ -426,7 +426,7 @@ struct DocumentationHubView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .strokeBorder(
-                    isHighlighted ? ObsidianPalette.cyan.opacity(0.65) : Color.white.opacity(0.09),
+                    isHighlighted ? ObsidianPalette.cyan.opacity(0.65) : ObsidianPalette.hoverFill,
                     lineWidth: isHighlighted ? 1.4 : 1
                 )
         )
@@ -451,9 +451,9 @@ struct DocumentationHubView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background(Color.white.opacity(0.04))
+            .background(ObsidianPalette.subtleFill)
 
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(ObsidianPalette.hairline)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(block.code)
@@ -568,7 +568,7 @@ struct DocumentationHubView: View {
                 .background(ObsidianPalette.cyan.opacity(0.10))
 
                 ForEach(Array(rows.dropFirst().enumerated()), id: \.offset) { _, row in
-                    Divider().overlay(Color.white.opacity(0.07))
+                    Divider().overlay(ObsidianPalette.hairline)
                     HStack(alignment: .top, spacing: 8) {
                         ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
                             inlineFormattedText(cell, size: 11)
@@ -580,7 +580,7 @@ struct DocumentationHubView: View {
                 }
             }
             .background(ObsidianPalette.terminalBg.opacity(0.75), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.white.opacity(0.09), lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(ObsidianPalette.hairline, lineWidth: 1))
         }
     }
 

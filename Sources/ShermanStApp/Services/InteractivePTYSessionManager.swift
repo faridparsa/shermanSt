@@ -208,6 +208,7 @@ final class InteractivePTYSessionManager: @unchecked Sendable {
         lock.withLock {
             sessions[sessionID] = entry
         }
+        SupervisedTerminalProcessRegistry.shared.register(pid: entry.pid)
 
         source.resume()
         scheduleExpiryTimer(sessionID: sessionID, afterSeconds: boundedTTL)
@@ -446,6 +447,9 @@ final class InteractivePTYSessionManager: @unchecked Sendable {
             }
         }
         source?.cancel()
+        if pid > 0 {
+            SupervisedTerminalProcessRegistry.shared.unregister(pid: pid)
+        }
     }
 
     private func drainAvailableBytes(for sessionID: String) {
@@ -500,14 +504,19 @@ final class InteractivePTYSessionManager: @unchecked Sendable {
 
     private func handleTermination(sessionID: String, status: Int32) {
         drainAvailableBytes(for: sessionID)
+        var terminatedPID: Int32 = 0
         lock.lock()
         if let entry = sessions[sessionID] {
             if entry.state == .running {
                 entry.state = .exited
             }
             entry.exitCode = status
+            terminatedPID = entry.pid
         }
         lock.unlock()
+        if terminatedPID > 0 {
+            SupervisedTerminalProcessRegistry.shared.unregister(pid: terminatedPID)
+        }
     }
 
     private func scheduleExpiryTimer(sessionID: String, afterSeconds: Int) {

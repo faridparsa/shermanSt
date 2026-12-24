@@ -142,16 +142,19 @@ struct ApprovalPromptView: View {
                             .foregroundStyle(.secondary)
 
                     case let .supervisedGUISession(durationSeconds, triggerSummary, _):
-                        detailRow("Session duration", "\(durationSeconds / 60) minutes (in-memory only)")
+                        detailRow("Session duration", "\(SupervisedDurationUnit.formatLongDuration(seconds: durationSeconds)) (in-memory only)")
                         detailRow("Triggering request", triggerSummary)
                         Text("Allows routine screen capture, clicks, typing, hotkeys, and scrolling during this window. Destructive shortcuts and sensitive apps still prompt per action; Sherman St and macOS security prompts remain hard-blocked. Press \(killSwitchSymbol) anytime to stop.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
                     case let .supervisedTerminalSession(durationSeconds, triggerSummary, _):
-                        detailRow("Session duration", "\(durationSeconds / 60) minutes (in-memory only)")
-                        if let limit = SupervisedGUIPolicyStore.shared.terminalCommandBudget.limitCount {
-                            detailRow("Command budget", "Up to \(limit) non-routine commands before auto-pause")
+                        detailRow("Session duration", "\(SupervisedDurationUnit.formatLongDuration(seconds: durationSeconds)) (in-memory only)")
+                        let scopedLimit = metadata?.profileScopeIDRaw.flatMap { ProfileScopeID.parse($0) }.map {
+                            ScopedProfileStore.shared.profile(for: $0).terminalCommandBudget
+                        } ?? SupervisedGUIPolicyStore.shared.terminalCommandBudgetCount
+                        if scopedLimit > 0 {
+                            detailRow("Command budget", "Up to \(scopedLimit) non-routine commands before auto-pause")
                         }
                         detailRow("Triggering command", triggerSummary)
                         Text("Allows subsequent non-routine terminal commands to run without re-prompting during this window. Permanent deletion remains hard-blocked and critical security changes still require per-command approval. Pause or stop anytime in Settings, Menu Bar, or Mini HUD.")
@@ -222,7 +225,7 @@ struct ApprovalPromptView: View {
         .padding(embedded ? 4 : 18)
         .frame(maxWidth: embedded ? .infinity : 640)
         .background(embedded ? Color.clear : ObsidianPalette.canvas.opacity(0.96))
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
         .accessibilityElement(children: .contain)
     }
 
@@ -279,7 +282,7 @@ struct ApprovalPromptView: View {
     }
 
     private var killSwitchSymbol: String {
-        SupervisedGUIPolicyStore.shared.effectiveKillSwitchShortcut.displaySymbol
+        SupervisedGUIPolicyStore.shared.effectiveKillSwitchDisplaySymbol
     }
 
     @ViewBuilder

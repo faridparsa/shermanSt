@@ -248,7 +248,7 @@ struct TunnelConnectionSettingsView: View {
             .padding(20)
         }
         .background(ObsidianPalette.canvas)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
         .formStyle(.grouped)
         .padding(20)
         .frame(maxWidth: 620)

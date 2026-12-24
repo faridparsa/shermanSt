@@ -8,7 +8,8 @@ let package = Package(
         .executable(name: "ShermanSt", targets: ["ShermanStApp"]),
         .executable(name: "ShermanStCoreChecks", targets: ["ShermanStCoreChecks"]),
         .executable(name: "ShermanStMCPServer", targets: ["ShermanStMCPServer"]),
-        .executable(name: "ShermanStGuestAgent", targets: ["ShermanStGuestAgent"])
+        .executable(name: "ShermanStGuestAgent", targets: ["ShermanStGuestAgent"]),
+        .executable(name: "shermanst-cli", targets: ["ShermanStCLI"])
     ],
     targets: [
         .target(
@@ -39,6 +40,11 @@ let package = Package(
             name: "ShermanStGuestAgent",
             dependencies: ["ShermanStCore"],
             path: "Sources/ShermanStGuestAgent"
+        ),
+        .executableTarget(
+            name: "ShermanStCLI",
+            dependencies: ["ShermanStCore"],
+            path: "Sources/ShermanStCLI"
         )
     ]
 )

@@ -539,7 +539,10 @@ private struct FloatingScreenPiPView: View {
                        agentVMManager.vmState == .running || agentVMManager.vmState == .paused {
                         AgentVMDisplayView(
                             virtualMachine: vm,
-                            capturesSystemKeys: agentVMManager.captureSystemKeysInView
+                            capturesSystemKeys: agentVMManager.captureSystemKeysInView || agentVMManager.isDirectControlKeyboardFocused,
+                            onFocusChanged: { focused in
+                                agentVMManager.isDirectControlKeyboardFocused = focused
+                            }
                         )
                     } else {
                         VStack(spacing: 8) {

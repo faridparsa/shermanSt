@@ -174,12 +174,12 @@ public actor OneUseApprovalLedger {
                 !purpose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case let .supervisedGUISession(durationSeconds, triggerSummary, fingerprint):
             return durationSeconds > 0 &&
-                durationSeconds <= SupervisedGUISessionDuration.sixtyMinutes.rawValue &&
+                durationSeconds <= SupervisedDurationUnit.maximumDurationSeconds &&
                 !triggerSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
                 !fingerprint.isEmpty
         case let .supervisedTerminalSession(durationSeconds, triggerSummary, fingerprint):
             return durationSeconds > 0 &&
-                durationSeconds <= SupervisedTerminalSessionDuration.sixtyMinutes.rawValue &&
+                durationSeconds <= SupervisedDurationUnit.maximumDurationSeconds &&
                 !triggerSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
                 !fingerprint.isEmpty
         case let .guiAction(action, targetSummary, fingerprint):

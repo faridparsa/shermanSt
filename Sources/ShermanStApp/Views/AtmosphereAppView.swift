@@ -59,7 +59,7 @@ struct AtmosphereAppView: View {
         .padding(12)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.white.opacity(0.03))
+                .fill(ObsidianPalette.subtleFill)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -100,11 +100,11 @@ struct AtmosphereAppView: View {
                         .contentShape(Rectangle())
                         .background(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(isSelected ? store.config.colorPreset.primaryAccent.opacity(0.14) : Color.white.opacity(0.03))
+                                .fill(isSelected ? store.config.colorPreset.primaryAccent.opacity(0.14) : ObsidianPalette.subtleFill)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .stroke(isSelected ? store.config.colorPreset.primaryAccent.opacity(0.55) : Color.white.opacity(0.08), lineWidth: 1)
+                                .stroke(isSelected ? store.config.colorPreset.primaryAccent.opacity(0.55) : ObsidianPalette.hairline, lineWidth: 1)
                         )
                     }
                     .buttonStyle(.plain)
@@ -173,11 +173,11 @@ struct AtmosphereAppView: View {
                         .contentShape(Rectangle())
                         .background(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(isSelected ? preset.primaryAccent.opacity(0.16) : Color.white.opacity(0.03))
+                                .fill(isSelected ? preset.primaryAccent.opacity(0.16) : ObsidianPalette.subtleFill)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .stroke(isSelected ? preset.primaryAccent.opacity(0.60) : Color.white.opacity(0.08), lineWidth: 1)
+                                .stroke(isSelected ? preset.primaryAccent.opacity(0.60) : ObsidianPalette.hairline, lineWidth: 1)
                         )
                     }
                     .buttonStyle(.plain)
@@ -235,7 +235,7 @@ struct AtmosphereAppView: View {
                 range: 14...32
             )
 
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(ObsidianPalette.hairline)
 
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
@@ -352,11 +352,11 @@ private extension View {
         self
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.white.opacity(0.025))
+                    .fill(ObsidianPalette.subtleFill)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(Color.white.opacity(0.09), lineWidth: 1)
+                    .stroke(ObsidianPalette.hairline, lineWidth: 1)
             )
     }
 }

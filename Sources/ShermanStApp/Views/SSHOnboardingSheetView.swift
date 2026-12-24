@@ -354,7 +354,7 @@ struct SSHOnboardingSheetView: View {
             .padding(20)
         }
         .frame(width: 660, height: 610)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(ShermanStThemeStore.shared.preferredColorScheme)
         .onAppear {
             model.reset(from: editingProfile)
             Task {
@@ -420,11 +420,11 @@ struct SSHOnboardingSheetView: View {
                     .frame(maxWidth: .infinity)
                     .background(
                         RoundedRectangle(cornerRadius: 8)
-                            .fill(isCurrent ? ObsidianPalette.cyan.opacity(0.14) : Color.white.opacity(0.05))
+                            .fill(isCurrent ? ObsidianPalette.cyan.opacity(0.14) : ObsidianPalette.subtleFill)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 8)
-                            .stroke(isCurrent ? ObsidianPalette.cyan.opacity(0.65) : Color.white.opacity(0.14), lineWidth: 1)
+                            .stroke(isCurrent ? ObsidianPalette.cyan.opacity(0.65) : ObsidianPalette.hairlineStrong, lineWidth: 1)
                     )
                 }
                 .buttonStyle(.plain)
@@ -481,7 +481,7 @@ struct SSHOnboardingSheetView: View {
                                         }
                                         .padding(8)
                                         .background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 8))
-                                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.14), lineWidth: 1))
+                                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(ObsidianPalette.hairlineStrong, lineWidth: 1))
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -503,7 +503,7 @@ struct SSHOnboardingSheetView: View {
                                 .font(.system(size: 12, design: .monospaced))
                                 .padding(8)
                                 .background(ObsidianPalette.terminalBg, in: RoundedRectangle(cornerRadius: 7))
-                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.14), lineWidth: 1))
+                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(ObsidianPalette.hairlineStrong, lineWidth: 1))
                         }
                         VStack(alignment: .leading, spacing: 4) {
                             Text("SSH Endpoint (user@host[:port])")
@@ -514,7 +514,7 @@ struct SSHOnboardingSheetView: View {
                                 .font(.system(size: 12, design: .monospaced))
                                 .padding(8)
                                 .background(ObsidianPalette.terminalBg, in: RoundedRectangle(cornerRadius: 7))
-                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.14), lineWidth: 1))
+                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(ObsidianPalette.hairlineStrong, lineWidth: 1))
                         }
                     }
 
@@ -585,7 +585,7 @@ struct SSHOnboardingSheetView: View {
                                     .font(.system(size: 12, design: .monospaced))
                                     .padding(8)
                                     .background(ObsidianPalette.terminalBg, in: RoundedRectangle(cornerRadius: 7))
-                                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.14), lineWidth: 1))
+                                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(ObsidianPalette.hairlineStrong, lineWidth: 1))
                                     .onSubmit {
                                         if !model.isBusy && !model.passwordInput.isEmpty {
                                             Task { await model.installDedicatedKeyWithPassword() }
@@ -604,7 +604,7 @@ struct SSHOnboardingSheetView: View {
                         }
                         .padding(9)
                         .background(Color.black.opacity(0.26), in: RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.10), lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(ObsidianPalette.hairline, lineWidth: 1))
 
                         if !model.dedicatedPublicKey.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
@@ -670,7 +670,7 @@ struct SSHOnboardingSheetView: View {
                             }
                             .padding(9)
                             .background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.10), lineWidth: 1))
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(ObsidianPalette.hairline, lineWidth: 1))
                         }
                     }
                 } else {
@@ -718,7 +718,7 @@ struct SSHOnboardingSheetView: View {
                         .font(.system(size: 12, design: .monospaced))
                         .padding(8)
                         .background(ObsidianPalette.terminalBg, in: RoundedRectangle(cornerRadius: 7))
-                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.14), lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(ObsidianPalette.hairlineStrong, lineWidth: 1))
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
@@ -913,7 +913,7 @@ struct RemoteSSHLiveViewportCard: View {
                 .frame(maxWidth: 460)
                 .padding(10)
                 .background(Color.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 9))
-                .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.white.opacity(0.12), lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(ObsidianPalette.hairlineStrong, lineWidth: 1))
             }
 
             HStack(spacing: 10) {
@@ -994,6 +994,19 @@ struct RemoteSSHLiveViewportCard: View {
                 }
 
                 HStack(spacing: 10) {
+                    if sshConnectionManager.isWindowsTarget {
+                        ObsidianActionButton(
+                            title: sshConnectionManager.isDismissingWindowsCurtain ? "Sending Dismiss…" : "Dismiss Lock Screen Curtain",
+                            symbol: "rectangle.portrait.and.arrow.right",
+                            tint: ObsidianPalette.cyan,
+                            filled: true,
+                            compact: true
+                        ) {
+                            Task { await sshConnectionManager.dismissWindowsLockCurtain() }
+                        }
+                        .disabled(sshConnectionManager.isDismissingWindowsCurtain || sshConnectionManager.isWakingDisplay)
+                    }
+
                     if sshConnectionManager.virtualDesktopAvailable {
                         Button {
                             Task { await sshConnectionManager.switchDesktopMode(to: .virtualDesktop) }
@@ -1041,7 +1054,7 @@ struct RemoteSSHLiveViewportCard: View {
                             .font(.system(size: 11, design: .monospaced))
                             .padding(7)
                             .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.14), lineWidth: 1))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(ObsidianPalette.hairlineStrong, lineWidth: 1))
 
                         Button {
                             let pw = sshConnectionManager.oneTimeSudoPasswordInput
@@ -1055,9 +1068,29 @@ struct RemoteSSHLiveViewportCard: View {
                     }
                     .frame(maxWidth: 460)
                 }
+
+                if sshConnectionManager.isWindowsTarget {
+                    VStack(spacing: 6) {
+                        if let curtainStatus = sshConnectionManager.windowsCurtainStatusMessage {
+                            Text(curtainStatus)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(ObsidianPalette.cyan)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Text("Note: Typing your Windows password into the Winlogon secure desktop requires local unlock or Microsoft RDP (Windows UIPI blocks unelevated SendInput bypasses).")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: 500)
+                }
             }
             .padding(24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            waylandWlrootsInputBanner
 
             desktopBottomStatusBar
         }
@@ -1156,7 +1189,7 @@ struct RemoteSSHLiveViewportCard: View {
                             .font(.system(size: 11, design: .monospaced))
                             .padding(7)
                             .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.14), lineWidth: 1))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(ObsidianPalette.hairlineStrong, lineWidth: 1))
 
                         Button {
                             let pw = sshConnectionManager.oneTimeSudoPasswordInput
@@ -1176,7 +1209,7 @@ struct RemoteSSHLiveViewportCard: View {
                             .font(.system(size: 11, design: .monospaced))
                             .padding(7)
                             .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.14), lineWidth: 1))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(ObsidianPalette.hairlineStrong, lineWidth: 1))
 
                         Button {
                             let pw = sshConnectionManager.oneTimeSudoPasswordInput
@@ -1198,6 +1231,8 @@ struct RemoteSSHLiveViewportCard: View {
             }
             .padding(24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            waylandWlrootsInputBanner
 
             desktopBottomStatusBar
         }
@@ -1245,7 +1280,7 @@ struct RemoteSSHLiveViewportCard: View {
                                 .font(.system(size: 11, design: .monospaced))
                                 .padding(7)
                                 .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
-                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.14), lineWidth: 1))
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(ObsidianPalette.hairlineStrong, lineWidth: 1))
 
                             Button {
                                 let pw = sshConnectionManager.oneTimeSudoPasswordInput
@@ -1477,6 +1512,8 @@ struct RemoteSSHLiveViewportCard: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
+            waylandWlrootsInputBanner
+
             desktopBottomStatusBar
         }
     }
@@ -1511,6 +1548,16 @@ struct RemoteSSHLiveViewportCard: View {
                     .padding(.horizontal, 5)
                     .padding(.vertical, 2)
                     .background(backendTint.opacity(0.16), in: Capsule())
+                if sshConnectionManager.rotationDegrees != 0 {
+                    Text("\(sshConnectionManager.rotationDegrees)°")
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(ObsidianPalette.cyan)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(ObsidianPalette.cyan.opacity(0.14), in: Capsule())
+                }
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 6) {
                         if sshConnectionManager.capabilities.gui && sshConnectionManager.displayState == .active {
@@ -1624,8 +1671,139 @@ struct RemoteSSHLiveViewportCard: View {
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.10), lineWidth: 1))
+        .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(ObsidianPalette.hairline, lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private var waylandWlrootsInputBanner: some View {
+        if sshConnectionManager.displayBackend == .waylandWlroots
+            && (!sshConnectionManager.waylandPointerReady || !sshConnectionManager.wtypeAvailable) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(ObsidianPalette.amber)
+
+                    HStack(spacing: 6) {
+                        waylandStatusPill(
+                            title: sshConnectionManager.wtypeAvailable ? "Keyboard (wtype): Ready" : "Keyboard (wtype): Missing",
+                            ready: sshConnectionManager.wtypeAvailable
+                        )
+                        waylandStatusPill(
+                            title: sshConnectionManager.waylandPointerReady ? "Pointer (ydotoold): Ready" : "Pointer (ydotoold): Needed",
+                            ready: sshConnectionManager.waylandPointerReady
+                        )
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if !sshConnectionManager.wtypeAvailable {
+                        ObsidianActionButton(
+                            title: sshConnectionManager.isInstallingWtype ? "Installing wtype…" : "Install wtype",
+                            symbol: "keyboard.badge.ellipsis",
+                            tint: ObsidianPalette.cyan,
+                            filled: true,
+                            compact: true
+                        ) {
+                            Task { await sshConnectionManager.installWtype(sudoPassword: nil) }
+                        }
+                        .disabled(sshConnectionManager.isInstallingWtype || sshConnectionManager.isInstallingYdotool)
+                    }
+
+                    if !sshConnectionManager.waylandPointerReady {
+                        ObsidianActionButton(
+                            title: sshConnectionManager.isInstallingYdotool ? "Starting ydotool…" : "Install & Start ydotool",
+                            symbol: "wrench.and.screwdriver.fill",
+                            tint: ObsidianPalette.amber,
+                            filled: true,
+                            compact: true
+                        ) {
+                            Task { await sshConnectionManager.installAndStartYdotool(sudoPassword: nil) }
+                        }
+                        .disabled(sshConnectionManager.isInstallingYdotool || sshConnectionManager.isInstallingWtype)
+                    }
+
+                    if sshConnectionManager.virtualDesktopAvailable {
+                        ObsidianActionButton(
+                            title: "Virtual Desktop",
+                            symbol: "rectangle.stack.badge.play",
+                            tint: ObsidianPalette.emerald,
+                            compact: true
+                        ) {
+                            Task { await sshConnectionManager.switchDesktopMode(to: .virtualDesktop) }
+                        }
+                        .disabled(sshConnectionManager.isSwitchingDisplayMode)
+                    }
+                }
+
+                if let status = sshConnectionManager.guiToolsProvisionStatus {
+                    Text(status)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(ObsidianPalette.cyan)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if sshConnectionManager.needsSudoPasswordForWtype || sshConnectionManager.needsSudoPasswordForYdotool {
+                    let isForWtype = sshConnectionManager.needsSudoPasswordForWtype
+                    HStack(spacing: 8) {
+                        SecureField(
+                            isForWtype
+                                ? "One-time sudo password to install wtype (never saved)"
+                                : "One-time sudo password to install/start ydotoold (never saved)",
+                            text: $sshConnectionManager.oneTimeSudoPasswordInput
+                        )
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .padding(6)
+                        .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(ObsidianPalette.hairlineStrong, lineWidth: 1))
+                        ObsidianActionButton(
+                            title: isForWtype ? "Install wtype" : "Install & Start",
+                            tint: isForWtype ? ObsidianPalette.cyan : ObsidianPalette.amber,
+                            filled: true,
+                            compact: true
+                        ) {
+                            let pw = sshConnectionManager.oneTimeSudoPasswordInput
+                            Task {
+                                if isForWtype {
+                                    await sshConnectionManager.installWtype(sudoPassword: pw)
+                                } else {
+                                    await sshConnectionManager.installAndStartYdotool(sudoPassword: pw)
+                                }
+                            }
+                        }
+                        .disabled(
+                            sshConnectionManager.isInstallingWtype
+                            || sshConnectionManager.isInstallingYdotool
+                            || sshConnectionManager.oneTimeSudoPasswordInput.isEmpty
+                        )
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(ObsidianPalette.amber.opacity(0.10))
+            .overlay(alignment: .top) { Divider().overlay(ObsidianPalette.amber.opacity(0.25)) }
+        }
+    }
+
+    private func waylandStatusPill(title: String, ready: Bool) -> some View {
+        let pillColor = ready ? ObsidianPalette.emerald : ObsidianPalette.amber
+        return HStack(spacing: 4) {
+            Circle()
+                .fill(pillColor)
+                .frame(width: 5, height: 5)
+            Text(title)
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(pillColor)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(pillColor.opacity(0.14), in: Capsule())
+        .overlay(Capsule().stroke(pillColor.opacity(0.35), lineWidth: 1))
     }
 
     private var statusColor: Color {
@@ -1692,6 +1870,13 @@ private final class RemoteSSHInteractiveNSView: NSView {
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { isInputEnabled }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard isInputEnabled, bounds.contains(convert(point, from: superview)) else {
+            return nil
+        }
+        return self
+    }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         isInputEnabled
@@ -1761,6 +1946,15 @@ private final class RemoteSSHInteractiveNSView: NSView {
         window?.makeFirstResponder(self)
         let pt = convert(event.locationInWindow, from: nil)
         guard let remotePt = mapViewPointToRemoteLogical(pt) else { return }
+        if event.modifierFlags.contains(.control) {
+            pendingSingleClickWorkItem?.cancel()
+            pendingSingleClickWorkItem = nil
+            dragStartViewPoint = nil
+            dragStartRemotePoint = nil
+            didExceedDragThreshold = false
+            onClick?(remotePt, "right")
+            return
+        }
         pendingSingleClickWorkItem?.cancel()
         pendingSingleClickWorkItem = nil
         if event.clickCount >= 2 {
@@ -1893,6 +2087,36 @@ private final class RemoteSSHInteractiveNSView: NSView {
         if let chars = event.characters, !chars.isEmpty {
             onType?(chars, false)
         }
+    }
+}
+
+#if arch(arm64)
+import Virtualization
+#endif
+
+/// Shared responder/hit-test guard preventing desktop focus cleanup and shortcut monitors
+/// from stealing mouse or keyboard input out of live SSH or Agent VM display views.
+@MainActor
+enum DirectControlFocusHelper {
+    static func isDirectControlView(_ view: NSView?) -> Bool {
+        var cursor = view
+        while let current = cursor {
+            if current is RemoteSSHInteractiveNSView {
+                return true
+            }
+            #if arch(arm64)
+            if current is VZVirtualMachineView || current is AgentVMDisplayContainerNSView {
+                return true
+            }
+            #endif
+            cursor = current.superview
+        }
+        return false
+    }
+
+    static func isDirectControlResponder(_ responder: NSResponder?) -> Bool {
+        guard let view = responder as? NSView else { return false }
+        return isDirectControlView(view)
     }
 }
 

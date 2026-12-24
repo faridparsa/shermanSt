@@ -272,8 +272,113 @@ final class SSHGuestTransport: GuestTransport, @unchecked Sendable {
         """
     }
 
+    /// Strips/decodes PowerShell `#< CLIXML` `<Objs>` error serialization into readable plain-text lines.
+    static func sanitizePowerShellCLIXML(_ raw: String) -> String {
+        let trimmedRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedRaw.contains("<Objs") || trimmedRaw.contains("#< CLIXML") else {
+            return trimmedRaw
+        }
+
+        // Remove the PowerShell CLIXML header marker.
+        var working = trimmedRaw
+            .replacingOccurrences(of: "#< CLIXML", with: "\n")
+
+        var plainPrefix = ""
+        if let objsRange = working.range(of: "<Objs") {
+            let before = working[..<objsRange.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !before.isEmpty {
+                plainPrefix = before
+            }
+            working = String(working[objsRange.lowerBound...])
+        }
+
+        func decodeCLIXMLEscapings(_ value: String) -> String {
+            var s = value
+                .replacingOccurrences(of: "&lt;", with: "<")
+                .replacingOccurrences(of: "&gt;", with: ">")
+                .replacingOccurrences(of: "&amp;", with: "&")
+                .replacingOccurrences(of: "&quot;", with: "\"")
+                .replacingOccurrences(of: "&apos;", with: "'")
+            if let hexRegex = try? NSRegularExpression(pattern: "_x([0-9A-Fa-f]{4})_") {
+                let ns = s as NSString
+                let matches = hexRegex.matches(in: s, range: NSRange(location: 0, length: ns.length))
+                if !matches.isEmpty {
+                    var out = ""
+                    var cursor = 0
+                    for match in matches {
+                        if match.range.location > cursor {
+                            out += ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+                        }
+                        let hexStr = ns.substring(with: match.range(at: 1))
+                        if let codeUnit = UInt32(hexStr, radix: 16),
+                           let scalar = UnicodeScalar(codeUnit) {
+                            if codeUnit != 0x000D {
+                                out.unicodeScalars.append(scalar)
+                            }
+                        }
+                        cursor = match.range.location + match.range.length
+                    }
+                    if cursor < ns.length {
+                        out += ns.substring(from: cursor)
+                    }
+                    s = out
+                }
+            }
+            return s
+        }
+
+        func extractTagBodies(pattern: String, in text: String) -> [String] {
+            guard let regex = try? NSRegularExpression(
+                pattern: pattern,
+                options: [.dotMatchesLineSeparators]
+            ) else { return [] }
+            let ns = text as NSString
+            let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            var lines: [String] = []
+            for m in matches where m.numberOfRanges > 1 {
+                let rawBody = ns.substring(with: m.range(at: 1))
+                let decoded = decodeCLIXMLEscapings(rawBody)
+                for part in decoded.components(separatedBy: .newlines) {
+                    let line = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !line.isEmpty {
+                        lines.append(line)
+                    }
+                }
+            }
+            return lines
+        }
+
+        var extracted = extractTagBodies(pattern: "<S(?:\\s+[^>]*)?>(.*?)</S>", in: working)
+        if extracted.isEmpty {
+            extracted = extractTagBodies(pattern: "<ToString>(.*?)</ToString>", in: working)
+        }
+        if extracted.isEmpty {
+            let stripped = working.replacingOccurrences(
+                of: "<[^>]+>",
+                with: " ",
+                options: .regularExpression
+            )
+            let fallback = decodeCLIXMLEscapings(stripped)
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            extracted = fallback
+        }
+
+        var combined: [String] = []
+        if !plainPrefix.isEmpty {
+            combined.append(plainPrefix)
+        }
+        for line in extracted {
+            if combined.last != line {
+                combined.append(line)
+            }
+        }
+        return combined.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func classifySSHFailure(stderr: String, exitCode: Int32) -> (code: RemoteTargetErrorCode, message: String) {
-        let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = sanitizePowerShellCLIXML(stderr)
         let lower = trimmed.lowercased()
         if lower.contains("host key verification failed") ||
             lower.contains("remote host identification has changed") ||

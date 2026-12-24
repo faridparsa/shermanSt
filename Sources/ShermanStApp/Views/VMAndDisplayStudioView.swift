@@ -174,11 +174,31 @@ struct VMAndDisplayStudioView: View {
                 model.forceSyncDrafts(from: vm)
             }
         }
-        .sheet(isPresented: $model.isShowingCreateSheet) {
-            VMCreateCatalogSheetView(
-                agentVMManager: agentVMManager,
-                onDismiss: { model.isShowingCreateSheet = false }
-            )
+        .onChange(of: model.isShowingCreateSheet) { _, presented in
+            if presented {
+                ObsidianFloatingWindowRegistry.shared.present(
+                    id: "vm-create-catalog",
+                    title: "Create Agent VM",
+                    subtitle: "UTILITY WINDOW",
+                    symbolName: "macpro.gen3",
+                    accentColor: ObsidianPalette.cyan,
+                    defaultSize: CGSize(width: 680, height: 600),
+                    minSize: CGSize(width: 600, height: 500),
+                    onDidClose: {
+                        model.isShowingCreateSheet = false
+                    }
+                ) { closeFn in
+                    VMCreateCatalogSheetView(
+                        agentVMManager: agentVMManager,
+                        onDismiss: {
+                            model.isShowingCreateSheet = false
+                            closeFn()
+                        }
+                    )
+                }
+            } else {
+                ObsidianFloatingWindowRegistry.shared.close(id: "vm-create-catalog")
+            }
         }
         #endif
     }
@@ -340,7 +360,7 @@ struct VMAndDisplayStudioView: View {
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(ObsidianPalette.terminalBg, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ObsidianPalette.hairline, lineWidth: 1))
 
                 if !agentVMManager.storageInfo.isMounted {
                     Label("Drive '\(agentVMManager.storageInfo.volumeName)' is currently unmounted. Connect it or select another location.", systemImage: "exclamationmark.octagon.fill")
@@ -505,7 +525,7 @@ struct VMAndDisplayStudioView: View {
         .padding(9)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(ObsidianPalette.terminalBg, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ObsidianPalette.hairline, lineWidth: 1))
     }
 
     private var multiVMManagerCard: some View {
@@ -643,7 +663,7 @@ struct VMAndDisplayStudioView: View {
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(isSelected ? ObsidianPalette.cyan.opacity(0.55) : Color.white.opacity(0.09), lineWidth: 1)
+                            .strokeBorder(isSelected ? ObsidianPalette.cyan.opacity(0.55) : ObsidianPalette.hairline, lineWidth: 1)
                     )
                     .contentShape(Rectangle())
                 }
@@ -785,7 +805,7 @@ struct VMAndDisplayStudioView: View {
                 }
             }
 
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(ObsidianPalette.hairline)
 
             switch model.inspectorTab {
             case .overview:
@@ -959,7 +979,7 @@ struct VMAndDisplayStudioView: View {
             }
             .padding(10)
             .background(ObsidianPalette.canvas.opacity(0.45), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(ObsidianPalette.hairline, lineWidth: 1))
         }
     }
 
@@ -1013,8 +1033,8 @@ struct VMAndDisplayStudioView: View {
                         .buttonStyle(.obsidian(tint: ObsidianPalette.crimson, compact: true))
                     }
                     .padding(8)
-                    .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+                    .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(ObsidianPalette.hairline, lineWidth: 1))
                 }
             }
         }
@@ -1165,7 +1185,7 @@ private struct RemoteSSHStudioPanel: View {
                                 )
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                        .strokeBorder(isSelected ? ObsidianPalette.emerald.opacity(0.55) : Color.white.opacity(0.09), lineWidth: 1)
+                                        .strokeBorder(isSelected ? ObsidianPalette.emerald.opacity(0.55) : ObsidianPalette.hairline, lineWidth: 1)
                                 )
                                 .contentShape(Rectangle())
                             }
@@ -1374,8 +1394,8 @@ private struct RemoteSSHStudioPanel: View {
             }
             .padding(9)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+            .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ObsidianPalette.hairline, lineWidth: 1))
 
             if let fingerprint = profile.hostKeySHA256, !fingerprint.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
@@ -1388,10 +1408,10 @@ private struct RemoteSSHStudioPanel: View {
                 }
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 7))
+                .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 7))
             }
 
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(ObsidianPalette.hairline)
 
             HStack(spacing: 8) {
                 Button {
@@ -1463,7 +1483,7 @@ private struct ObsidianStudioMetricPill: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .background(ObsidianPalette.subtleFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(color.opacity(0.28), lineWidth: 1))
     }
 }

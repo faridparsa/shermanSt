@@ -39,7 +39,7 @@ final class GitHubReleaseUpdateChecker: ObservableObject {
            !short.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return short
         }
-        return "1.3.0"
+        return "1.4.1"
     }
 
     var recommendedDMGAsset: GitHubReleaseAsset? {

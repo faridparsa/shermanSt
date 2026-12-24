@@ -69,8 +69,8 @@ struct MissionControlOverlayView: View {
                             .font(.system(size: 11, weight: .semibold))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
-                            .background(active ? ObsidianPalette.cyan.opacity(0.24) : Color.white.opacity(0.08), in: Capsule())
-                            .overlay(Capsule().strokeBorder(active ? ObsidianPalette.cyan.opacity(0.7) : Color.white.opacity(0.18), lineWidth: 1))
+                            .background(active ? ObsidianPalette.cyan.opacity(0.24) : ObsidianPalette.hoverFill, in: Capsule())
+                            .overlay(Capsule().strokeBorder(active ? ObsidianPalette.cyan.opacity(0.7) : ObsidianPalette.hairlineStrong, lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                 }
@@ -97,8 +97,8 @@ struct MissionControlOverlayView: View {
                     }
                     .padding(.horizontal, 11)
                     .padding(.vertical, 6)
-                    .background(active ? ObsidianPalette.emerald.opacity(0.22) : Color.white.opacity(0.08), in: Capsule())
-                    .overlay(Capsule().strokeBorder(active ? ObsidianPalette.emerald.opacity(0.65) : Color.white.opacity(0.18), lineWidth: 1))
+                    .background(active ? ObsidianPalette.emerald.opacity(0.22) : ObsidianPalette.hoverFill, in: Capsule())
+                    .overlay(Capsule().strokeBorder(active ? ObsidianPalette.emerald.opacity(0.65) : ObsidianPalette.hairlineStrong, lineWidth: 1))
                 }
 
                 if model.isShowingSaveField {
