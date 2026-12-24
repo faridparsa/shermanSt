@@ -1013,3 +1013,165 @@ label:focus-visible,
   background: rgba(34, 211, 238, 0.18);
   color: #67e8f9;
 }
+
+/* Site theme toggle in header */
+.nav-end {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.theme-toggle {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--border-strong);
+  gap: 2px;
+}
+.theme-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+.theme-btn:hover {
+  color: var(--text);
+}
+.theme-btn.active {
+  background: var(--cyan-soft);
+  color: var(--cyan);
+}
+
+/* Light theme matching Sherman St light appearance */
+:root[data-theme="light"] {
+  --bg: #eef3f8;
+  --bg-elevated: #f8fafc;
+  --panel: rgba(255, 255, 255, 0.86);
+  --panel-solid: #ffffff;
+  --panel-hover: #f1f5f9;
+  --border: #cbd5e1;
+  --border-strong: #94a3b8;
+  --text: #0f172a;
+  --text-muted: #475569;
+  --text-dim: #64748b;
+  --emerald: #059669;
+  --emerald-soft: rgba(5, 150, 105, 0.12);
+  --cyan: #0284c7;
+  --cyan-soft: rgba(2, 132, 199, 0.12);
+}
+
+:root[data-theme="light"] body {
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(circle at 20% 0%, rgba(5, 150, 105, 0.08), transparent 44%),
+    radial-gradient(circle at 82% 8%, rgba(2, 132, 199, 0.08), transparent 40%);
+}
+
+:root[data-theme="light"] code {
+  background: rgba(2, 132, 199, 0.08);
+  border-color: rgba(2, 132, 199, 0.22);
+  color: #0369a1;
+}
+
+:root[data-theme="light"] .site-header {
+  background: rgba(248, 250, 252, 0.88);
+  border-bottom-color: var(--border);
+}
+
+:root[data-theme="light"] .menu-btn,
+:root[data-theme="light"] .drawer-close {
+  background: rgba(15, 23, 42, 0.05);
+  color: var(--text);
+}
+
+:root[data-theme="light"] .client-chip {
+  background: rgba(15, 23, 42, 0.04);
+  border-color: var(--border);
+  color: var(--text-muted);
+}
+
+:root[data-theme="light"] .hero-panel {
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.92), rgba(241, 245, 249, 0.92));
+  border-color: var(--border);
+}
+
+:root[data-theme="light"] .showcase-tabs,
+:root[data-theme="light"] .showcase-frame {
+  background: rgba(255, 255, 255, 0.92);
+  border-color: var(--border);
+}
+
+:root[data-theme="light"] .showcase-stage {
+  background: #e2e8f0;
+}
+
+:root[data-theme="light"] .tab-btn {
+  background: rgba(15, 23, 42, 0.04);
+  color: var(--text-muted);
+}
+
+:root[data-theme="light"] .tab-btn.active {
+  background: var(--cyan-soft);
+  color: var(--cyan);
+}
+
+:root[data-theme="light"] .arch-step,
+:root[data-theme="light"] .arch-diagram {
+  background: rgba(255, 255, 255, 0.9);
+  border-color: var(--border);
+}
+
+:root[data-theme="light"] .code-row pre {
+  background: #e2e8f0;
+  color: #0f172a;
+  border-color: var(--border);
+}
+
+:root[data-theme="light"] .theme-toggle,
+:root[data-theme="light"] .mode-toggle {
+  background: rgba(15, 23, 42, 0.06);
+  border-color: var(--border);
+}
+
+:root[data-theme="light"] .theme-btn,
+:root[data-theme="light"] .mode-btn {
+  color: var(--text-muted);
+}
+
+:root[data-theme="light"] .theme-btn:hover,
+:root[data-theme="light"] .mode-btn:hover {
+  color: var(--text);
+}
+
+:root[data-theme="light"] .theme-btn.active,
+:root[data-theme="light"] .mode-btn.active {
+  background: var(--cyan-soft);
+  color: var(--cyan);
+}
+
+:root[data-theme="light"] .site-footer {
+  background: rgba(248, 250, 252, 0.85);
+  border-top-color: var(--border);
+}
+
+:root[data-theme="light"] .drawer-backdrop {
+  background: rgba(15, 23, 42, 0.35);
+}
+
+:root[data-theme="light"] .lightbox-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.72);
+}
+
+@media (max-width: 520px) {
+  .theme-btn {
+    padding: 3px 8px;
+    font-size: 0.7rem;
+  }
+}

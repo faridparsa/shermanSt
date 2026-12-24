@@ -7,6 +7,19 @@
   <meta name="description" content="Connect Claude, ChatGPT, Codex, Gemini, and local AI models to your Mac, an off-screen Virtual Display, isolated VMs, or remote SSH machines with one local control plane." />
   <link rel="icon" type="image/png" href="img/app-icon.png" />
   <link rel="stylesheet" href="styles.css" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("shermanst-site-theme");
+        var mode = saved === "light" || saved === "dark"
+          ? saved
+          : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+        document.documentElement.setAttribute("data-theme", mode);
+      } catch (e) {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    })();
+  </script>
 </head>
 <body>
   <canvas id="atmosphere-canvas" aria-hidden="true"></canvas>
@@ -39,6 +52,10 @@
         </nav>
 
         <div class="nav-end">
+          <div class="theme-toggle" role="group" aria-label="Site color theme">
+            <button id="site-theme-dark" class="theme-btn" type="button" aria-pressed="true" data-theme-choice="dark">Dark</button>
+            <button id="site-theme-light" class="theme-btn" type="button" aria-pressed="false" data-theme-choice="light">Light</button>
+          </div>
           <a class="nav-cta" href="https://github.com/faridparsa/shermanSt/releases/latest">Download</a>
         </div>
       </div>

@@ -174,11 +174,11 @@
 
           const clampedAlpha = Math.min(shockBoost > 0.12 ? 0.88 : 0.58, alpha);
           if (shockBoost > 0.16) {
-            ctx.fillStyle = "rgba(52, 211, 153, " + clampedAlpha.toFixed(3) + ")";
+            ctx.fillStyle = (document.documentElement.getAttribute("data-theme") === "light" ? "rgba(5, 150, 105, " : "rgba(52, 211, 153, ") + clampedAlpha.toFixed(3) + ")";
           } else if (hoverMix > 0.18) {
-            ctx.fillStyle = "rgba(34, 211, 238, " + clampedAlpha.toFixed(3) + ")";
+            ctx.fillStyle = (document.documentElement.getAttribute("data-theme") === "light" ? "rgba(2, 132, 199, " : "rgba(34, 211, 238, ") + clampedAlpha.toFixed(3) + ")";
           } else {
-            ctx.fillStyle = "rgba(147, 166, 189, " + clampedAlpha.toFixed(3) + ")";
+            ctx.fillStyle = (document.documentElement.getAttribute("data-theme") === "light" ? "rgba(100, 116, 139, " : "rgba(147, 166, 189, ") + clampedAlpha.toFixed(3) + ")";
           }
           ctx.fillText(".", cx, cy);
         }
@@ -252,8 +252,26 @@
   const lightboxImg = document.getElementById("lightbox-img");
   const lightboxCaption = document.getElementById("lightbox-caption");
 
-  let currentMode = "dark";
+  const siteThemeButtons = Array.from(document.querySelectorAll(".theme-btn"));
   const modeButtons = Array.from(document.querySelectorAll(".mode-btn"));
+  const initialTheme = document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
+  let currentMode = initialTheme;
+
+  function syncModeButtons(mode) {
+    modeButtons.forEach((b) => {
+      const active = b.dataset.mode === mode;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  }
+
+  function syncThemeButtons(theme) {
+    siteThemeButtons.forEach((b) => {
+      const active = b.dataset.themeChoice === theme;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  }
 
   function updateShowcaseImage(btn) {
     if (!btn) return;
@@ -261,6 +279,25 @@
     stageImg.src = base ? `img/${base}-${currentMode}.png` : btn.dataset.src;
     stageImg.alt = `${btn.dataset.alt} (${currentMode} mode)`;
     captionEl.textContent = btn.dataset.caption;
+  }
+
+  function applyScreenshotMode(mode) {
+    currentMode = mode === "light" ? "light" : "dark";
+    syncModeButtons(currentMode);
+    const activeTab = tabs.find((t) => t.classList.contains("active")) || tabs[0];
+    updateShowcaseImage(activeTab);
+  }
+
+  function applySiteTheme(theme, persist) {
+    const next = theme === "light" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    syncThemeButtons(next);
+    if (persist) {
+      try {
+        localStorage.setItem("shermanst-site-theme", next);
+      } catch (e) {}
+    }
+    applyScreenshotMode(next);
   }
 
   function selectTab(btn, moveFocus) {
@@ -279,18 +316,35 @@
     }
   }
 
-  modeButtons.forEach((mBtn) => {
-    mBtn.addEventListener("click", () => {
-      currentMode = mBtn.dataset.mode === "light" ? "light" : "dark";
-      modeButtons.forEach((b) => {
-        const active = b === mBtn;
-        b.classList.toggle("active", active);
-        b.setAttribute("aria-pressed", active ? "true" : "false");
-      });
-      const activeTab = tabs.find((t) => t.classList.contains("active")) || tabs[0];
-      updateShowcaseImage(activeTab);
+  // Sync initial UI state with active theme on load
+  syncThemeButtons(initialTheme);
+  applyScreenshotMode(initialTheme);
+
+  siteThemeButtons.forEach((tBtn) => {
+    tBtn.addEventListener("click", () => {
+      applySiteTheme(tBtn.dataset.themeChoice, true);
     });
   });
+
+  modeButtons.forEach((mBtn) => {
+    mBtn.addEventListener("click", () => {
+      applyScreenshotMode(mBtn.dataset.mode);
+    });
+  });
+
+  if (window.matchMedia) {
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    const onSystemChange = (e) => {
+      try {
+        const saved = localStorage.getItem("shermanst-site-theme");
+        if (saved === "light" || saved === "dark") return;
+      } catch (err) {}
+      applySiteTheme(e.matches ? "light" : "dark", false);
+    };
+    if (mq.addEventListener) {
+      mq.addEventListener("change", onSystemChange);
+    }
+  }
 
   tabs.forEach((btn, idx) => {
     btn.addEventListener("click", () => selectTab(btn, false));
