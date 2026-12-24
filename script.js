@@ -252,6 +252,17 @@
   const lightboxImg = document.getElementById("lightbox-img");
   const lightboxCaption = document.getElementById("lightbox-caption");
 
+  let currentMode = "dark";
+  const modeButtons = Array.from(document.querySelectorAll(".mode-btn"));
+
+  function updateShowcaseImage(btn) {
+    if (!btn) return;
+    const base = btn.dataset.base;
+    stageImg.src = base ? `img/${base}-${currentMode}.png` : btn.dataset.src;
+    stageImg.alt = `${btn.dataset.alt} (${currentMode} mode)`;
+    captionEl.textContent = btn.dataset.caption;
+  }
+
   function selectTab(btn, moveFocus) {
     tabs.forEach((t) => {
       const isSelected = t === btn;
@@ -262,13 +273,24 @@
     if (showcasePanel && btn.id) {
       showcasePanel.setAttribute("aria-labelledby", btn.id);
     }
-    stageImg.src = btn.dataset.src;
-    stageImg.alt = btn.dataset.alt;
-    captionEl.textContent = btn.dataset.caption;
+    updateShowcaseImage(btn);
     if (moveFocus) {
       btn.focus();
     }
   }
+
+  modeButtons.forEach((mBtn) => {
+    mBtn.addEventListener("click", () => {
+      currentMode = mBtn.dataset.mode === "light" ? "light" : "dark";
+      modeButtons.forEach((b) => {
+        const active = b === mBtn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+      const activeTab = tabs.find((t) => t.classList.contains("active")) || tabs[0];
+      updateShowcaseImage(activeTab);
+    });
+  });
 
   tabs.forEach((btn, idx) => {
     btn.addEventListener("click", () => selectTab(btn, false));

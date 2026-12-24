@@ -71,19 +71,26 @@
           </div>
 
           <div class="showcase" aria-label="Application screenshots">
-            <div class="showcase-tabs no-scrollbar" role="tablist" aria-label="Workspace screenshots">
-              <button id="tab-live" class="tab-btn active" role="tab" aria-selected="true" aria-controls="showcase-panel" tabindex="0" data-src="img/screen-telemetry.png" data-alt="Sherman St live screen feed, terminal, and governance telemetry" data-caption="Watch AI work on an off-screen Virtual Display while your main monitor stays free.">Live workspace</button>
-              <button id="tab-projects" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-src="img/screen-workspace.png" data-alt="Sherman St screen feed, terminal, and projects workspace" data-caption="Organize work into project folders with saved screenshots and traces.">Projects &amp; runs</button>
-              <button id="tab-terminal" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-src="img/screen-projects.png" data-alt="Sherman St projects, runs, and structured terminal" data-caption="Inspect every command, file edit, and step outcome from one timeline.">Structured terminal</button>
-              <button id="tab-security" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-src="img/screen-security.png" data-alt="Sherman St security monitor, approvals, activity log, and access control" data-caption="Approve sensitive actions locally and set independent rules per AI client and machine.">Security &amp; approvals</button>
-              <button id="tab-connections" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-src="img/screen-vm-connections.png" data-alt="Sherman St VM and Display Studio and AI connections settings" data-caption="Connect desktop clients, local HTTP models, VMs, and remote SSH hosts in one place.">Connections &amp; targets</button>
+            <div class="showcase-controls">
+              <div class="showcase-tabs no-scrollbar" role="tablist" aria-label="Workspace screenshots">
+                <button id="tab-assistant" class="tab-btn active" role="tab" aria-selected="true" aria-controls="showcase-panel" tabindex="0" data-base="assistant-workspace" data-alt="Sherman St on-device Assistant, Live Screen Feed, and Structured Terminal" data-caption="Switch views, run / commands, and inspect permissions offline in the Assistant workspace.">Assistant</button>
+                <button id="tab-telemetry" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-base="telemetry-workspace" data-alt="Sherman St Execution Matrix, Live Screen Feed, Structured Terminal, and Governance Telemetry" data-caption="Watch AI work on an off-screen Virtual Display while your main monitor stays free.">Telemetry</button>
+                <button id="tab-split" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-base="classic-split" data-alt="Sherman St Classic Split mode with target strip, screen feed, and terminal" data-caption="Use the redesigned Classic Split layout with a draggable screen and terminal divider.">Classic Split</button>
+                <button id="tab-security" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-base="security-audit" data-alt="Sherman St Security Monitor, Approvals, Activity Log, and Access Control" data-caption="Approve sensitive actions locally and set independent rules per AI client and machine.">Security &amp; approvals</button>
+                <button id="tab-settings" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-base="settings-appearance" data-alt="Sherman St Settings showing System, Dark, and Light appearance modes" data-caption="Switch between System, Dark, and Light appearance across Settings, Obsidian Desktop, and Classic Split.">Appearance</button>
+                <button id="tab-ssh" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-base="remote-ssh-linux" data-alt="Sherman St Remote SSH Linux Wayland desktop live feed" data-caption="Connect to Linux Wayland, macOS, and Windows hosts over hardened OpenSSH.">Remote SSH</button>
+              </div>
+              <div class="mode-toggle" role="group" aria-label="Screenshot appearance mode">
+                <button id="mode-dark" class="mode-btn active" type="button" aria-pressed="true" data-mode="dark">Dark</button>
+                <button id="mode-light" class="mode-btn" type="button" aria-pressed="false" data-mode="light">Light</button>
+              </div>
             </div>
-            <figure class="showcase-frame" id="showcase-panel" role="tabpanel" aria-labelledby="tab-live">
+            <figure class="showcase-frame" id="showcase-panel" role="tabpanel" aria-labelledby="tab-assistant">
               <button class="showcase-stage" id="showcase-stage" type="button" aria-label="Open full-size screenshot">
-                <img id="showcase-img" src="img/screen-telemetry.png" alt="Sherman St live screen feed, terminal, and governance telemetry" />
+                <img id="showcase-img" src="img/assistant-workspace-dark.png" alt="Sherman St on-device Assistant, Live Screen Feed, and Structured Terminal" />
               </button>
               <figcaption class="showcase-caption-bar">
-                <span id="showcase-caption">Watch AI work on an off-screen Virtual Display while your main monitor stays free.</span>
+                <span id="showcase-caption">Switch views, run / commands, and inspect permissions offline in the Assistant workspace.</span>
                 <span class="zoom-hint">Tap image to expand</span>
               </figcaption>
             </figure>
@@ -109,8 +116,8 @@
               <p>Modern AI apps talk to computers through MCP (Model Context Protocol), a shared standard for local tools. Sherman St runs that bridge for you—connect Claude, ChatGPT, Codex, Gemini, Cursor, VS Code, Windsurf, or local models in one click.</p>
             </article>
             <article class="card">
-              <h3>One app across four environments</h3>
-              <p>Point any AI client at your local Mac, an off-screen Virtual Display, an isolated macOS or ARM64 Linux VM, or a remote SSH machine running macOS, Linux, or Windows.</p>
+              <h3>Dark, Light, and System modes plus an on-device Assistant</h3>
+              <p>Switch the full app between System, Dark, and Light appearance. Use the offline Assistant for <code>.</code> navigation commands, <code>/</code> action commands, 8 dock-aware layouts, <code>.ssconfig</code> backups, and the <code>shermanst</code> CLI.</p>
             </article>
             <article class="card">
               <h3>Independent rules per client and machine</h3>
@@ -368,14 +375,14 @@
           <div class="mobile-cards">
             <article class="card mobile-card">
               <div class="mobile-card-head">
-                <h3>29 core invariant suites</h3>
+                <h3>34 core invariant suites</h3>
                 <span class="pill">Unit &amp; concurrency</span>
               </div>
-              <p><code>Tests/ShermanStCoreChecks</code> (<code>scripts/verify-core.sh</code>): commit-authority linearizability, replay protection, <code>O_NOFOLLOW</code> containment, profile isolation, browser domain firewall, and audit bundle hashing.</p>
+              <p><code>Tests/ShermanStCoreChecks</code> (<code>scripts/verify-core.sh</code>): commit-authority linearizability, replay protection, <code>O_NOFOLLOW</code> containment, profile isolation, browser domain rules, .ssconfig bundles, admin CLI protocol, policy proposals, deterministic translation, and Assistant command schemas.</p>
             </article>
             <article class="card mobile-card">
               <div class="mobile-card-head">
-                <h3>163 Agent VM &amp; PiP invariants</h3>
+                <h3>180 Agent VM &amp; PiP invariants</h3>
                 <span class="pill">App integration</span>
               </div>
               <p>Target routing, fail-closed VM/SSH isolation, SSH endpoint parsing, display state invariants, and strict-default posture resets.</p>
@@ -389,7 +396,7 @@
             </article>
             <article class="card mobile-card">
               <div class="mobile-card-head">
-                <h3>31 GUI + 21 app/terminal + 19 Linux</h3>
+                <h3>31 GUI + 21 Linux guest</h3>
                 <span class="pill">Policy &amp; guest</span>
               </div>
               <p>Anti-self-approval rules, app allowlists, terminal command classification, and the Python Linux guest agent self-test suite.</p>
@@ -408,12 +415,12 @@
               </thead>
               <tbody>
                 <tr>
-                  <td><strong>29 core invariant suites</strong></td>
+                  <td><strong>34 core invariant suites</strong></td>
                   <td>Automated unit &amp; concurrency checks</td>
-                  <td><code>Tests/ShermanStCoreChecks</code> (<code>scripts/verify-core.sh</code>): commit-authority linearizability, replay protection, <code>O_NOFOLLOW</code> containment, profile isolation, browser domain firewall, and audit bundle hashing.</td>
+                  <td><code>Tests/ShermanStCoreChecks</code> (<code>scripts/verify-core.sh</code>): commit-authority linearizability, replay protection, <code>O_NOFOLLOW</code> containment, profile isolation, browser domain rules, .ssconfig bundles, admin CLI protocol, policy proposals, deterministic translation, and Assistant command schemas.</td>
                 </tr>
                 <tr>
-                  <td><strong>163 Agent VM &amp; PiP invariants</strong></td>
+                  <td><strong>180 Agent VM &amp; PiP invariants</strong></td>
                   <td>Automated app integration checks</td>
                   <td>Target routing, fail-closed VM/SSH isolation, SSH endpoint parsing, display state invariants, and strict-default posture resets.</td>
                 </tr>
@@ -423,7 +430,7 @@
                   <td><code>scripts/verify-mcp-stdio.sh</code> and local MCP E2E harness: JSON-RPC admission, 62-tool catalog (without <code>file.permanent_delete</code>), window filtering, Virtual Display coordinate normalization, and approval bindings.</td>
                 </tr>
                 <tr>
-                  <td><strong>31 GUI + 21 app/terminal + 19 Linux guest checks</strong></td>
+                  <td><strong>31 GUI + 21 Linux guest guest checks</strong></td>
                   <td>Focused policy &amp; guest self-tests</td>
                   <td>Anti-self-approval rules, app allowlists, terminal command classification, and the Python Linux guest agent self-test suite.</td>
                 </tr>
@@ -470,6 +477,7 @@ bash scripts/build-app.sh release</pre>
             <a class="btn btn-primary" href="https://github.com/faridparsa/shermanSt/releases/latest">Download</a>
             <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/releases">All releases</a>
             <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">User guide</a>
+            <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/11-assistant-and-commands.md">Commands</a>
             <a class="btn btn-secondary" href="https://github.com/faridparsa/shermanSt">GitHub repository</a>
           </div>
         </div>
