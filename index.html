@@ -73,24 +73,28 @@
           <div class="showcase" aria-label="Application screenshots">
             <div class="showcase-controls">
               <div class="showcase-tabs no-scrollbar" role="tablist" aria-label="Workspace screenshots">
-                <button id="tab-assistant" class="tab-btn active" role="tab" aria-selected="true" aria-controls="showcase-panel" tabindex="0" data-base="assistant-workspace" data-alt="Sherman St on-device Assistant, Live Screen Feed, and Structured Terminal" data-caption="Switch views, run / commands, and inspect permissions offline in the Assistant workspace.">Assistant</button>
+                <button id="tab-ssh-win" class="tab-btn active" role="tab" aria-selected="true" aria-controls="showcase-panel" tabindex="0" data-base="remote-ssh-windows" data-alt="Sherman St Remote SSH Windows desktop live feed and telemetry" data-caption="Control remote Windows hosts over SSH with live screen feed, telemetry, and terminal.">Remote SSH (Windows)</button>
+                <button id="tab-ssh-linux" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-base="remote-ssh-linux" data-alt="Sherman St Remote SSH Linux Wayland desktop live feed" data-caption="Connect to Linux Wayland hosts over hardened OpenSSH with rotation awareness and wtype fallback.">Remote SSH (Linux)</button>
+                <button id="tab-assistant" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-base="assistant-workspace" data-alt="Sherman St on-device Assistant, Live Screen Feed, and Structured Terminal" data-caption="Switch views, run / commands, and inspect permissions offline in the Assistant workspace.">Assistant</button>
                 <button id="tab-telemetry" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-base="telemetry-workspace" data-alt="Sherman St Execution Matrix, Live Screen Feed, Structured Terminal, and Governance Telemetry" data-caption="Watch AI work on an off-screen Virtual Display while your main monitor stays free.">Telemetry</button>
                 <button id="tab-split" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-base="classic-split" data-alt="Sherman St Classic Split mode with target strip, screen feed, and terminal" data-caption="Use the redesigned Classic Split layout with a draggable screen and terminal divider.">Classic Split</button>
+                <button id="tab-projects" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-base="projects-workspace" data-alt="Sherman St Projects and Files workspace with Live Screen Feed and Terminal" data-caption="Organize work into project folders with saved screenshots, logs, and redacted traces.">Projects &amp; files</button>
+                <button id="tab-coding" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-base="coding-layout" data-alt="Sherman St Coding layout with Execution Matrix, Projects, and Terminal" data-caption="Keep tool calls, project files, and the live terminal together while coding.">Coding</button>
+                <button id="tab-review" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-base="run-review" data-alt="Sherman St Run Replay and Run Inspector layout" data-caption="Review past runs step by step with Run Replay and Run Inspector.">Run review</button>
                 <button id="tab-security" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-base="security-audit" data-alt="Sherman St Security Monitor, Approvals, Activity Log, and Access Control" data-caption="Approve sensitive actions locally and set independent rules per AI client and machine.">Security &amp; approvals</button>
                 <button id="tab-settings" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-base="settings-appearance" data-alt="Sherman St Settings showing System, Dark, and Light appearance modes" data-caption="Switch between System, Dark, and Light appearance across Settings, Obsidian Desktop, and Classic Split.">Appearance</button>
-                <button id="tab-ssh" class="tab-btn" role="tab" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-base="remote-ssh-linux" data-alt="Sherman St Remote SSH Linux Wayland desktop live feed" data-caption="Connect to Linux Wayland, macOS, and Windows hosts over hardened OpenSSH.">Remote SSH</button>
               </div>
               <div class="mode-toggle" role="group" aria-label="Screenshot appearance mode">
                 <button id="mode-dark" class="mode-btn active" type="button" aria-pressed="true" data-mode="dark">Dark</button>
                 <button id="mode-light" class="mode-btn" type="button" aria-pressed="false" data-mode="light">Light</button>
               </div>
             </div>
-            <figure class="showcase-frame" id="showcase-panel" role="tabpanel" aria-labelledby="tab-assistant">
+            <figure class="showcase-frame" id="showcase-panel" role="tabpanel" aria-labelledby="tab-ssh-win">
               <button class="showcase-stage" id="showcase-stage" type="button" aria-label="Open full-size screenshot">
-                <img id="showcase-img" src="img/assistant-workspace-dark.png" alt="Sherman St on-device Assistant, Live Screen Feed, and Structured Terminal" />
+                <img id="showcase-img" src="img/remote-ssh-windows-dark.png" alt="Sherman St Remote SSH Windows desktop live feed and telemetry (dark mode)" />
               </button>
               <figcaption class="showcase-caption-bar">
-                <span id="showcase-caption">Switch views, run / commands, and inspect permissions offline in the Assistant workspace.</span>
+                <span id="showcase-caption">Control remote Windows hosts over SSH with live screen feed, telemetry, and terminal.</span>
                 <span class="zoom-hint">Tap image to expand</span>
               </figcaption>
             </figure>
