@@ -212,5 +212,19 @@ func runSettingsBundleChecks() -> Int {
     )
     check(uncapDiff.hasPrivilegeExpansions, "expanding guiActionBudget 5 -> 0 (unlimited) IS privilegeExpansion")
 
+    // 7. PBKDF2 iteration upper bound rejected safely.
+    do {
+        _ = try SettingsBundleCodec.encrypt(
+            envelope: personalEnvelope,
+            passphrase: "correct horse battery staple",
+            iterations: SettingsBundleCodec.maximumIterations + 1
+        )
+        check(false, "oversized PBKDF2 iterations must fail encrypt")
+    } catch let error as SettingsBundleError {
+        check(error == .invalidEncryptionEnvelope, "oversized PBKDF2 iterations returns invalidEncryptionEnvelope")
+    } catch {
+        check(false, "unexpected error: \(error)")
+    }
+
     return passed
 }

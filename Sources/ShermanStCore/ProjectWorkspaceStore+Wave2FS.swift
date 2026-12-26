@@ -33,6 +33,13 @@ public struct FileSearchMatch: Equatable, Sendable {
 public struct FileSearchOutcome: Equatable, Sendable {
     public let matches: [FileSearchMatch]
     public let truncated: Bool
+    public let nextCursor: String?
+
+    public init(matches: [FileSearchMatch], truncated: Bool, nextCursor: String? = nil) {
+        self.matches = matches
+        self.truncated = truncated
+        self.nextCursor = nextCursor
+    }
 }
 
 public struct FileGrepMatch: Equatable, Sendable {
@@ -44,7 +51,23 @@ public struct FileGrepMatch: Equatable, Sendable {
 public struct FileGrepOutcome: Equatable, Sendable {
     public let matches: [FileGrepMatch]
     public let skippedSensitiveFiles: Int
+    public let skippedSensitivePaths: [String]
     public let truncated: Bool
+    public let nextCursor: String?
+
+    public init(
+        matches: [FileGrepMatch],
+        skippedSensitiveFiles: Int,
+        skippedSensitivePaths: [String] = [],
+        truncated: Bool,
+        nextCursor: String? = nil
+    ) {
+        self.matches = matches
+        self.skippedSensitiveFiles = skippedSensitiveFiles
+        self.skippedSensitivePaths = skippedSensitivePaths
+        self.truncated = truncated
+        self.nextCursor = nextCursor
+    }
 }
 
 extension ProjectWorkspaceStore {
@@ -150,6 +173,62 @@ extension ProjectWorkspaceStore {
             }
             throw ProjectWorkspaceFSError.writeFailed(errno)
         }
+    }
+
+    /// Reads an entire pinned regular file strictly via `O_NOFOLLOW` + `pread` for full secret classification.
+    /// Fails closed if the file exceeds `maxBytes`.
+    public func readAllBytesForClassification(
+        rootURL: URL,
+        relativePath: String,
+        maxBytes: Int = ProjectWorkspaceSecurity.maximumFileBytes
+    ) throws -> Data {
+        lock.lock(); defer { lock.unlock() }
+        guard maxBytes > 0,
+              let components = ProjectWorkspaceSecurity.validatedRelativeComponents(relativePath),
+              let filename = components.last, !components.isEmpty else {
+            throw ProjectWorkspaceFSError.invalidRelativePath
+        }
+        let rootFD = try openPinnedRootDirectory(at: rootURL)
+        defer { _ = Darwin.close(rootFD) }
+
+        let parentComponents = Array(components.dropLast())
+        let parentFD = parentComponents.isEmpty
+            ? dup(rootFD)
+            : try openExistingDirectoryTreeLocked(rootFD: rootFD, components: parentComponents)
+        guard parentFD >= 0 else { throw ProjectWorkspaceFSError.openObjectFailed(errno) }
+        defer { _ = Darwin.close(parentFD) }
+
+        let fileFD = filename.withCString { openat(parentFD, $0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) }
+        guard fileFD >= 0 else {
+            if errno == ELOOP { throw ProjectWorkspaceFSError.symlinkBlocked(filename) }
+            throw ProjectWorkspaceFSError.openObjectFailed(errno)
+        }
+        defer { _ = Darwin.close(fileFD) }
+
+        var st = stat()
+        guard fstat(fileFD, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            throw ProjectWorkspaceFSError.notRegularFile(relativePath)
+        }
+        guard st.st_size >= 0, st.st_size <= Int64(maxBytes) else {
+            throw ProjectWorkspaceFSError.payloadTooLarge
+        }
+        let total = Int(st.st_size)
+        guard total > 0 else { return Data() }
+        var buffer = [UInt8](repeating: 0, count: total)
+        var bytesRead = 0
+        while bytesRead < total {
+            let n = buffer.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.pread(fileFD, base.advanced(by: bytesRead), total - bytesRead, off_t(bytesRead))
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw ProjectWorkspaceFSError.readFailed
+            }
+            if n == 0 { break }
+            bytesRead += n
+        }
+        return Data(buffer.prefix(bytesRead))
     }
 
     public func readFileChunk(
@@ -411,11 +490,21 @@ extension ProjectWorkspaceStore {
         pattern: String,
         maxResults: Int = 100,
         maxDepth: Int = 8,
+        cursor: String? = nil,
         isDeniedRelativePath: (String) -> Bool = { _ in false }
     ) throws -> FileSearchOutcome {
         lock.lock(); defer { lock.unlock() }
         guard let startComps = ProjectWorkspaceSecurity.validatedRelativeComponents(relativePath) else {
             throw ProjectWorkspaceFSError.invalidRelativePath
+        }
+        let startIndex: Int
+        if let cursor, !cursor.isEmpty {
+            guard let parsed = Int(cursor), parsed >= 0 else {
+                throw ProjectWorkspaceFSError.invalidRelativePath
+            }
+            startIndex = parsed
+        } else {
+            startIndex = 0
         }
         let rootFD = try openPinnedRootDirectory(at: rootURL)
         defer { _ = Darwin.close(rootFD) }
@@ -425,8 +514,9 @@ extension ProjectWorkspaceStore {
             : try openExistingDirectoryTreeLocked(rootFD: rootFD, components: startComps)
         guard startFD >= 0 else { throw ProjectWorkspaceFSError.openObjectFailed(errno) }
 
-        var matches: [FileSearchMatch] = []
-        var truncated = false
+        var allMatches: [FileSearchMatch] = []
+        var walkTruncated = false
+        let collectCap = min(2_000, max(maxResults, startIndex + maxResults + 1))
         let startPrefix = startComps.isEmpty ? "" : startComps.joined(separator: "/")
 
         walkDirectoryLocked(
@@ -434,20 +524,28 @@ extension ProjectWorkspaceStore {
             prefix: startPrefix,
             depth: 0,
             maxDepth: maxDepth,
-            shouldStop: { matches.count >= maxResults },
+            shouldStop: { allMatches.count >= collectCap },
             isDeniedRelativePath: isDeniedRelativePath,
             onEntry: { relPath, name, kind, sizeBytes, _ in
                 if FileGlobMatcher.matches(relativePath: relPath, filename: name, pattern: pattern) {
-                    if matches.count < maxResults {
-                        matches.append(FileSearchMatch(path: relPath, kind: kind, sizeBytes: sizeBytes))
+                    if allMatches.count < collectCap {
+                        allMatches.append(FileSearchMatch(path: relPath, kind: kind, sizeBytes: sizeBytes))
                     } else {
-                        truncated = true
+                        walkTruncated = true
                     }
                 }
             },
-            onTruncated: { truncated = true }
+            onTruncated: { walkTruncated = true }
         )
-        return FileSearchOutcome(matches: matches, truncated: truncated)
+        allMatches.sort { $0.path < $1.path }
+        guard startIndex < allMatches.count else {
+            return FileSearchOutcome(matches: [], truncated: walkTruncated, nextCursor: nil)
+        }
+        let endIndex = min(allMatches.count, startIndex + maxResults)
+        let page = Array(allMatches[startIndex..<endIndex])
+        let hasMore = endIndex < allMatches.count
+        let nextCursor = hasMore ? String(endIndex) : nil
+        return FileSearchOutcome(matches: page, truncated: walkTruncated || hasMore, nextCursor: nextCursor)
     }
 
     public func grepEntries(
@@ -459,6 +557,7 @@ extension ProjectWorkspaceStore {
         filePattern: String? = nil,
         maxMatches: Int = 100,
         maxDepth: Int = 10,
+        cursor: String? = nil,
         isDeniedRelativePath: (String) -> Bool = { _ in false },
         isSensitiveData: ([String], Data) -> Bool = { components, data in
             ProjectWorkspaceSecurity.isSensitiveCandidate(components: components, data: data)
@@ -468,6 +567,15 @@ extension ProjectWorkspaceStore {
         guard !query.isEmpty,
               let startComps = ProjectWorkspaceSecurity.validatedRelativeComponents(relativePath) else {
             throw ProjectWorkspaceFSError.invalidRelativePath
+        }
+        let startIndex: Int
+        if let cursor, !cursor.isEmpty {
+            guard let parsed = Int(cursor), parsed >= 0 else {
+                throw ProjectWorkspaceFSError.invalidRelativePath
+            }
+            startIndex = parsed
+        } else {
+            startIndex = 0
         }
         let regex: NSRegularExpression?
         if isRegex {
@@ -483,9 +591,11 @@ extension ProjectWorkspaceStore {
         let rootFD = try openPinnedRootDirectory(at: rootURL)
         defer { _ = Darwin.close(rootFD) }
 
-        var matches: [FileGrepMatch] = []
+        var allMatches: [FileGrepMatch] = []
         var skippedSensitiveFiles = 0
-        var truncated = false
+        var skippedSensitivePaths: [String] = []
+        var walkTruncated = false
+        let collectCap = min(2_000, max(maxMatches, startIndex + maxMatches + 1))
         let maxInspectFileBytes = 2 * 1_048_576
 
         func processRegularFile(parentFD: Int32, name: String, relPath: String, sizeBytes: UInt64) {
@@ -504,12 +614,15 @@ extension ProjectWorkspaceStore {
             let comps = relPath.split(separator: "/").map(String.init)
             if isSensitiveData(comps, data) {
                 skippedSensitiveFiles += 1
+                if skippedSensitivePaths.count < 200 {
+                    skippedSensitivePaths.append(relPath)
+                }
                 return
             }
             let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
             for (idx, lineSub) in lines.enumerated() {
-                if matches.count >= maxMatches {
-                    truncated = true
+                if allMatches.count >= collectCap {
+                    walkTruncated = true
                     return
                 }
                 let line = String(lineSub)
@@ -524,9 +637,36 @@ extension ProjectWorkspaceStore {
                 }
                 if matched {
                     let preview = line.count > 400 ? String(line.prefix(400)) + "…" : line
-                    matches.append(FileGrepMatch(path: relPath, lineNumber: idx + 1, linePreview: preview))
+                    allMatches.append(FileGrepMatch(path: relPath, lineNumber: idx + 1, linePreview: preview))
                 }
             }
+        }
+
+        func finalizeOutcome() -> FileGrepOutcome {
+            allMatches.sort {
+                if $0.path != $1.path { return $0.path < $1.path }
+                return $0.lineNumber < $1.lineNumber
+            }
+            skippedSensitivePaths.sort()
+            guard startIndex < allMatches.count else {
+                return FileGrepOutcome(
+                    matches: [],
+                    skippedSensitiveFiles: skippedSensitiveFiles,
+                    skippedSensitivePaths: skippedSensitivePaths,
+                    truncated: walkTruncated,
+                    nextCursor: nil
+                )
+            }
+            let endIndex = min(allMatches.count, startIndex + maxMatches)
+            let page = Array(allMatches[startIndex..<endIndex])
+            let hasMore = endIndex < allMatches.count
+            return FileGrepOutcome(
+                matches: page,
+                skippedSensitiveFiles: skippedSensitiveFiles,
+                skippedSensitivePaths: skippedSensitivePaths,
+                truncated: walkTruncated || hasMore,
+                nextCursor: hasMore ? String(endIndex) : nil
+            )
         }
 
         // Handle case where relativePath points directly to a single regular file.
@@ -544,7 +684,7 @@ extension ProjectWorkspaceStore {
                 if !isDeniedRelativePath(relPath) {
                     processRegularFile(parentFD: parentFD, name: leaf, relPath: relPath, sizeBytes: UInt64(max(0, st.st_size)))
                 }
-                return FileGrepOutcome(matches: matches, skippedSensitiveFiles: skippedSensitiveFiles, truncated: truncated)
+                return finalizeOutcome()
             }
             _ = Darwin.close(parentFD)
         }
@@ -560,15 +700,15 @@ extension ProjectWorkspaceStore {
             prefix: startPrefix,
             depth: 0,
             maxDepth: maxDepth,
-            shouldStop: { matches.count >= maxMatches },
+            shouldStop: { allMatches.count >= collectCap },
             isDeniedRelativePath: isDeniedRelativePath,
             onEntry: { relPath, name, kind, sizeBytes, parentFD in
                 guard kind == "file" else { return }
                 processRegularFile(parentFD: parentFD, name: name, relPath: relPath, sizeBytes: sizeBytes)
             },
-            onTruncated: { truncated = true }
+            onTruncated: { walkTruncated = true }
         )
-        return FileGrepOutcome(matches: matches, skippedSensitiveFiles: skippedSensitiveFiles, truncated: truncated)
+        return finalizeOutcome()
     }
 
     // MARK: - Recursive Walk & Low-Level Helpers

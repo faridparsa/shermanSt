@@ -146,5 +146,65 @@ func runWave2BrowserFilesTerminalChecks() -> Int {
     check(CanonicalMCPRequestAdmission.validate(toolCall("terminal.stdin", ["session_id": "pty-1"])) == .failure(.invalidArguments), "terminal.stdin requires data or signal")
     check((try? CanonicalMCPRequestAdmission.validate(toolCall("terminal.poll", ["session_id": "pty-1", "cursor": 0, "wait_ms": 500])).get())?.operation == .terminalPoll, "terminal.poll validates cleanly")
 
+    // 6. Phase 3: Loopback/private/link-local browser URLs blocked by default (opt-in only) & hidden inputs flagged
+    for blockedURL in [
+        "http://127.0.0.1:8080/admin",
+        "http://localhost:3000",
+        "http://192.168.1.10/status",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::1]:8000/"
+    ] {
+        if case .denied(let code, _) = BrowserGovernancePolicy.evaluateURL(blockedURL, allowedDomains: [], deniedDomains: []) {
+            check(code == "BROWSER_PRIVATE_HOST_BLOCKED", "expected BROWSER_PRIVATE_HOST_BLOCKED for \(blockedURL)")
+        } else {
+            check(false, "private/loopback URL must be denied by default: \(blockedURL)")
+        }
+    }
+    check(BrowserGovernancePolicy.evaluateURL("http://127.0.0.1:8080/app", allowedDomains: ["127.0.0.1"], deniedDomains: []).isAllowed, "explicit opt-in allows loopback host")
+    check(BrowserGovernancePolicy.isSensitiveInputField(type: "hidden", name: "csrf", autocomplete: nil), "hidden input type is flagged sensitive")
+
+    // 7. Pass 4: Deterministic search/grep sorting, continuation cursors, and skippedSensitivePaths
+    do {
+        let tmpRoot = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("shermanst-pass4-ux-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        try "alpha needle\n".write(to: tmpRoot.appendingPathComponent("c.txt"), atomically: true, encoding: .utf8)
+        try "beta needle\n".write(to: tmpRoot.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        try "gamma needle\n".write(to: tmpRoot.appendingPathComponent("b.txt"), atomically: true, encoding: .utf8)
+        try "API_KEY=needle_secret_value\n".write(to: tmpRoot.appendingPathComponent(".env"), atomically: true, encoding: .utf8)
+
+        let store = ProjectWorkspaceStore()
+        let page1 = try store.searchEntries(rootURL: tmpRoot, relativePath: ".", pattern: "*.txt", maxResults: 2, cursor: nil)
+        check(page1.matches.map(\.path) == ["a.txt", "b.txt"], "file.search page 1 is deterministically sorted")
+        check(page1.nextCursor == "2" && page1.truncated, "file.search page 1 returns continuation cursor")
+
+        let page2 = try store.searchEntries(rootURL: tmpRoot, relativePath: ".", pattern: "*.txt", maxResults: 2, cursor: page1.nextCursor)
+        check(page2.matches.map(\.path) == ["c.txt"], "file.search page 2 returns remaining sorted entry")
+        check(page2.nextCursor == nil && !page2.truncated, "file.search final page clears nextCursor")
+
+        let pastEnd = try store.searchEntries(rootURL: tmpRoot, relativePath: ".", pattern: "*.txt", maxResults: 2, cursor: "99")
+        check(pastEnd.matches.isEmpty && pastEnd.nextCursor == nil, "file.search past-end cursor returns empty matches")
+
+        let grep1 = try store.grepEntries(rootURL: tmpRoot, relativePath: ".", query: "needle", maxMatches: 2, cursor: nil)
+        check(grep1.matches.map(\.path) == ["a.txt", "b.txt"], "file.grep page 1 is deterministically sorted")
+        check(grep1.nextCursor == "2", "file.grep page 1 returns continuation cursor")
+
+        let grepAll = try store.grepEntries(rootURL: tmpRoot, relativePath: ".", query: "needle", maxMatches: 10, cursor: nil)
+        check(grepAll.skippedSensitiveFiles == 1 && grepAll.skippedSensitivePaths == [".env"], "file.grep reports skipped sensitive filenames only")
+        check(!grepAll.matches.contains { $0.linePreview.contains("needle_secret_value") }, "file.grep never leaks sensitive file contents")
+
+        var rejectedBadCursor = false
+        do {
+            _ = try store.searchEntries(rootURL: tmpRoot, relativePath: ".", pattern: "*.txt", maxResults: 2, cursor: "-1")
+        } catch {
+            rejectedBadCursor = true
+        }
+        check(rejectedBadCursor, "file.search rejects negative cursor")
+    } catch {
+        check(false, "Pass 4 file UX checks threw unexpectedly: \(error)")
+    }
+
     return checks
 }

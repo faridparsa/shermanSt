@@ -1347,7 +1347,7 @@ private func runScopedProfileEndToEndChecks(
     let localMacRoots = (aTargetEntries.first { ($0["target_id"] as? String) == TargetID.localMac.rawValue }?["authorized_roots"] as? [[String: Any]]) ?? []
     let hasROFolderRoot = localMacRoots.contains { ($0["root_id"] as? String) == roRootID && ($0["access"] as? String) == "read_only" }
     let hasRWFolderRoot = localMacRoots.contains { ($0["root_id"] as? String) == rwRootID && ($0["access"] as? String) == "read_write" }
-    let hasActiveProjectRoot = localMacRoots.contains { ($0["root_id"] as? String) == "project" && ($0["active_project_slug"] as? String) == "s3-active" }
+    let hasActiveProjectRoot = localMacRoots.contains { ($0["root_id"] as? String) == "project" && ($0["active_project_slug"] as? String) == "inbox" }
     check(
         listAJSON?["routing_mode"] as? String == "multi_target" &&
         aTargets.contains(TargetID.localMac.rawValue) &&
@@ -1355,7 +1355,7 @@ private func runScopedProfileEndToEndChecks(
         listBJSON?["routing_mode"] as? String == "pinned" &&
         bTargets == [TargetID.localMac.rawValue] &&
         hasROFolderRoot && hasRWFolderRoot && hasActiveProjectRoot,
-        "v1.2 E2E target.list returns distinct routing modes AND authorized_roots (folder:<id> RO/RW + active project)"
+        "v1.2 E2E target.list returns distinct routing modes AND authorized_roots (folder:<id> RO/RW + scoped active project)"
     )
 
     // 2b. Bug #4 folder:<id> discovery + read-only fail-closed + read-write atomic write + Bug #7 project_slug precedence
@@ -1394,8 +1394,8 @@ private func runScopedProfileEndToEndChecks(
     let projWriteJSON = decodeToolPayloadJSON(projWrite)
     check(
         ((projWrite?["result"] as? [String: Any])?["isError"] as? Bool) == false &&
-        projWriteJSON?["project_slug"] as? String == "s3-active",
-        "v1.2 E2E file.write(root_id:'project') prefers allowed top-bar active project and returns project_slug (Bug #7)"
+        projWriteJSON?["project_slug"] as? String == "inbox",
+        "P0 E2E file.write(root_id:'project') preserves connection's own activeProjectSlug over global top-bar selection"
     )
 
     // 3. Cross-connection grant non-bleed on Local Mac: claude-code allowed, cursor denied

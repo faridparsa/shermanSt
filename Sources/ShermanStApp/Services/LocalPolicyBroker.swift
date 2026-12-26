@@ -567,13 +567,11 @@ final class AppleFoundationModelsPolicyBroker: LocalPolicyBroker, Sendable {
         resolvedConnectionID: String?,
         resolvedTargetID: String?
     ) -> PolicyProposal {
-        let sanitizedRawJSON = sanitizeForDiagnosticLog(content.jsonString)
-        logger.debug("Decoded raw non-secret GeneratedContent: \(sanitizedRawJSON, privacy: .public)")
-
+        // Log only structured error categories and field names; never emit raw model output publicly.
         var diagnostics: [String] = []
         guard case .structure(let properties, _) = content.kind else {
             let msg = "Model returned non-structure GeneratedContent."
-            logger.error("\(msg, privacy: .public)")
+            logger.error("Structured decode failure category=non_structure")
             diagnostics.append(msg)
             return PolicyProposal(
                 summary: "Unable to parse structured proposal",
@@ -590,8 +588,8 @@ final class AppleFoundationModelsPolicyBroker: LocalPolicyBroker, Sendable {
             do {
                 return try prop.value(type)
             } catch {
-                let errText = "Failed to decode property '\(name)': \(error.localizedDescription)"
-                logger.error("\(errText, privacy: .public)")
+                let errText = "Failed to decode property '\(name)'."
+                logger.error("Structured decode failure category=invalid_field field=\(name, privacy: .public)")
                 diagnostics.append(errText)
                 return nil
             }
@@ -603,8 +601,8 @@ final class AppleFoundationModelsPolicyBroker: LocalPolicyBroker, Sendable {
             do {
                 return try prop.value([String].self)
             } catch {
-                let errText = "Failed to decode property '\(name)': \(error.localizedDescription)"
-                logger.error("\(errText, privacy: .public)")
+                let errText = "Failed to decode array property '\(name)'."
+                logger.error("Structured decode failure category=invalid_array_field field=\(name, privacy: .public)")
                 diagnostics.append(errText)
                 return []
             }

@@ -88,9 +88,17 @@ enum BrowserBridgeError: Error, Sendable {
 
 @MainActor
 private enum SafariAXWebAreaBridge {
+    private struct SnapshotMetadata {
+        let browserPID: pid_t
+        let windowTitle: String
+        let url: String
+        let scopeKey: String
+        let createdAt: Date
+    }
+
     private static var refsBySnapshot: [String: [String: AXUIElement]] = [:]
+    private static var snapshotMetadata: [String: SnapshotMetadata] = [:]
     private static var snapshotOrder: [String] = []
-    private static var snapshotTimestamps: [String: Date] = [:]
 
     private static let interactiveAXRoles: Set<String> = [
         "AXLink", "AXButton", "AXTextField", "AXTextArea",
@@ -164,7 +172,15 @@ private enum SafariAXWebAreaBridge {
             }
 
             let snapID = "axdom-\(UUID().uuidString.lowercased().prefix(10))"
-            cacheSnapshot(snapID: snapID, refs: refMap)
+            let liveContext = currentSafariAXContext()
+            cacheSnapshot(
+                snapID: snapID,
+                refs: refMap,
+                browserPID: liveContext.pid,
+                windowTitle: liveContext.windowTitle,
+                url: url,
+                scopeKey: ScopedDispatchContext.current?.scopeID.rawValue ?? ProfileScopeID.defaultScope.rawValue
+            )
             return encode([
                 "status": "ok",
                 "browser": "safari",
@@ -272,22 +288,14 @@ private enum SafariAXWebAreaBridge {
         url: String,
         title: String
     ) -> Result<[String: Any], BrowserBridgeError> {
-        guard let target = resolveElement(refID: refID, snapshotID: snapshotID, textContains: textContains) else {
-            return .failure(.elementNotFound("No Safari AXWebArea element matched target."))
+        guard let target = resolveElement(refID: refID, snapshotID: snapshotID, textContains: textContains, expectedURL: url) else {
+            return .failure(.elementNotFound("No Safari AXWebArea element matched target for the current window/URL/scope."))
         }
-        var pressed = (AXUIElementPerformAction(target, kAXPressAction as CFString) == .success)
+        // Only perform direct AXPress; never fall back to an unverified global coordinate click.
+        let pressed = (AXUIElementPerformAction(target, kAXPressAction as CFString) == .success)
         let bounds = copyBounds(target)
-        if !pressed, let bounds, bounds.width > 0, bounds.height > 0 {
-            let err = DarwinScreenAndGUIDriver.performClick(
-                x: Double(bounds.midX),
-                y: Double(bounds.midY),
-                button: "left",
-                modifiers: []
-            )
-            pressed = (err == nil)
-        }
         guard pressed else {
-            return .failure(.elementNotFound("AXPress and coordinate click both failed for Safari element."))
+            return .failure(.elementNotFound("AXPress failed for Safari element (unverified global coordinate click fallback disabled)."))
         }
         var out: [String: Any] = [
             "status": "ok",
@@ -317,8 +325,8 @@ private enum SafariAXWebAreaBridge {
         url: String,
         title: String
     ) -> Result<[String: Any], BrowserBridgeError> {
-        guard let target = resolveElement(refID: refID, snapshotID: snapshotID, textContains: nil) else {
-            return .failure(.elementNotFound("No Safari AXWebArea input matched ref_id."))
+        guard let target = resolveElement(refID: refID, snapshotID: snapshotID, textContains: nil, expectedURL: url) else {
+            return .failure(.elementNotFound("No Safari AXWebArea input matched ref_id for the current window/URL/scope."))
         }
         let subrole = copyString(target, kAXSubroleAttribute as CFString) ?? ""
         let role = copyString(target, kAXRoleAttribute as CFString) ?? ""
@@ -333,15 +341,10 @@ private enum SafariAXWebAreaBridge {
             finalValue = existing + value
         }
         let setErr = AXUIElementSetAttributeValue(target, kAXValueAttribute as CFString, finalValue as CFString)
-        if setErr != .success {
-            if let bounds = copyBounds(target), bounds.width > 0, bounds.height > 0 {
-                _ = DarwinScreenAndGUIDriver.performClick(x: Double(bounds.midX), y: Double(bounds.midY), button: "left", modifiers: [])
-                usleep(40_000)
-            }
-            if let fail = DarwinScreenAndGUIDriver.performType(text: value, pressEnter: submit) {
-                return .failure(.elementNotFound(fail))
-            }
-        } else if submit {
+        guard setErr == .success else {
+            return .failure(.elementNotFound("AX value update failed for Safari element (unverified global coordinate click fallback disabled)."))
+        }
+        if submit {
             _ = DarwinScreenAndGUIDriver.performType(text: "", pressEnter: true)
         }
         return .success([
@@ -356,17 +359,48 @@ private enum SafariAXWebAreaBridge {
         ])
     }
 
-    private static func resolveElement(refID: String?, snapshotID: String?, textContains: String?) -> AXUIElement? {
+    private static func resolveElement(
+        refID: String?,
+        snapshotID: String?,
+        textContains: String?,
+        expectedURL: String
+    ) -> AXUIElement? {
         pruneExpired()
+        let liveContext = currentSafariAXContext()
+        let activeScopeKey = ScopedDispatchContext.current?.scopeID.rawValue ?? ProfileScopeID.defaultScope.rawValue
+
+        func matchesLiveContext(_ meta: SnapshotMetadata) -> Bool {
+            guard meta.scopeKey == activeScopeKey,
+                  meta.browserPID == liveContext.pid,
+                  liveContext.pid > 0 else {
+                return false
+            }
+            if !meta.windowTitle.isEmpty && !liveContext.windowTitle.isEmpty && meta.windowTitle != liveContext.windowTitle {
+                return false
+            }
+            if !meta.url.isEmpty && !expectedURL.isEmpty && meta.url != expectedURL {
+                return false
+            }
+            return true
+        }
+
         if let refID {
-            if let snapshotID, let el = refsBySnapshot[snapshotID]?[refID] {
+            if let snapshotID {
+                guard let meta = snapshotMetadata[snapshotID],
+                      matchesLiveContext(meta),
+                      let el = refsBySnapshot[snapshotID]?[refID] else {
+                    return nil
+                }
                 return el
             }
             for sid in snapshotOrder.reversed() {
-                if let el = refsBySnapshot[sid]?[refID] {
+                if let meta = snapshotMetadata[sid],
+                   matchesLiveContext(meta),
+                   let el = refsBySnapshot[sid]?[refID] {
                     return el
                 }
             }
+            return nil
         }
         if let needle = textContains?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !needle.isEmpty,
@@ -383,6 +417,20 @@ private enum SafariAXWebAreaBridge {
             return matched
         }
         return nil
+    }
+
+    private static func currentSafariAXContext() -> (pid: pid_t, windowTitle: String) {
+        guard let safari = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Safari").first(where: { !$0.isTerminated }) else {
+            return (0, "")
+        }
+        let appAX = AXUIElementCreateApplication(safari.processIdentifier)
+        var focusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appAX, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
+           let raw = focusedRef {
+            let win = unsafeDowncast(raw, to: AXUIElement.self)
+            return (safari.processIdentifier, copyString(win, kAXTitleAttribute as CFString) ?? "")
+        }
+        return (safari.processIdentifier, "")
     }
 
     private static func safariWebAreaOrFrontWindow() -> AXUIElement? {
@@ -437,24 +485,37 @@ private enum SafariAXWebAreaBridge {
         }
     }
 
-    private static func cacheSnapshot(snapID: String, refs: [String: AXUIElement]) {
+    private static func cacheSnapshot(
+        snapID: String,
+        refs: [String: AXUIElement],
+        browserPID: pid_t,
+        windowTitle: String,
+        url: String,
+        scopeKey: String
+    ) {
         pruneExpired()
         refsBySnapshot[snapID] = refs
-        snapshotTimestamps[snapID] = Date()
+        snapshotMetadata[snapID] = SnapshotMetadata(
+            browserPID: browserPID,
+            windowTitle: windowTitle,
+            url: url,
+            scopeKey: scopeKey,
+            createdAt: Date()
+        )
         snapshotOrder.removeAll { $0 == snapID }
         snapshotOrder.append(snapID)
         while snapshotOrder.count > BrowserDOMBridgeService.maxSnapshots {
             let oldest = snapshotOrder.removeFirst()
             refsBySnapshot.removeValue(forKey: oldest)
-            snapshotTimestamps.removeValue(forKey: oldest)
+            snapshotMetadata.removeValue(forKey: oldest)
         }
     }
 
     private static func pruneExpired() {
         let cutoff = Date().addingTimeInterval(-BrowserDOMBridgeService.snapshotTTLSeconds)
-        for (id, ts) in snapshotTimestamps where ts < cutoff {
+        for (id, meta) in snapshotMetadata where meta.createdAt < cutoff {
             refsBySnapshot.removeValue(forKey: id)
-            snapshotTimestamps.removeValue(forKey: id)
+            snapshotMetadata.removeValue(forKey: id)
             snapshotOrder.removeAll { $0 == id }
         }
     }
@@ -522,7 +583,29 @@ actor BrowserDOMBridgeService {
         let bundleID: String
         let pid: pid_t
         let port: Int
+        let userDataDirPath: String
         let process: Process
+    }
+
+    nonisolated static func isAllowedLoopbackCDPWebSocketURL(_ raw: String, expectedPort: Int) -> Bool {
+        guard let components = URLComponents(string: raw),
+              components.scheme?.lowercased() == "ws",
+              let host = components.host?.lowercased(),
+              host == "127.0.0.1",
+              components.port == expectedPort,
+              components.user == nil,
+              components.password == nil else {
+            return false
+        }
+        return true
+    }
+
+    private func isReusableManagedRuntime(_ runtime: ManagedBrowserRuntime, scopeKey: String) -> Bool {
+        let expectedProfile = Self.managedProfileDirectoryURL(for: scopeKey).path
+        return runtime.process.isRunning
+            && runtime.scopeKey == scopeKey
+            && runtime.pid == runtime.process.processIdentifier
+            && runtime.userDataDirPath == expectedProfile
     }
 
     private var snapshots: [String: BrowserSnapshotCacheEntry] = [:]
@@ -613,7 +696,7 @@ actor BrowserDOMBridgeService {
         switch requested {
         case .chrome, .chromium:
             if let existingManaged = managedBrowsersByScope[scopeKey],
-               existingManaged.process.isRunning,
+               isReusableManagedRuntime(existingManaged, scopeKey: scopeKey),
                let tabs = await fetchCDPTabs(port: existingManaged.port), !tabs.isEmpty {
                 return .success((requested, tabs, tabs.first))
             }
@@ -644,7 +727,7 @@ actor BrowserDOMBridgeService {
 
         case .auto:
             if let existingManaged = managedBrowsersByScope[scopeKey],
-               existingManaged.process.isRunning,
+               isReusableManagedRuntime(existingManaged, scopeKey: scopeKey),
                let tabs = await fetchCDPTabs(port: existingManaged.port), !tabs.isEmpty {
                 return .success((.chrome, tabs, tabs.first))
             }
@@ -709,6 +792,7 @@ actor BrowserDOMBridgeService {
             bundleID: candidate.bundleID,
             pid: pid,
             port: Int(port),
+            userDataDirPath: profileDir.path,
             process: proc
         )
 
@@ -1207,7 +1291,24 @@ actor BrowserDOMBridgeService {
                 var root = rootSel ? document.querySelector(rootSel) : document.body;
                 if (!root) return JSON.stringify({error: 'SELECTOR_NOT_FOUND'});
                 var clone = root.cloneNode(true);
-                clone.querySelectorAll('input[type="password"]').forEach(function(el){ el.removeAttribute('value'); });
+                var sensitiveNames = ['password','passwd','passcode','secret','token','api_key','apikey','cvv','cvc','csc','cardnumber','card_number','ssn','pin'];
+                var sensitiveAC = ['current-password','new-password','one-time-code','cc-number','cc-csc','cc-exp','cc-exp-month','cc-exp-year'];
+                function scrubNode(el) {
+                    if (!el || el.nodeType !== 1) return;
+                    var tp = (el.getAttribute('type') || '').toLowerCase();
+                    var ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+                    var nm = (el.getAttribute('name') || '').toLowerCase();
+                    var isSensitive = (tp === 'password' || tp === 'hidden')
+                        || (ac.length > 0 && sensitiveAC.indexOf(ac) !== -1)
+                        || sensitiveNames.some(function(tok){ return nm.indexOf(tok) !== -1; });
+                    if (isSensitive) {
+                        el.removeAttribute('value');
+                        el.removeAttribute('data-value');
+                        el.setAttribute('data-shermanst-redacted', 'true');
+                    }
+                }
+                scrubNode(clone);
+                clone.querySelectorAll('input,textarea,select,[name],[autocomplete]').forEach(scrubNode);
                 var raw = clone.outerHTML || '';
                 var truncated = raw.length > \(maxChars);
                 return JSON.stringify({ url: location.href, title: document.title, html_excerpt: raw.slice(0, \(maxChars)), truncated: truncated });
@@ -1633,11 +1734,15 @@ actor BrowserDOMBridgeService {
         return list.compactMap { item in
             guard (item["type"] as? String) == "page",
                   let id = item["id"] as? String else { return nil }
+            let rawWS = item["webSocketDebuggerUrl"] as? String
+            if let ws = rawWS, !Self.isAllowedLoopbackCDPWebSocketURL(ws, expectedPort: port) {
+                return nil
+            }
             return BrowserTabDescriptor(
                 id: id,
                 url: (item["url"] as? String) ?? "",
                 title: (item["title"] as? String) ?? "",
-                webSocketDebuggerURL: item["webSocketDebuggerUrl"] as? String,
+                webSocketDebuggerURL: rawWS,
                 cdpPort: port
             )
         }

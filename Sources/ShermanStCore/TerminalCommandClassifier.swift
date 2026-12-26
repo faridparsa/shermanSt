@@ -18,7 +18,7 @@ public enum TerminalCommandEffectClassifier {
         "pwd", "whoami", "date", "uname", "id", "uptime", "true", "false", "echo", "printf"
     ]
     private static let contentReadCommands: Set<String> = [
-        "cat", "head", "tail", "less", "more", "grep", "rg", "sed", "awk"
+        "cat", "head", "tail", "less", "more", "grep", "rg"
     ]
     private static let deletionCommands: Set<String> = [
         "rm", "rmdir", "unlink", "srm", "shred"

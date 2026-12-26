@@ -37,6 +37,20 @@ final class SettingsBundleCoordinator: ObservableObject {
     static let shared = SettingsBundleCoordinator()
 
     static let rollbackFileName = "settings-rollback-latest.ssconfig"
+    static let localRollbackFileName = "settings-rollback-local-latest.json"
+    static let rollbackHistoryDirectoryName = "rollback-history"
+    static let maximumRollbackHistoryCount = 10
+
+    /// Local-only `0600` pre-import rollback snapshot that preserves device-local
+    /// `sensitiveDataGrants` alongside the portable sanitized `.ssconfig` envelope.
+    /// Never exported or shared.
+    struct LocalRollbackSnapshot: Codable, Sendable {
+        var createdAt: Date
+        var appVersion: String
+        var sanitizedBundle: SettingsBundleEnvelope
+        var fullConnectionRoutings: [ConnectionRoutingConfig]
+        var fullProfiles: [ScopedConnectionTargetProfile]
+    }
 
     @Published private(set) var hasRollbackSnapshot: Bool = false
     @Published private(set) var lastExportMessage: String?
@@ -98,8 +112,19 @@ final class SettingsBundleCoordinator: ObservableObject {
         self.desktopStore = desktopStore
     }
 
+    private var localRollbackFileURL: URL {
+        rollbackFileURL.deletingLastPathComponent()
+            .appendingPathComponent(Self.localRollbackFileName, isDirectory: false)
+    }
+
+    private var rollbackHistoryDirectoryURL: URL {
+        rollbackFileURL.deletingLastPathComponent()
+            .appendingPathComponent(Self.rollbackHistoryDirectoryName, isDirectory: true)
+    }
+
     func refreshStatus() {
-        hasRollbackSnapshot = FileManager.default.fileExists(atPath: rollbackFileURL.path)
+        hasRollbackSnapshot = FileManager.default.fileExists(atPath: localRollbackFileURL.path)
+            || FileManager.default.fileExists(atPath: rollbackFileURL.path)
         refreshMissingTCCPermissions()
     }
 
@@ -403,6 +428,9 @@ final class SettingsBundleCoordinator: ObservableObject {
         guard !sections.isEmpty else { return }
 
         let current = collectCurrentPayload()
+        let fullRoutingsBefore = Array(scopeStore.routingConfigs.values)
+        let fullProfilesBefore = Array(scopeStore.profiles.values)
+
         let rollbackEnvelope = try SettingsBundleCodec.buildEnvelope(
             payload: current,
             mode: .personal,
@@ -410,6 +438,15 @@ final class SettingsBundleCoordinator: ObservableObject {
         )
         let rollbackData = try SettingsBundleCodec.encode(envelope: rollbackEnvelope, prettyPrinted: true)
         try writePrivateFile(rollbackData, to: rollbackFileURL)
+
+        let localSnapshot = LocalRollbackSnapshot(
+            createdAt: Date(),
+            appVersion: appVersion,
+            sanitizedBundle: rollbackEnvelope,
+            fullConnectionRoutings: fullRoutingsBefore,
+            fullProfiles: fullProfilesBefore
+        )
+        try saveLocalRollbackSnapshot(localSnapshot)
         hasRollbackSnapshot = true
 
         let sanitizedIncoming = SettingsBundleCodec.sanitize(envelope.payload, mode: .personal)
@@ -420,7 +457,18 @@ final class SettingsBundleCoordinator: ObservableObject {
             strategy: strategy
         )
 
-        applyPayloadToStores(nextPayload, sections: sections)
+        do {
+            try applyPayloadToStoresTransactional(nextPayload, sections: sections)
+        } catch {
+            // Transactional rollback: restore full pre-import state including local sensitive grants.
+            applyAppearancePreferences(current.appearancePreferences)
+            applyShortcuts(current.shortcuts)
+            applyDisplayAndVMPresets(current.displayAndVMPresets)
+            scopeStore.replaceRoutings(fullRoutingsBefore)
+            scopeStore.replaceProfiles(fullProfilesBefore)
+            lastErrorMessage = "Import failed and was rolled back: \(error.localizedDescription)"
+            throw error
+        }
         refreshMissingTCCPermissions()
         lastImportMessage = "Applied \(sections.count) section\(sections.count == 1 ? "" : "s") using \(strategy.rawValue) strategy. Rollback snapshot saved."
     }
@@ -428,6 +476,32 @@ final class SettingsBundleCoordinator: ObservableObject {
     func restorePreviousSettings() throws {
         lastErrorMessage = nil
         do {
+            if FileManager.default.fileExists(atPath: localRollbackFileURL.path) {
+                let data = try Data(contentsOf: localRollbackFileURL)
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                let localSnapshot = try decoder.decode(LocalRollbackSnapshot.self, from: data)
+                let allSections = Set(SettingsBundleSection.allCases)
+                let sanitized = SettingsBundleCodec.sanitize(localSnapshot.sanitizedBundle.payload, mode: .personal)
+                let restoredPayload = SettingsBundleDiffEngine.apply(
+                    current: collectCurrentPayload(),
+                    incoming: sanitized,
+                    sections: allSections,
+                    strategy: .replace
+                )
+                applyAppearancePreferences(restoredPayload.appearancePreferences)
+                applyShortcuts(restoredPayload.shortcuts)
+                applyDisplayAndVMPresets(restoredPayload.displayAndVMPresets)
+                try scopeStore.replaceRoutingsThrowing(localSnapshot.fullConnectionRoutings)
+                try scopeStore.replaceProfilesThrowing(localSnapshot.fullProfiles)
+                try? FileManager.default.removeItem(at: localRollbackFileURL)
+                try? FileManager.default.removeItem(at: rollbackFileURL)
+                hasRollbackSnapshot = false
+                refreshMissingTCCPermissions()
+                lastImportMessage = "Restored settings (including local sensitive grants) from pre-import rollback snapshot."
+                return
+            }
+
             guard FileManager.default.fileExists(atPath: rollbackFileURL.path) else {
                 hasRollbackSnapshot = false
                 throw SettingsBundleError.decodingFailed("No rollback snapshot exists.")
@@ -442,7 +516,7 @@ final class SettingsBundleCoordinator: ObservableObject {
                 sections: allSections,
                 strategy: .replace
             )
-            applyPayloadToStores(restoredPayload, sections: allSections)
+            try applyPayloadToStoresTransactional(restoredPayload, sections: allSections)
             try? FileManager.default.removeItem(at: rollbackFileURL)
             hasRollbackSnapshot = false
             refreshMissingTCCPermissions()
@@ -458,10 +532,10 @@ final class SettingsBundleCoordinator: ObservableObject {
 
     // MARK: - Store Application
 
-    private func applyPayloadToStores(
+    private func applyPayloadToStoresTransactional(
         _ payload: SettingsBundlePayload,
         sections: Set<SettingsBundleSection>
-    ) {
+    ) throws {
         if sections.contains(.appearanceAndAtmosphere) {
             applyAppearancePreferences(payload.appearancePreferences)
         }
@@ -472,10 +546,49 @@ final class SettingsBundleCoordinator: ObservableObject {
             applyDisplayAndVMPresets(payload.displayAndVMPresets)
         }
         if sections.contains(.connectionsAndRouting) {
-            scopeStore.replaceRoutings(payload.connectionRoutings)
+            try scopeStore.replaceRoutingsThrowing(payload.connectionRoutings)
         }
         if sections.contains(.profiles) {
-            scopeStore.replaceProfiles(payload.profiles)
+            try scopeStore.replaceProfilesThrowing(payload.profiles)
+        }
+    }
+
+    private func saveLocalRollbackSnapshot(_ snapshot: LocalRollbackSnapshot) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(snapshot)
+        try writePrivateFile(data, to: localRollbackFileURL)
+
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withDashSeparatorInDate, .withColonSeparatorInTime]
+        let stamp = formatter.string(from: snapshot.createdAt).replacingOccurrences(of: ":", with: "-")
+        let versionURL = rollbackHistoryDirectoryURL
+            .appendingPathComponent("settings-rollback-\(stamp)-\(UUID().uuidString.lowercased().prefix(6)).json", isDirectory: false)
+        try writePrivateFile(data, to: versionURL)
+        pruneRollbackHistory()
+    }
+
+    private func pruneRollbackHistory() {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: rollbackHistoryDirectoryURL,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        let sorted = items
+            .filter { $0.pathExtension.lowercased() == "json" }
+            .sorted { lhs, rhs in
+                let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return lDate > rDate
+            }
+        if sorted.count > Self.maximumRollbackHistoryCount {
+            for oldURL in sorted.dropFirst(Self.maximumRollbackHistoryCount) {
+                try? fm.removeItem(at: oldURL)
+            }
         }
     }
 

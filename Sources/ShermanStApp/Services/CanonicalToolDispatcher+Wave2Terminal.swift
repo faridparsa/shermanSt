@@ -126,6 +126,8 @@ extension CanonicalToolDispatcher {
 
         switch spawnRes {
         case let .failure(err):
+            // Clean up isolated temp directory immediately on failed spawn.
+            try? FileManager.default.removeItem(at: isolatedTempDir)
             await record(transport: transport, operation: "terminal.spawn", target: targetSummary, outcome: .failed, detail: err.localizedDescription)
             return .error(err.localizedDescription)
         case let .success(ok):
@@ -168,42 +170,62 @@ extension CanonicalToolDispatcher {
         let scope = ScopedDispatchContext.current
         let scopeID = scope?.scopeID ?? .defaultScope
 
-        if let rawData, !rawData.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let rawData, !rawData.isEmpty {
             if let profile = scope?.profile {
                 guard profile.terminalEnabled else {
                     let msg = "Terminal execution is disabled for \(scope?.connectionID.displayName ?? "connection") → \(scope?.targetDisplayName ?? "target")."
                     await record(transport: transport, operation: "terminal.stdin", target: sessionID, outcome: .denied, detail: msg)
                     return .error(msg)
                 }
-                if let deniedPattern = profile.isCommandDenied(rawData) {
+            }
+            // Buffer partial chunks and classify complete submitted lines.
+            let linesToClassify = PTYStdinLineBuffer.shared.push(
+                sessionKey: "\(scopeID.rawValue)|\(sessionID)",
+                chunk: rawData,
+                appendNewline: appendNewline
+            )
+            for line in linesToClassify {
+                let trimmedLine = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedLine.isEmpty else { continue }
+                if let profile = scope?.profile, let deniedPattern = profile.isCommandDenied(trimmedLine) {
                     let msg = "Blocked: input matches denied pattern '\(deniedPattern)'."
                     await record(transport: transport, operation: "terminal.stdin", target: sessionID, outcome: .blocked, detail: msg)
                     return .error(msg)
                 }
-            }
-            switch TerminalCommandEffectClassifier.classify(rawData) {
-            case .permanentDeletion(let summary):
-                await record(transport: transport, operation: "terminal.stdin", target: sessionID, outcome: .blocked, detail: "Blocked permanent deletion input: \(summary)")
-                return .error("Blocked: \(summary). Permanent deletion is disabled.")
-            case .criticalSecurityChange(let setting):
-                let binding = ApprovalBinding.criticalSetting(name: setting, requestedValueSummary: String(rawData.prefix(80)), requestedValueFingerprint: sha256Hex(rawData))
-                let approved = await requestAndAwaitApproval(requestID: operationID, requirement: .criticalSecuritySetting(setting: setting), binding: binding)
-                guard approved else {
-                    await record(transport: transport, operation: "terminal.stdin", target: sessionID, outcome: .denied, detail: "Critical security change input declined.")
-                    return .error("PTY input denied: approval declined or expired.")
+                switch TerminalCommandEffectClassifier.classify(trimmedLine) {
+                case .permanentDeletion(let summary):
+                    await record(transport: transport, operation: "terminal.stdin", target: sessionID, outcome: .blocked, detail: "Blocked permanent deletion input: \(summary)")
+                    return .error("Blocked: \(summary). Permanent deletion is disabled.")
+                case .criticalSecurityChange(let setting):
+                    let binding = ApprovalBinding.criticalSetting(name: setting, requestedValueSummary: String(trimmedLine.prefix(80)), requestedValueFingerprint: sha256Hex(trimmedLine))
+                    let approved = await requestAndAwaitApproval(requestID: operationID, requirement: .criticalSecuritySetting(setting: setting), binding: binding)
+                    guard approved else {
+                        await record(transport: transport, operation: "terminal.stdin", target: sessionID, outcome: .denied, detail: "Critical security change input declined.")
+                        return .error("PTY input denied: approval declined or expired.")
+                    }
+                case .contentReadRequiresClassification:
+                    if let denial = await authorizeSupervisedTerminalCommand(
+                        operationID: operationID,
+                        command: trimmedLine,
+                        targetSummary: sessionID,
+                        effectSummary: "Content-read command requires classification — PTY stdin on \(sessionID)",
+                        transport: transport
+                    ) {
+                        return .error(denial)
+                    }
+                case .uncertainDestructiveEffect(let summary):
+                    if let denial = await authorizeSupervisedTerminalCommand(
+                        operationID: operationID,
+                        command: trimmedLine,
+                        targetSummary: sessionID,
+                        effectSummary: "\(summary) — PTY stdin on \(sessionID)",
+                        transport: transport
+                    ) {
+                        return .error(denial)
+                    }
+                case .routine:
+                    break
                 }
-            case .uncertainDestructiveEffect(let summary):
-                if let denial = await authorizeSupervisedTerminalCommand(
-                    operationID: operationID,
-                    command: rawData,
-                    targetSummary: sessionID,
-                    effectSummary: "\(summary) — PTY stdin on \(sessionID)",
-                    transport: transport
-                ) {
-                    return .error(denial)
-                }
-            case .contentReadRequiresClassification, .routine:
-                break
             }
         }
 
@@ -282,5 +304,42 @@ extension CanonicalToolDispatcher {
             defaults.bool(forKey: "ShermanSt.TerminalForwardSSHAgentSocket"),
             defaults.bool(forKey: "ShermanSt.TerminalLoadUserZshStartup")
         )
+    }
+}
+
+/// Thread-safe per-session line buffer so `terminal.stdin` classifies complete submitted lines
+/// rather than letting fragmented chunks split a dangerous command or secret read across calls.
+final class PTYStdinLineBuffer: @unchecked Sendable {
+    static let shared = PTYStdinLineBuffer()
+
+    private let lock = NSLock()
+    private var buffers: [String: String] = [:]
+    private let maxBufferedChars = 16_384
+
+    private init() {}
+
+    func push(sessionKey: String, chunk: String, appendNewline: Bool) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        var current = (buffers[sessionKey] ?? "") + chunk
+        if appendNewline {
+            current.append("\n")
+        }
+        var completeLines: [String] = []
+        while let nlIdx = current.firstIndex(where: { $0 == "\n" || $0 == "\r" }) {
+            let line = String(current[..<nlIdx])
+            completeLines.append(line)
+            current = String(current[current.index(after: nlIdx)...])
+        }
+        if current.count > maxBufferedChars {
+            completeLines.append(current)
+            current = ""
+        }
+        if current.isEmpty {
+            buffers.removeValue(forKey: sessionKey)
+        } else {
+            buffers[sessionKey] = current
+        }
+        return completeLines
     }
 }

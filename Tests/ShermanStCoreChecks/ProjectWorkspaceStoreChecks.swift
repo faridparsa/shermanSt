@@ -203,6 +203,25 @@ func runProjectWorkspaceStoreChecks() -> Int {
         require(!FileManager.default.fileExists(atPath: staleTmp.path), "cleanupStaleTemporaryFiles removes aged .shermanst-tmp-* files")
         require(FileManager.default.fileExists(atPath: activeFile.path), "cleanupStaleTemporaryFiles preserves real project files")
         passed += 4
+
+        // 12. P0: Scoped/non-UI createProject & createRun with updateGlobalIndex: false must never hijack workspace.json
+        let baselineIndex = try store.loadWorkspaceIndex(in: workspaceRoot)
+        let projectC = try store.createProject(name: "Project C Isolated", in: workspaceRoot, updateGlobalIndex: false)
+        let indexAfterCreateProj = try store.loadWorkspaceIndex(in: workspaceRoot)
+        require(indexAfterCreateProj.activeProjectID == baselineIndex.activeProjectID, "createProject(updateGlobalIndex: false) must preserve workspace.json activeProjectID")
+        require(indexAfterCreateProj.activeRunID == baselineIndex.activeRunID, "createProject(updateGlobalIndex: false) must preserve workspace.json activeRunID")
+        _ = try store.createRun(
+            projectSlug: projectC.slug,
+            projectID: projectC.id,
+            title: "Scoped Run C",
+            mode: .hostMac,
+            in: workspaceRoot,
+            updateGlobalIndex: false
+        )
+        let indexAfterCreateRun = try store.loadWorkspaceIndex(in: workspaceRoot)
+        require(indexAfterCreateRun.activeProjectID == baselineIndex.activeProjectID, "createRun(updateGlobalIndex: false) must preserve workspace.json activeProjectID")
+        require(indexAfterCreateRun.activeRunID == baselineIndex.activeRunID, "createRun(updateGlobalIndex: false) must preserve workspace.json activeRunID")
+        passed += 4
     } catch {
         fatalError("ProjectWorkspaceStoreChecks failed unexpectedly: \(error)")
     }

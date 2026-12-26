@@ -70,6 +70,9 @@ fi
 cp "$CLI_PRODUCT_PATH" "$APP_DIR/Contents/Helpers/$CLI_HELPER"
 chmod 0755 "$APP_DIR/Contents/Helpers/$MCP_HELPER" "$APP_DIR/Contents/Helpers/$GUEST_HELPER" "$APP_DIR/Contents/Helpers/$CLI_HELPER"
 cp "$ROOT_DIR"/docs/user-guide/[0-9]*.md "$APP_DIR/Contents/Resources/Docs/"
+if [[ -f "$ROOT_DIR/docs/user-guide/README.md" ]]; then
+  cp "$ROOT_DIR/docs/user-guide/README.md" "$APP_DIR/Contents/Resources/Docs/README.md"
+fi
 cp "$ROOT_DIR/docs/LINUX_VM_SETUP.md" "$APP_DIR/Contents/Resources/Docs/LINUX_VM_SETUP.md"
 if [[ -f "$ROOT_DIR/Assets/AppIcon.icns" ]]; then
   cp "$ROOT_DIR/Assets/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"

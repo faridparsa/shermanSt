@@ -304,6 +304,13 @@ actor CanonicalToolDispatcher {
         let preContext = await buildExecutionContextMetadata()
         let telemetry = telemetryModel
         let completionMonitor = taskCompletionMonitor
+        let activeScopeKey = scope.scopeID.rawValue
+        let activeScopeTargetProjectSlug: String? = {
+            if let explicitActive = scope.profile.activeProjectSlug, scope.profile.isProjectAllowed(explicitActive) {
+                return explicitActive
+            }
+            return scope.profile.allowedProjectSlugs.first
+        }()
         let (stepID, preDispatchRunID): (UUID?, String?) = await MainActor.run {
             if name != "run.complete" {
                 _ = completionMonitor?.beginToolCall(mode: activeMode)
@@ -320,7 +327,8 @@ actor CanonicalToolDispatcher {
                 targetIDRaw: scope.targetID.rawValue,
                 targetDisplayName: scope.targetDisplayName
             )
-            return (sid, projectWorkspaceManager?.activeRun?.id)
+            let scopedRunID = projectWorkspaceManager?.scopedActiveRun(for: activeScopeKey)?.run.id
+            return (sid, scopedRunID)
         }
 
         let response: ToolDispatchResponse
@@ -501,16 +509,28 @@ actor CanonicalToolDispatcher {
                         responseSummary: responsePreview,
                         errorMessage: errorText
                     )
-                    if name == "run.complete" {
-                        projectWorkspaceManager?.recordExecutionSteps(
-                            telemetry.steps,
-                            mode: activeMode,
-                            targetRunID: preDispatchRunID,
-                            allowCreatingNewRun: false
-                        )
-                    } else {
-                        projectWorkspaceManager?.recordExecutionSteps(telemetry.steps, mode: activeMode)
-                    }
+            let scopedSteps = telemetry.steps.filter {
+                $0.connectionIDRaw == scope.connectionID.rawValue && $0.targetIDRaw == scope.targetID.rawValue
+            }
+            if name == "run.complete" {
+                projectWorkspaceManager?.recordExecutionSteps(
+                    scopedSteps,
+                    mode: activeMode,
+                    targetRunID: preDispatchRunID,
+                    allowCreatingNewRun: false,
+                    projectSlug: activeScopeTargetProjectSlug,
+                    scopeKey: activeScopeKey
+                )
+            } else {
+                projectWorkspaceManager?.recordExecutionSteps(
+                    scopedSteps,
+                    mode: activeMode,
+                    targetRunID: preDispatchRunID,
+                    allowCreatingNewRun: false,
+                    projectSlug: activeScopeTargetProjectSlug,
+                    scopeKey: activeScopeKey
+                )
+            }
                 }
                 if name != "run.complete" {
                     completionMonitor?.endToolCall()
@@ -528,8 +548,19 @@ actor CanonicalToolDispatcher {
 
     private func attachRunBriefHintIfNeeded(to response: ToolDispatchResponse) async -> ToolDispatchResponse {
         guard let mgr = projectWorkspaceManager else { return response }
+        let scope = ScopedDispatchContext.current
         let unlabeledRunInfo: (id: String, folderName: String)? = await MainActor.run {
-            guard let run = mgr.activeRun,
+            let run: ShermanRun?
+            if let scope {
+                guard let scopedPair = mgr.scopedActiveRun(for: scope.scopeID.rawValue),
+                      scope.profile.isProjectAllowed(scopedPair.projectSlug) else {
+                    return nil
+                }
+                run = scopedPair.run
+            } else {
+                run = mgr.activeRun
+            }
+            guard let run,
                   run.status == .active,
                   (run.prompt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) else {
                 return nil
@@ -774,13 +805,16 @@ actor CanonicalToolDispatcher {
 
             var authorizedRoots: [[String: Any]] = []
             let resolvedProjectSlug: String? = {
-                if let topBarProjectSlug, pairProfile.isProjectAllowed(topBarProjectSlug) {
-                    return topBarProjectSlug
-                }
                 if let activeSlug = pairProfile.activeProjectSlug, pairProfile.isProjectAllowed(activeSlug) {
                     return activeSlug
                 }
-                return pairProfile.allowedProjectSlugs.first
+                if let firstAllowed = pairProfile.allowedProjectSlugs.first {
+                    return firstAllowed
+                }
+                if let topBarProjectSlug, pairProfile.isProjectAllowed(topBarProjectSlug) {
+                    return topBarProjectSlug
+                }
+                return nil
             }()
             if let resolvedProjectSlug {
                 authorizedRoots.append([
@@ -1674,7 +1708,8 @@ actor CanonicalToolDispatcher {
     func resolveWorkspaceTarget(
         rootID: String,
         path: String,
-        allowRootDot: Bool
+        allowRootDot: Bool,
+        requestedProjectSlug: String? = nil
     ) async -> WorkspaceTargetResolution {
         guard let components = ProjectWorkspaceSecurity.validatedRelativeComponents(path) else {
             return .invalid("Invalid relative path '\(path)' for '\(rootID)' (no leading '/', '..', '\\\\', or null bytes).")
@@ -1693,17 +1728,23 @@ actor CanonicalToolDispatcher {
         }
         let targetSlug: String
         if let scope = ScopedDispatchContext.current {
-            if scope.profile.isProjectAllowed(snapshot.3) {
-                targetSlug = snapshot.3
+            if let requested = requestedProjectSlug?.trimmingCharacters(in: .whitespacesAndNewlines), !requested.isEmpty {
+                guard scope.profile.isProjectAllowed(requested) else {
+                    return .invalid("Access denied: project '\(requested)' is not permitted for \(scope.connectionID.shortDisplayName) → \(scope.targetDisplayName).")
+                }
+                targetSlug = requested
             } else if let explicitActive = scope.profile.activeProjectSlug, scope.profile.isProjectAllowed(explicitActive) {
                 targetSlug = explicitActive
+            } else if let scopedActive = await MainActor.run(body: { manager.scopedActiveProjectSlug(for: scope.scopeID.rawValue) }),
+                      scope.profile.isProjectAllowed(scopedActive) {
+                targetSlug = scopedActive
             } else if let firstAllowed = scope.profile.allowedProjectSlugs.first {
                 targetSlug = firstAllowed
             } else {
                 return .invalid("Access denied: no project grant enabled for \(scope.connectionID.shortDisplayName) → \(scope.targetDisplayName). Grant a project in Sherman St Access.")
             }
         } else {
-            targetSlug = snapshot.3
+            targetSlug = requestedProjectSlug ?? snapshot.3
         }
         let scopedRelativePath: String
         if rootID == "project" {
@@ -4465,6 +4506,20 @@ actor CanonicalToolDispatcher {
             )
         }()
 
+        let preEffective = inspection.effectiveTarget
+        let preApprovalSnapshot = ApprovedGUITargetSnapshot(
+            targetIDRaw: activeScope?.targetID.rawValue ?? TargetID.localMac.rawValue,
+            isRemoteTarget: isRemoteTarget,
+            targetDescription: inspection.targetDescription,
+            appIdentifier: isRemoteTarget ? nonAllowlistedID : preEffective?.bundleIdentifier,
+            appName: isRemoteTarget ? nonAllowlistedName : preEffective?.processName,
+            appPID: isRemoteTarget ? nil : preEffective?.processIdentifier,
+            windowTitle: isRemoteTarget ? nil : preEffective?.windowTitle,
+            frontmostBundleID: isRemoteTarget ? nil : inspection.frontmostTarget?.bundleIdentifier,
+            frontmostPID: isRemoteTarget ? nil : inspection.frontmostTarget?.processIdentifier,
+            wasSensitiveApp: sensitiveReason != nil
+        )
+
         let decision = authority.evaluateGUIOperation(
             scopeID: scopeID,
             antiSelfApprovalHit: antiSelfHit,
@@ -4528,17 +4583,18 @@ actor CanonicalToolDispatcher {
             if !isRemoteTarget {
                 await restoreFocusAfterApproval(previousApp: previousApp)
             }
-            // Re-inspect live window target after approval so nothing swapped to Sherman St / SecurityAgent.
-            if !isRemoteTarget && checkAntiSelfApproval {
-                let postInspection = await inspectTargetWindow(point: point, sensitivePolicy: sensitivePolicy, isVirtualDisplay: isVirtualDisplay)
-                if let postHit = postInspection.antiSelfApprovalBlockReason {
-                    await record(transport: transport, operation: operationName, target: postInspection.targetDescription, outcome: .blocked, detail: postHit)
-                    return postHit
-                }
-                if let postSensitive = postInspection.sensitiveAppReason {
-                    await record(transport: transport, operation: operationName, target: postInspection.targetDescription, outcome: .denied, detail: postSensitive)
-                    return postSensitive
-                }
+            if let abortReason = await verifyPostApprovalTarget(
+                approvedSnapshot: preApprovalSnapshot,
+                point: point,
+                sensitivePolicy: sensitivePolicy,
+                checkAntiSelfApproval: checkAntiSelfApproval,
+                isRemoteTarget: isRemoteTarget,
+                isRemoteSSH: isRemoteSSH,
+                isVirtualDisplay: isVirtualDisplay,
+                transport: transport,
+                operationName: operationName
+            ) {
+                return abortReason
             }
             return nil
 
@@ -4563,15 +4619,167 @@ actor CanonicalToolDispatcher {
             if !isRemoteTarget {
                 await restoreFocusAfterApproval(previousApp: previousApp)
             }
-            if !isRemoteTarget && checkAntiSelfApproval {
-                let postInspection = await inspectTargetWindow(point: point, sensitivePolicy: sensitivePolicy, isVirtualDisplay: isVirtualDisplay)
-                if let postHit = postInspection.antiSelfApprovalBlockReason {
-                    await record(transport: transport, operation: operationName, target: postInspection.targetDescription, outcome: .blocked, detail: postHit)
-                    return postHit
-                }
+            if let abortReason = await verifyPostApprovalTarget(
+                approvedSnapshot: preApprovalSnapshot,
+                point: point,
+                sensitivePolicy: sensitivePolicy,
+                checkAntiSelfApproval: checkAntiSelfApproval,
+                isRemoteTarget: isRemoteTarget,
+                isRemoteSSH: isRemoteSSH,
+                isVirtualDisplay: isVirtualDisplay,
+                transport: transport,
+                operationName: operationName
+            ) {
+                return abortReason
             }
             return nil
         }
+    }
+
+    struct ApprovedGUITargetSnapshot: Equatable, Sendable {
+        let targetIDRaw: String
+        let isRemoteTarget: Bool
+        let targetDescription: String
+        let appIdentifier: String?
+        let appName: String?
+        let appPID: pid_t?
+        let windowTitle: String?
+        let frontmostBundleID: String?
+        let frontmostPID: pid_t?
+        let wasSensitiveApp: Bool
+
+        static func driftReason(
+            approved: ApprovedGUITargetSnapshot,
+            current: ApprovedGUITargetSnapshot
+        ) -> String? {
+            if approved.targetIDRaw != current.targetIDRaw || approved.isRemoteTarget != current.isRemoteTarget {
+                return "GUI action aborted because the execution target changed after approval (\(approved.targetIDRaw) -> \(current.targetIDRaw))."
+            }
+            if let approvedID = normalized(approved.appIdentifier),
+               let currentID = normalized(current.appIdentifier),
+               approvedID.caseInsensitiveCompare(currentID) != .orderedSame {
+                return "GUI action aborted because the target application changed after approval (\(approved.appIdentifier ?? "unknown") -> \(current.appIdentifier ?? "unknown"))."
+            }
+            if let approvedPID = approved.appPID, approvedPID > 0,
+               let currentPID = current.appPID, currentPID > 0,
+               approvedPID != currentPID {
+                return "GUI action aborted because the target process identity changed after approval (PID \(approvedPID) -> \(currentPID))."
+            }
+            if let approvedFront = normalized(approved.frontmostBundleID),
+               let currentFront = normalized(current.frontmostBundleID),
+               approvedFront.caseInsensitiveCompare(currentFront) != .orderedSame {
+                return "GUI action aborted because the frontmost application changed after approval (\(approved.frontmostBundleID ?? "unknown") -> \(current.frontmostBundleID ?? "unknown"))."
+            }
+            if let approvedFrontPID = approved.frontmostPID, approvedFrontPID > 0,
+               let currentFrontPID = current.frontmostPID, currentFrontPID > 0,
+               approvedFrontPID != currentFrontPID {
+                return "GUI action aborted because the frontmost process changed after approval (PID \(approvedFrontPID) -> \(currentFrontPID))."
+            }
+            if let approvedWindow = normalized(approved.windowTitle),
+               let currentWindow = normalized(current.windowTitle),
+               approvedWindow != currentWindow {
+                return "GUI action aborted because the target window changed after approval."
+            }
+            if !approved.wasSensitiveApp && current.wasSensitiveApp {
+                return "GUI action aborted because the target became a sensitive application after approval."
+            }
+            return nil
+        }
+
+        private static func normalized(_ value: String?) -> String? {
+            guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else {
+                return nil
+            }
+            return trimmed
+        }
+    }
+
+    private func verifyPostApprovalTarget(
+        approvedSnapshot: ApprovedGUITargetSnapshot,
+        point: CGPoint?,
+        sensitivePolicy: SupervisedGUISensitiveAppPolicy,
+        checkAntiSelfApproval: Bool,
+        isRemoteTarget: Bool,
+        isRemoteSSH: Bool,
+        isVirtualDisplay: Bool,
+        transport: ActivityTransport,
+        operationName: String
+    ) async -> String? {
+        let currentTargetIDRaw = ScopedDispatchContext.current?.targetID.rawValue ?? TargetID.localMac.rawValue
+        if isRemoteTarget {
+            guard checkAntiSelfApproval else {
+                if approvedSnapshot.targetIDRaw != currentTargetIDRaw {
+                    let msg = "GUI action aborted because the remote target changed after approval (\(approvedSnapshot.targetIDRaw) -> \(currentTargetIDRaw))."
+                    await record(transport: transport, operation: operationName, target: currentTargetIDRaw, outcome: .blocked, detail: msg)
+                    return msg
+                }
+                return nil
+            }
+            let remoteCheck = await inspectRemoteTargetWindow(
+                isRemoteSSH: isRemoteSSH,
+                point: point,
+                sensitivePolicy: sensitivePolicy
+            )
+            if let postSensitive = remoteCheck.sensitiveReason, !approvedSnapshot.wasSensitiveApp {
+                await record(transport: transport, operation: operationName, target: remoteCheck.targetDescription, outcome: .denied, detail: postSensitive)
+                return "GUI action aborted after approval: \(postSensitive)"
+            }
+            let postSnapshot = ApprovedGUITargetSnapshot(
+                targetIDRaw: currentTargetIDRaw,
+                isRemoteTarget: true,
+                targetDescription: remoteCheck.targetDescription,
+                appIdentifier: remoteCheck.appIdentifier,
+                appName: remoteCheck.appName,
+                appPID: nil,
+                windowTitle: nil,
+                frontmostBundleID: nil,
+                frontmostPID: nil,
+                wasSensitiveApp: remoteCheck.sensitiveReason != nil
+            )
+            if let drift = ApprovedGUITargetSnapshot.driftReason(approved: approvedSnapshot, current: postSnapshot) {
+                await record(transport: transport, operation: operationName, target: remoteCheck.targetDescription, outcome: .blocked, detail: drift)
+                return drift
+            }
+            return nil
+        }
+
+        guard checkAntiSelfApproval else {
+            if approvedSnapshot.targetIDRaw != currentTargetIDRaw {
+                let msg = "GUI action aborted because the execution target changed after approval (\(approvedSnapshot.targetIDRaw) -> \(currentTargetIDRaw))."
+                await record(transport: transport, operation: operationName, target: currentTargetIDRaw, outcome: .blocked, detail: msg)
+                return msg
+            }
+            return nil
+        }
+
+        let postInspection = await inspectTargetWindow(point: point, sensitivePolicy: sensitivePolicy, isVirtualDisplay: isVirtualDisplay)
+        if let postHit = postInspection.antiSelfApprovalBlockReason {
+            await record(transport: transport, operation: operationName, target: postInspection.targetDescription, outcome: .blocked, detail: postHit)
+            return postHit
+        }
+        if let postSensitive = postInspection.sensitiveAppReason, !approvedSnapshot.wasSensitiveApp {
+            await record(transport: transport, operation: operationName, target: postInspection.targetDescription, outcome: .denied, detail: postSensitive)
+            return "GUI action aborted after approval: \(postSensitive)"
+        }
+        let postEffective = postInspection.effectiveTarget
+        let postSnapshot = ApprovedGUITargetSnapshot(
+            targetIDRaw: currentTargetIDRaw,
+            isRemoteTarget: false,
+            targetDescription: postInspection.targetDescription,
+            appIdentifier: postEffective?.bundleIdentifier,
+            appName: postEffective?.processName,
+            appPID: postEffective?.processIdentifier,
+            windowTitle: postEffective?.windowTitle,
+            frontmostBundleID: postInspection.frontmostTarget?.bundleIdentifier,
+            frontmostPID: postInspection.frontmostTarget?.processIdentifier,
+            wasSensitiveApp: postInspection.sensitiveAppReason != nil
+        )
+        if let drift = ApprovedGUITargetSnapshot.driftReason(approved: approvedSnapshot, current: postSnapshot) {
+            await record(transport: transport, operation: operationName, target: postInspection.targetDescription, outcome: .blocked, detail: drift)
+            return drift
+        }
+        return nil
     }
 
     private func restoreFocusAfterApproval(previousApp: NSRunningApplication?) async {
@@ -5461,17 +5669,59 @@ actor CanonicalToolDispatcher {
             goal = nil
         }
 
-        let started: (projectSlug: String, projectName: String, run: ShermanRun)? = await MainActor.run {
-            guard let mgr = projectWorkspaceManager else { return nil }
-            let mode = guiPolicyStore.executionTargetMode
-            guard let run = mgr.startMCPRun(title: title, prompt: prompt, goal: goal, mode: mode) else {
-                return nil
-            }
-            return (mgr.activeProject.slug, mgr.activeProject.name, run)
+        enum RunLookupResult {
+            case success((projectSlug: String, projectName: String, run: ShermanRun))
+            case failure(String)
         }
-        guard let started else {
-            await record(transport: transport, operation: "run.start", target: title, outcome: .failed, detail: "Workspace is unavailable to create run.")
-            return .error("Unable to start run: Sherman St workspace is unavailable.")
+        let scope = ScopedDispatchContext.current
+        let requestedSlug = (arguments["project_slug"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let startedResult: RunLookupResult = await MainActor.run {
+            guard let mgr = projectWorkspaceManager else {
+                return .failure("Unable to start run: Sherman St workspace is unavailable.")
+            }
+            let mode = guiPolicyStore.executionTargetMode
+            if let scope {
+                let targetSlug: String
+                if let requestedSlug, !requestedSlug.isEmpty {
+                    guard scope.profile.isProjectAllowed(requestedSlug) else {
+                        return .failure("Access denied: project '\(requestedSlug)' is not permitted for \(scope.connectionID.shortDisplayName) → \(scope.targetDisplayName).")
+                    }
+                    targetSlug = requestedSlug
+                } else if let explicitActive = scope.profile.activeProjectSlug, scope.profile.isProjectAllowed(explicitActive) {
+                    targetSlug = explicitActive
+                } else if let scopedActive = mgr.scopedActiveProjectSlug(for: scope.scopeID.rawValue),
+                          scope.profile.isProjectAllowed(scopedActive) {
+                    targetSlug = scopedActive
+                } else if let firstAllowed = scope.profile.allowedProjectSlugs.first {
+                    targetSlug = firstAllowed
+                } else {
+                    return .failure("Access denied: no project grant enabled for \(scope.connectionID.shortDisplayName) → \(scope.targetDisplayName). Grant a project in Sherman St Access.")
+                }
+                guard let targetProject = mgr.project(forSlug: targetSlug),
+                      let run = mgr.startMCPRun(
+                        title: title,
+                        prompt: prompt,
+                        goal: goal,
+                        mode: mode,
+                        projectSlug: targetProject.slug,
+                        scopeKey: scope.scopeID.rawValue
+                      ) else {
+                    return .failure("Unable to start run: project '\(targetSlug)' is unavailable.")
+                }
+                return .success((targetProject.slug, targetProject.name, run))
+            }
+            guard let run = mgr.startMCPRun(title: title, prompt: prompt, goal: goal, mode: mode) else {
+                return .failure("Unable to start run: Sherman St workspace is unavailable.")
+            }
+            return .success((mgr.activeProject.slug, mgr.activeProject.name, run))
+        }
+        let started: (projectSlug: String, projectName: String, run: ShermanRun)
+        switch startedResult {
+        case .success(let value):
+            started = value
+        case .failure(let message):
+            await record(transport: transport, operation: "run.start", target: title, outcome: .failed, detail: message)
+            return .error(message)
         }
 
         let payload: [String: Any] = [
@@ -5533,21 +5783,54 @@ actor CanonicalToolDispatcher {
             markCompleted = true
         }
 
-        let completed: (projectSlug: String, projectName: String, run: ShermanRun)? = await MainActor.run {
-            guard let mgr = projectWorkspaceManager,
-                  let run = mgr.completeMCPRun(
-                    summary: summary,
-                    outcome: outcome,
-                    highlights: highlights,
-                    markCompleted: markCompleted
-                  ) else {
-                return nil
-            }
-            return (mgr.activeProject.slug, mgr.activeProject.name, run)
+        enum RunCompleteResult {
+            case success((projectSlug: String, projectName: String, run: ShermanRun))
+            case failure(String)
         }
-        guard let completed else {
-            await record(transport: transport, operation: "run.complete", target: "-", outcome: .failed, detail: "No active or recent run available to complete.")
-            return .error("Unable to complete run: no active or recent run exists in the active project.")
+        let scope = ScopedDispatchContext.current
+        let completedResult: RunCompleteResult = await MainActor.run {
+            guard let mgr = projectWorkspaceManager else {
+                return .failure("Unable to complete run: workspace is unavailable.")
+            }
+            if let scope {
+                guard let targetSlug = mgr.scopedActiveRun(for: scope.scopeID.rawValue)?.projectSlug
+                    ?? (scope.profile.activeProjectSlug.flatMap { scope.profile.isProjectAllowed($0) ? $0 : nil })
+                    ?? scope.profile.allowedProjectSlugs.first else {
+                    return .failure("Access denied: no project grant enabled for \(scope.connectionID.shortDisplayName) → \(scope.targetDisplayName).")
+                }
+                guard scope.profile.isProjectAllowed(targetSlug) else {
+                    return .failure("Access denied: project '\(targetSlug)' is not permitted for \(scope.connectionID.shortDisplayName) → \(scope.targetDisplayName).")
+                }
+                guard let targetProject = mgr.project(forSlug: targetSlug),
+                      let run = mgr.completeMCPRun(
+                        summary: summary,
+                        outcome: outcome,
+                        highlights: highlights,
+                        markCompleted: markCompleted,
+                        projectSlug: targetProject.slug,
+                        scopeKey: scope.scopeID.rawValue
+                      ) else {
+                    return .failure("Unable to complete run: no active run exists in project '\(targetSlug)'.")
+                }
+                return .success((targetProject.slug, targetProject.name, run))
+            }
+            guard let run = mgr.completeMCPRun(
+                summary: summary,
+                outcome: outcome,
+                highlights: highlights,
+                markCompleted: markCompleted
+            ) else {
+                return .failure("Unable to complete run: no active or recent run exists in the active project.")
+            }
+            return .success((mgr.activeProject.slug, mgr.activeProject.name, run))
+        }
+        let completed: (projectSlug: String, projectName: String, run: ShermanRun)
+        switch completedResult {
+        case .success(let value):
+            completed = value
+        case .failure(let message):
+            await record(transport: transport, operation: "run.complete", target: "-", outcome: .failed, detail: message)
+            return .error(message)
         }
 
         var payload: [String: Any] = [

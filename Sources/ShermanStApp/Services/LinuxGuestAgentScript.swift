@@ -773,13 +773,15 @@ def parse_image_dimensions(raw_bytes: bytes):
     return None
 
 
-def remap_pointer_for_rotation(x: int, y: int, logical_w: int, logical_h: int, rotation_degrees: int) -> tuple:
+def remap_pointer_for_rotation(x: int, y: int, logical_w: int, logical_h: int, rotation_degrees: int, flipped: bool = False) -> tuple:
     """Maps coordinates from normalized upright screenshot logical space back to physical compositor output space."""
     rot = int(rotation_degrees or 0) % 360
     lw = max(1, int(logical_w or 1))
     lh = max(1, int(logical_h or 1))
     ix = max(0, min(lw - 1, int(x)))
     iy = max(0, min(lh - 1, int(y)))
+    if flipped:
+        ix = max(0, lw - 1 - ix)
     if rot == 90:
         return iy, max(0, lw - 1 - ix)
     if rot == 180:
@@ -2379,10 +2381,17 @@ class PinnedRootFS:
         matches = []
         skipped_sensitive = 0
         truncated = False
-        sensitive_tokens = (".env", ".pem", ".key", ".p12", "secret", "password", "credential", "id_rsa", "id_ed25519")
+        sensitive_tokens = (".env", ".pem", ".key", ".p12", ".pfx", "secret", "password", "credential", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
+        pem_markers = (
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+            "-----BEGIN EC PRIVATE KEY-----",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY-----",
+        )
         for dirpath, dirnames, filenames in os.walk(start_dir, followlinks=False):
             rel_dir = os.path.relpath(dirpath, start_dir)
-            dirnames[:] = sorted([d for d in dirnames if not d.startswith(".shermanst") and not os.path.islink(os.path.join(dirpath, d))])
+            dirnames[:] = sorted([d for d in dirnames if not d.startswith(".shermanst") and d.lower() != ".ssh" and not os.path.islink(os.path.join(dirpath, d))])
             for name in sorted(filenames):
                 if file_pattern and not fnmatch.fnmatch(name.lower(), file_pattern.lower()):
                     continue
@@ -2402,7 +2411,8 @@ class PinnedRootFS:
                 except UnicodeDecodeError:
                     continue
                 low_name = name.lower()
-                if any(tok in low_name for tok in sensitive_tokens) or "-----BEGIN PRIVATE KEY-----" in text or "-----BEGIN RSA PRIVATE KEY-----" in text:
+                upper_text = text.upper()
+                if any(tok in low_name for tok in sensitive_tokens) or any(m in upper_text for m in pem_markers):
                     skipped_sensitive += 1
                     continue
                 sub_rel = name if rel_dir == "." else os.path.join(rel_dir, name).replace(os.sep, "/")
@@ -4497,7 +4507,9 @@ class AgentSession:
             "systemctl enable --now ydotool >/dev/null 2>&1 || systemctl enable --now ydotoold >/dev/null 2>&1 || true; "
             "fi; "
             "if ! pgrep -x ydotoold >/dev/null 2>&1 && command -v ydotoold >/dev/null 2>&1; then "
-            "nohup ydotoold --socket-path=/tmp/.ydotool_socket --socket-perm=0666 >/dev/null 2>&1 </dev/null & "
+            "YD_DIR=\"${XDG_RUNTIME_DIR:-/tmp/shermanst-ydotool-$(id -u)}\"; "
+            "mkdir -p \"$YD_DIR\" && chmod 0700 \"$YD_DIR\" && "
+            "nohup ydotoold --socket-path=\"$YD_DIR/.ydotool_socket\" --socket-perm=0600 >/dev/null 2>&1 </dev/null & "
             "sleep 0.6; "
             "fi"
         )
@@ -6754,7 +6766,8 @@ def run_self_test() -> int:
             png_header = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 1080, 1920) + b"\x08\x02\x00\x00\x00"
             assert parse_image_dimensions(png_header) == (1080, 1920)
 
-            # 21. Wayland wlroots readiness precheck & grim error classification
+            # 21. Wayland wlroots readiness precheck, flipped transform remap & grim error classification
+            assert remap_pointer_for_rotation(100, 200, 1080, 1920, 0, flipped=True) == (979, 200)
             ok_miss, err_miss = probe_wayland_wlroots_readiness({"XDG_RUNTIME_DIR": tmp, "WAYLAND_DISPLAY": "wayland-missing-99"})
             assert not ok_miss and "WAYLAND_SOCKET_UNAVAILABLE" in (err_miss or "")
             assert classify_wayland_grim_error("unknown output DSI-1").startswith("WAYLAND_OUTPUT_UNAVAILABLE:")

@@ -60,6 +60,11 @@ Sherman St compiles under Swift 6 strict concurrency with `-warnings-as-errors` 
 
 These suites verify implementation invariants and catch regressions across releases. They are not a formal mathematical proof or an independent third-party security audit.
 
+### Implementation boundaries and lifecycle notes
+
+- **Run lifecycle (`run.start`)**: Calling `run.start` is optional for read-only inspection work; write/execution tasks benefit from explicit `run.start` / `run.complete` briefs scoped strictly to the calling `(Connection × Target)` profile.
+- **Authority & dormant helpers**: `CanonicalCommitAuthority` owns linearizable replay, approval consumption, and supervised GUI/terminal session ledgers. Direct Wave 2 descriptor-pinned file operations (`file.*`), PTY helpers (`terminal.spawn`/`stdin`/`poll`), and browser bridges enforce per-scope policy, `O_NOFOLLOW` containment, and secret classification inside `CanonicalToolDispatcher` alongside `CanonicalCommitAuthority` approval challenges. `CanonicalTerminalEffectStarter` is currently retained as a standalone reference adapter and is not invoked by production dispatch paths.
+
 ## Technical glossary
 
 - **AF_VSOCK**: A virtual socket address family for host-to-VM communication without routing traffic over TCP/IP.

@@ -161,19 +161,52 @@ public enum BrowserGovernancePolicy {
         let cleanedAllowed = allowedDomains
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { !$0.isEmpty }
-        if !cleanedAllowed.isEmpty {
-            let matchesAllowlist = cleanedAllowed.contains { pattern in
-                hostMatchesPattern(host: host, pattern: pattern)
-            }
-            if !matchesAllowlist {
-                return .denied(
-                    code: "BROWSER_DOMAIN_NOT_ALLOWED",
-                    reason: "Domain '\(host)' is not on Allowed Browser Domains for this connection profile."
-                )
-            }
+        let explicitlyAllowed = cleanedAllowed.contains { pattern in
+            hostMatchesPattern(host: host, pattern: pattern)
+        }
+
+        // Block loopback, private RFC1918, and link-local hosts by default unless explicitly opted in.
+        if isLoopbackOrPrivateHost(host) && !explicitlyAllowed {
+            return .denied(
+                code: "BROWSER_PRIVATE_HOST_BLOCKED",
+                reason: "Blocked loopback, private, or link-local address '\(host)' by default. Explicitly add it to Allowed Browser Domains to opt in."
+            )
+        }
+
+        if !cleanedAllowed.isEmpty && !explicitlyAllowed {
+            return .denied(
+                code: "BROWSER_DOMAIN_NOT_ALLOWED",
+                reason: "Domain '\(host)' is not on Allowed Browser Domains for this connection profile."
+            )
         }
 
         return .allowed(normalizedHost: host)
+    }
+
+    public static func isLoopbackOrPrivateHost(_ rawHost: String) -> Bool {
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while host.hasSuffix(".") { host.removeLast() }
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local") {
+            return true
+        }
+        if host == "::1" || host == "::" || host == "0.0.0.0" {
+            return true
+        }
+        if host.hasPrefix("fe80:") || host.hasPrefix("fc") || host.hasPrefix("fd") {
+            return true
+        }
+        let octets = host.split(separator: ".").compactMap { Int($0) }
+        if octets.count == 4 && octets.allSatisfy({ (0...255).contains($0) }) {
+            let a = octets[0], b = octets[1]
+            if a == 127 || a == 10 || a == 0 { return true }
+            if a == 169 && b == 254 { return true }
+            if a == 172 && (16...31).contains(b) { return true }
+            if a == 192 && b == 168 { return true }
+        }
+        return false
     }
 
     public static func hostMatchesPattern(host: String, pattern: String) -> Bool {
@@ -221,7 +254,7 @@ public enum BrowserGovernancePolicy {
         autocomplete: String?
     ) -> Bool {
         if let t = type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           t == "password" {
+           t == "password" || t == "hidden" {
             return true
         }
         if let ac = autocomplete?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),

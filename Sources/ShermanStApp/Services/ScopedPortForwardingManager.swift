@@ -42,6 +42,8 @@ final class ScopedPortForwardingManager: ObservableObject {
     }
 
     private var runtimesByID: [String: ForwardRuntime] = [:]
+    private var reservedScopeCounts: [String: Int] = [:]
+    private var reservedGlobalCount: Int = 0
 
     private init() {}
 
@@ -57,16 +59,29 @@ final class ScopedPortForwardingManager: ObservableObject {
         targetKey: String,
         activityLog: LocalActivityLog? = nil
     ) async -> Result<PortForwardBinding, Error> {
-        let scopeCount = runtimesByID.values.filter { $0.binding.scopeKey == scopeKey }.count
-        if scopeCount >= ScopedPortForwardValidator.maximumForwardsPerScope {
+        let activeScopeCount = runtimesByID.values.filter { $0.binding.scopeKey == scopeKey }.count
+        let totalScopeCount = activeScopeCount + (reservedScopeCounts[scopeKey] ?? 0)
+        if totalScopeCount >= ScopedPortForwardValidator.maximumForwardsPerScope {
             return .failure(ScopedPortForwardError.capacityExceeded(
                 "Scope port-forward limit reached (\(ScopedPortForwardValidator.maximumForwardsPerScope) active forwards)."
             ))
         }
-        if runtimesByID.count >= ScopedPortForwardValidator.maximumGlobalForwards {
+        if (runtimesByID.count + reservedGlobalCount) >= ScopedPortForwardValidator.maximumGlobalForwards {
             return .failure(ScopedPortForwardError.capacityExceeded(
                 "Global port-forward limit reached (\(ScopedPortForwardValidator.maximumGlobalForwards) active forwards)."
             ))
+        }
+
+        // Reserve capacity BEFORE any suspension/await so concurrent opens cannot oversubscribe.
+        reservedScopeCounts[scopeKey, default: 0] += 1
+        reservedGlobalCount += 1
+        defer {
+            if let remaining = reservedScopeCounts[scopeKey], remaining > 1 {
+                reservedScopeCounts[scopeKey] = remaining - 1
+            } else {
+                reservedScopeCounts.removeValue(forKey: scopeKey)
+            }
+            reservedGlobalCount = max(0, reservedGlobalCount - 1)
         }
 
         let resolvedLocalPort: UInt16
@@ -80,6 +95,11 @@ final class ScopedPortForwardingManager: ObservableObject {
                 return .failure(ScopedPortForwardError.nonLoopbackBindRejected)
             }
             resolvedLocalPort = UInt16(requestedLocalPort)
+            if Self.canConnectLoopback(port: resolvedLocalPort) {
+                return .failure(ScopedPortForwardError.forwardDidNotEstablish(
+                    "Local port \(resolvedLocalPort) on 127.0.0.1 is already in use."
+                ))
+            }
         }
 
         let bindSpec = "\(ScopedPortForwardValidator.strictLoopbackBindAddress):\(resolvedLocalPort):\(remoteHost):\(remotePort)"
@@ -136,7 +156,8 @@ final class ScopedPortForwardingManager: ObservableObject {
             return .failure(ScopedPortForwardError.sshLaunchFailed(error.localizedDescription))
         }
 
-        // Wait up to 1.5s to confirm ExitOnForwardFailure=yes accepted the bind & session stayed alive.
+        // Require positive readiness within 1.5s; terminate timed-out SSH processes cleanly (no fallthrough).
+        var isReady = false
         for _ in 0..<15 {
             if !process.isRunning {
                 let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
@@ -145,6 +166,7 @@ final class ScopedPortForwardingManager: ObservableObject {
                 return .failure(ScopedPortForwardError.forwardDidNotEstablish(msg))
             }
             if Self.canConnectLoopback(port: resolvedLocalPort) {
+                isReady = true
                 break
             }
             try? await Task.sleep(nanoseconds: 100_000_000)
@@ -155,6 +177,12 @@ final class ScopedPortForwardingManager: ObservableObject {
             let msg = String(data: errData, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit code \(process.terminationStatus)"
             return .failure(ScopedPortForwardError.forwardDidNotEstablish(msg))
+        }
+        if !isReady {
+            process.terminate()
+            return .failure(ScopedPortForwardError.forwardDidNotEstablish(
+                "Timed out waiting for SSH loopback port 127.0.0.1:\(resolvedLocalPort) to accept connections."
+            ))
         }
 
         let now = Date()

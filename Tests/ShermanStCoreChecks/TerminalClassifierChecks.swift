@@ -93,6 +93,10 @@ func runTerminalClassifierChecks() -> Int {
     check(TerminalCommandEffectClassifier.classify("x" + String(repeating: "a", count: 16_384)) ==
           .uncertainDestructiveEffect(summary: "Command is empty or outside the supported size bound"),
           "oversized command fails closed")
+    check(TerminalCommandEffectClassifier.classify("awk '{print $1}' secrets.txt") != .contentReadRequiresClassification,
+          "awk is not treated as a safe content-read command")
+    check(TerminalCommandEffectClassifier.classify("sed -n '1p' secrets.txt") != .contentReadRequiresClassification,
+          "sed is not treated as a safe content-read command")
 
     return checks
 }

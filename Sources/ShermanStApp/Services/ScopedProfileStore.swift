@@ -350,23 +350,67 @@ private final class ScopedProfileBackingStore: @unchecked Sendable {
     }
 
     func replaceRoutings(_ routingConfigs: [ConnectionRoutingConfig]) {
+        try? replaceRoutingsThrowing(routingConfigs)
+    }
+
+    func replaceRoutingsThrowing(_ routingConfigs: [ConnectionRoutingConfig]) throws {
         lock.lock()
+        defer { lock.unlock() }
+        let previousRouting = lockedRouting
         var nextRouting: [ConnectionID: ConnectionRoutingConfig] = [:]
         for var item in routingConfigs {
             item.normalize()
             nextRouting[item.connectionID] = item
         }
         lockedRouting = nextRouting
-        persistRoutingLocked()
-        lock.unlock()
+        do {
+            try persistRoutingThrowingLocked()
+        } catch {
+            lockedRouting = previousRouting
+            throw error
+        }
     }
 
     func replaceProfiles(_ profiles: [ScopedConnectionTargetProfile]) {
+        try? replaceProfilesThrowing(profiles)
+    }
+
+    func replaceProfilesThrowing(_ profiles: [ScopedConnectionTargetProfile]) throws {
         lock.lock()
+        defer { lock.unlock() }
+        let previousProfiles = lockedProfiles
         var nextProfiles: [ProfileScopeID: ScopedConnectionTargetProfile] = [:]
         for item in profiles {
             nextProfiles[item.scopeID] = item
         }
+
+        // Persist all incoming profiles BEFORE removing obsolete files or swapping memory state.
+        var writtenURLs: [URL] = []
+        var backupsByURL: [URL: Data] = [:]
+        do {
+            Self.ensurePrivateDirectory(pairsDirectoryURL)
+            for profile in nextProfiles.values {
+                let fileURL = pairsDirectoryURL.appendingPathComponent("\(profile.scopeID.storageKey).json", isDirectory: false)
+                if FileManager.default.fileExists(atPath: fileURL.path),
+                   let existing = try? Data(contentsOf: fileURL) {
+                    backupsByURL[fileURL] = existing
+                }
+                try persistProfileThrowingLocked(profile)
+                writtenURLs.append(fileURL)
+            }
+        } catch {
+            // Roll back any profile files written before the failure.
+            for url in writtenURLs {
+                if let previousData = backupsByURL[url] {
+                    try? Self.writeAtomicPrivateFile(previousData, to: url)
+                } else {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+            lockedProfiles = previousProfiles
+            throw error
+        }
+
         lockedProfiles = nextProfiles
 
         let activeFileNames = Set(nextProfiles.keys.map { "\($0.storageKey).json" })
@@ -381,10 +425,6 @@ private final class ScopedProfileBackingStore: @unchecked Sendable {
                 }
             }
         }
-        for profile in nextProfiles.values {
-            persistProfileLocked(profile)
-        }
-        lock.unlock()
     }
 
     private func loadFromDisk() {
@@ -491,6 +531,10 @@ private final class ScopedProfileBackingStore: @unchecked Sendable {
     }
 
     private func persistRoutingLocked() {
+        try? persistRoutingThrowingLocked()
+    }
+
+    private func persistRoutingThrowingLocked() throws {
         Self.ensurePrivateDirectory(baseDirectoryURL)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -500,20 +544,22 @@ private final class ScopedProfileBackingStore: @unchecked Sendable {
             migrationVersion: migrationVersion,
             connections: lockedRouting.values.sorted { $0.connectionID.rawValue < $1.connectionID.rawValue }
         )
-        if let data = try? encoder.encode(envelope) {
-            Self.writeAtomicPrivateFile(data, to: routingFileURL)
-        }
+        let data = try encoder.encode(envelope)
+        try Self.writeAtomicPrivateFile(data, to: routingFileURL)
     }
 
     private func persistProfileLocked(_ profile: ScopedConnectionTargetProfile) {
+        try? persistProfileThrowingLocked(profile)
+    }
+
+    private func persistProfileThrowingLocked(_ profile: ScopedConnectionTargetProfile) throws {
         Self.ensurePrivateDirectory(pairsDirectoryURL)
         let fileURL = pairsDirectoryURL.appendingPathComponent("\(profile.scopeID.storageKey).json", isDirectory: false)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        if let data = try? encoder.encode(profile) {
-            Self.writeAtomicPrivateFile(data, to: fileURL)
-        }
+        let data = try encoder.encode(profile)
+        try Self.writeAtomicPrivateFile(data, to: fileURL)
     }
 
     private static func ensurePrivateDirectory(_ url: URL) {
@@ -528,7 +574,7 @@ private final class ScopedProfileBackingStore: @unchecked Sendable {
         _ = chmod(url.path, 0o700)
     }
 
-    private static func writeAtomicPrivateFile(_ data: Data, to url: URL) {
+    private static func writeAtomicPrivateFile(_ data: Data, to url: URL) throws {
         let tempURL = url.deletingLastPathComponent()
             .appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString.lowercased())")
         do {
@@ -542,6 +588,7 @@ private final class ScopedProfileBackingStore: @unchecked Sendable {
             _ = chmod(url.path, 0o600)
         } catch {
             try? FileManager.default.removeItem(at: tempURL)
+            throw error
         }
     }
 }
@@ -954,8 +1001,18 @@ final class ScopedProfileStore: ObservableObject {
         publishLockedSnapshotOnMain()
     }
 
+    func replaceRoutingsThrowing(_ routingConfigs: [ConnectionRoutingConfig]) throws {
+        try backing.replaceRoutingsThrowing(routingConfigs)
+        publishLockedSnapshotOnMain()
+    }
+
     func replaceProfiles(_ profiles: [ScopedConnectionTargetProfile]) {
         backing.replaceProfiles(profiles)
+        publishLockedSnapshotOnMain()
+    }
+
+    func replaceProfilesThrowing(_ profiles: [ScopedConnectionTargetProfile]) throws {
+        try backing.replaceProfilesThrowing(profiles)
         publishLockedSnapshotOnMain()
     }
 

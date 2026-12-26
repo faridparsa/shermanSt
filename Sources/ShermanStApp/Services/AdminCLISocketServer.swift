@@ -515,6 +515,32 @@ final class AdminCLISocketServer: @unchecked Sendable {
         var importHasPrivilegeExpansions: Bool? = nil
 
         if request.command == .configImport {
+            // Authenticate / verify anti-self-escalation BEFORE reading any referenced payload file on disk.
+            let preAncestry = SupervisedTerminalAncestryInspector.inspect(
+                peerPID: kernelPeerPID,
+                supervisedPIDs: registry.activePIDs(),
+                parentPIDProvider: parentPIDProvider
+            )
+            switch preAncestry {
+            case .clean:
+                break
+            case .descendsFromSupervisedTerminal(let matchedPID):
+                return AdminCLIResponse(
+                    requestID: request.requestID,
+                    exitCode: .denied,
+                    riskClass: .privilegeWrite,
+                    message: "Denied: supervised terminal process (PID \(matchedPID)) cannot invoke 'config.import'."
+                )
+            case .unresolved(let reason):
+                if strictAncestryMode {
+                    return AdminCLIResponse(
+                        requestID: request.requestID,
+                        exitCode: .denied,
+                        riskClass: .privilegeWrite,
+                        message: "Denied: unable to verify caller ancestry for 'config.import' (\(reason))."
+                    )
+                }
+            }
             if let rawStrategy = request.arguments["strategy"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                let parsed = SettingsBundleImportStrategy(rawValue: rawStrategy) {
                 resolvedImportStrategy = parsed
@@ -529,11 +555,49 @@ final class AdminCLISocketServer: @unchecked Sendable {
             do {
                 let bundleData: Data
                 if let inlineJSON = request.arguments["bundle_json"], let data = inlineJSON.data(using: .utf8) {
+                    guard data.count <= SettingsBundleCodec.maximumEnvelopeBytes else {
+                        return AdminCLIResponse(
+                            requestID: request.requestID,
+                            exitCode: .error,
+                            riskClass: .privilegeWrite,
+                            message: "config.import payload exceeds \(SettingsBundleCodec.maximumEnvelopeBytes) byte limit."
+                        )
+                    }
                     bundleData = data
                 } else if let path = request.arguments["path"] {
                     let expanded = (path as NSString).expandingTildeInPath
-                    let url = URL(fileURLWithPath: expanded)
-                    bundleData = try Data(contentsOf: url)
+                    let fd = expanded.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) }
+                    guard fd >= 0 else {
+                        return AdminCLIResponse(
+                            requestID: request.requestID,
+                            exitCode: .error,
+                            riskClass: .privilegeWrite,
+                            message: "Unable to open config bundle (errno \(errno)). Symlinks are rejected."
+                        )
+                    }
+                    defer { _ = Darwin.close(fd) }
+                    var st = stat()
+                    guard fstat(fd, &st) == 0,
+                          (st.st_mode & S_IFMT) == S_IFREG,
+                          st.st_size >= 0,
+                          st.st_size <= Int64(SettingsBundleCodec.maximumEnvelopeBytes) else {
+                        return AdminCLIResponse(
+                            requestID: request.requestID,
+                            exitCode: .error,
+                            riskClass: .privilegeWrite,
+                            message: "config.import path must be a regular file within \(SettingsBundleCodec.maximumEnvelopeBytes) bytes."
+                        )
+                    }
+                    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+                    bundleData = (try handle.read(upToCount: SettingsBundleCodec.maximumEnvelopeBytes + 1)) ?? Data()
+                    guard bundleData.count <= SettingsBundleCodec.maximumEnvelopeBytes else {
+                        return AdminCLIResponse(
+                            requestID: request.requestID,
+                            exitCode: .error,
+                            riskClass: .privilegeWrite,
+                            message: "config.import file exceeds \(SettingsBundleCodec.maximumEnvelopeBytes) byte limit."
+                        )
+                    }
                 } else {
                     return AdminCLIResponse(
                         requestID: request.requestID,

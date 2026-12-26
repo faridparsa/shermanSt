@@ -136,8 +136,12 @@ extension CanonicalToolDispatcher {
         arguments: [String: Any],
         transport: ActivityTransport
     ) async -> ToolDispatchResponse {
-        // Keep exact legacy response format when Wave 2 chunk/encoding options are omitted.
-        if arguments["encoding"] == nil && arguments["offset"] == nil && arguments["length"] == nil {
+        // Keep exact legacy response format when Wave 2 chunk/encoding/line options are omitted.
+        if arguments["encoding"] == nil
+            && arguments["offset"] == nil
+            && arguments["length"] == nil
+            && arguments["start_line"] == nil
+            && arguments["line_count"] == nil {
             return await handleFileRead(operationID: operationID, arguments: arguments, transport: transport)
         }
 
@@ -149,6 +153,8 @@ extension CanonicalToolDispatcher {
         guard let encoding = FileReadEncoding(rawValue: encodingRaw) else {
             return .error("Invalid file.read encoding (expected 'utf8' or 'base64').")
         }
+        let startLine = integerArgument(arguments["start_line"], min: 1, max: 10_000_000)
+        let lineCount = integerArgument(arguments["line_count"], min: 1, max: 5_000)
         let offset = (arguments["offset"] as? NSNumber)?.int64Value ?? 0
         let length = integerArgument(arguments["length"], min: 1, max: Wave2FileConstants.maxChunkReadBytes) ?? Wave2FileConstants.defaultChunkReadBytes
         guard offset >= 0 else { return .error("Invalid offset for file.read.") }
@@ -236,14 +242,13 @@ extension CanonicalToolDispatcher {
         }
 
         do {
-            let chunk = try loc.store.readFileChunk(
+            // Classify the entire pinned file before slicing so chunked reads cannot bypass PEM/key/env detection.
+            let fullForClassification = try loc.store.readAllBytesForClassification(
                 rootURL: loc.rootURL,
-                relativePath: loc.scopedRelativePath,
-                offset: offset,
-                length: length
+                relativePath: loc.scopedRelativePath
             )
             let authRes = await authorizeSensitiveReadIfNeeded(
-                data: chunk.data,
+                data: fullForClassification,
                 components: loc.components,
                 canonicalRootID: loc.canonicalRootID,
                 rootID: rootID,
@@ -253,33 +258,80 @@ extension CanonicalToolDispatcher {
             )
             if let denial = authRes.error { return .error(denial) }
 
-            let encodedText: String
-            let usedEncoding: String
-            if encoding == .base64 {
-                encodedText = chunk.data.base64EncodedString()
-                usedEncoding = "base64"
-            } else if let utf8 = String(data: chunk.data, encoding: .utf8) {
-                encodedText = utf8
-                usedEncoding = "utf8"
+            let chunk = try loc.store.readFileChunk(
+                rootURL: loc.rootURL,
+                relativePath: loc.scopedRelativePath,
+                offset: offset,
+                length: length
+            )
+
+            var payload: [String: Any]
+            if let startLine {
+                guard let fullText = String(data: fullForClassification, encoding: .utf8) else {
+                    return .error("Line slicing requires a UTF-8 text file.")
+                }
+                let lines = fullText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+                let startIdx = startLine - 1
+                let count = lineCount ?? 200
+                let endIdx = min(lines.count, startIdx + count)
+                let sliceLines = (startIdx < lines.count) ? Array(lines[startIdx..<endIdx]) : []
+                let eof = endIdx >= lines.count
+                payload = [
+                    "status": "ok",
+                    "root_id": rootID,
+                    "path": path,
+                    "encoding": "utf8",
+                    "content": sliceLines.joined(separator: "\n"),
+                    "total_size": fullForClassification.count,
+                    "start_line": startLine,
+                    "line_count": sliceLines.count,
+                    "total_lines": lines.count,
+                    "eof": eof
+                ]
             } else {
-                encodedText = chunk.data.base64EncodedString()
-                usedEncoding = "base64"
+                let encodedText: String
+                let usedEncoding: String
+                if encoding == .base64 {
+                    encodedText = chunk.data.base64EncodedString()
+                    usedEncoding = "base64"
+                } else if let utf8 = String(data: chunk.data, encoding: .utf8) {
+                    encodedText = utf8
+                    usedEncoding = "utf8"
+                } else {
+                    encodedText = chunk.data.base64EncodedString()
+                    usedEncoding = "base64"
+                }
+                payload = [
+                    "status": "ok",
+                    "root_id": rootID,
+                    "path": path,
+                    "encoding": usedEncoding,
+                    "content": encodedText,
+                    "total_size": chunk.totalSize,
+                    "offset": chunk.offset,
+                    "bytes_read": chunk.data.count,
+                    "eof": chunk.eof
+                ]
+                if !chunk.eof {
+                    payload["next_offset"] = chunk.offset + UInt64(chunk.data.count)
+                }
             }
-            var payload: [String: Any] = [
-                "status": "ok",
-                "root_id": rootID,
-                "path": path,
-                "encoding": usedEncoding,
-                "content": encodedText,
-                "total_size": chunk.totalSize,
-                "offset": chunk.offset,
-                "bytes_read": chunk.data.count,
-                "eof": chunk.eof
-            ]
             if let slug = loc.resolvedProjectSlug { payload["project_slug"] = slug }
             let jsonData = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .prettyPrinted])) ?? Data()
             await record(transport: transport, operation: "file.read", target: "\(rootID):/\(path)", outcome: .succeeded, detail: "Read \(chunk.data.count) bytes (offset=\(chunk.offset), eof=\(chunk.eof)).")
             return .ok(String(data: jsonData, encoding: .utf8) ?? "{}")
+        } catch let fsError as ProjectWorkspaceFSError {
+            let codePrefix: String
+            switch fsError {
+            case let .openObjectFailed(errCode) where errCode == ENOENT:
+                codePrefix = "NOT_FOUND"
+            case let .openObjectFailed(errCode) where errCode == EACCES || errCode == EPERM:
+                codePrefix = "PERMISSION_DENIED"
+            default:
+                codePrefix = "READ_FAILED"
+            }
+            await record(transport: transport, operation: "file.read", target: "\(rootID):/\(path)", outcome: .failed, detail: "\(codePrefix): \(fsError)")
+            return .error("\(codePrefix): Unable to read '\(path)' safely in '\(rootID)': \(fsError)")
         } catch {
             await record(transport: transport, operation: "file.read", target: "\(rootID):/\(path)", outcome: .failed, detail: "Descriptor-pinned chunked read failed: \(error)")
             return .error("Unable to read '\(path)' safely in '\(rootID)': \(error)")
@@ -376,6 +428,22 @@ extension CanonicalToolDispatcher {
         switch await resolveHostFSLocation(rootID: rootID, path: path, writeAccess: true, allowRootDot: false, operation: "file.write", transport: transport) {
         case let .invalid(err): return .error(err)
         case let .resolved(res): loc = res
+        }
+
+        // Enforce secret-path/content classification and approval consistently on file.write.
+        if ProjectWorkspaceSecurity.isSensitiveCandidate(components: loc.components, data: bytes) {
+            let authRes = await authorizeSensitiveReadIfNeeded(
+                data: bytes,
+                components: loc.components,
+                canonicalRootID: loc.canonicalRootID,
+                rootID: rootID,
+                path: path,
+                operationID: operationID,
+                transport: transport
+            )
+            if let denial = authRes.error {
+                return .error(denial)
+            }
         }
 
         do {
@@ -718,21 +786,29 @@ extension CanonicalToolDispatcher {
         case let .resolved(res): dstLoc = res
         }
 
-        if let st = try? srcLoc.store.statEntry(rootURL: srcLoc.rootURL, relativePath: srcLoc.scopedRelativePath),
-           st.exists, st.kind == "file",
-           let sample = try? srcLoc.store.readFileChunk(rootURL: srcLoc.rootURL, relativePath: srcLoc.scopedRelativePath, offset: 0, length: 65_536).data {
-            let authRes = await authorizeSensitiveReadIfNeeded(
-                data: sample,
-                components: srcLoc.components,
-                canonicalRootID: srcLoc.canonicalRootID,
-                rootID: rootID,
-                path: srcPath,
-                operationID: operationID,
-                transport: transport
-            )
-            if let denial = authRes.error {
-                return .error(denial)
+        do {
+            let st = try srcLoc.store.statEntry(rootURL: srcLoc.rootURL, relativePath: srcLoc.scopedRelativePath)
+            if st.exists && st.kind == "file" {
+                let fullData = try srcLoc.store.readAllBytesForClassification(
+                    rootURL: srcLoc.rootURL,
+                    relativePath: srcLoc.scopedRelativePath
+                )
+                let authRes = await authorizeSensitiveReadIfNeeded(
+                    data: fullData,
+                    components: srcLoc.components,
+                    canonicalRootID: srcLoc.canonicalRootID,
+                    rootID: rootID,
+                    path: srcPath,
+                    operationID: operationID,
+                    transport: transport
+                )
+                if let denial = authRes.error {
+                    return .error(denial)
+                }
             }
+        } catch {
+            await record(transport: transport, operation: "file.rename", target: "\(rootID):/\(srcPath)", outcome: .blocked, detail: "Failed closed: unable to classify source before rename.")
+            return .error("file.rename failed closed: unable to inspect source file for secret classification.")
         }
 
         do {
@@ -823,6 +899,34 @@ extension CanonicalToolDispatcher {
         case let .resolved(res): loc = res
         }
 
+        // Classify full pinned file content before editing and require secret grant + one-use approval if sensitive.
+        let editComponents = path.split(separator: "/").map(String.init)
+        let preEditData: Data
+        do {
+            preEditData = try loc.store.readAllBytesForClassification(
+                rootURL: loc.rootURL,
+                relativePath: loc.scopedRelativePath
+            )
+        } catch {
+            await record(transport: transport, operation: "file.edit", target: "\(rootID):/\(path)", outcome: .blocked, detail: "Unable to classify target before edit.")
+            return .error("file.edit failed closed: unable to read target for secret classification.")
+        }
+        let isSensitiveFile = ProjectWorkspaceSecurity.isSensitiveCandidate(components: editComponents, data: preEditData)
+        if isSensitiveFile {
+            let authRes = await authorizeSensitiveReadIfNeeded(
+                data: preEditData,
+                components: editComponents,
+                canonicalRootID: loc.canonicalRootID,
+                rootID: rootID,
+                path: path,
+                operationID: operationID,
+                transport: transport
+            )
+            if let denial = authRes.error {
+                return .error(denial)
+            }
+        }
+
         do {
             let outcome = try loc.store.editFileAtomic(
                 rootURL: loc.rootURL,
@@ -831,19 +935,31 @@ extension CanonicalToolDispatcher {
                 mode: mode
             )
             await MainActor.run { loc.projectManager?.refreshActiveListings() }
-            let payload: [String: Any] = [
+            var payload: [String: Any] = [
                 "status": "ok",
                 "root_id": rootID,
                 "path": path,
                 "replacements": outcome.replacements,
                 "lines_before": outcome.linesBefore,
-                "lines_after": outcome.linesAfter,
-                "sha256": outcome.sha256After,
-                "sha256_before": outcome.sha256Before,
-                "diff_preview": outcome.diffPreview
+                "lines_after": outcome.linesAfter
             ]
+            if isSensitiveFile {
+                payload["sensitive_content_redacted"] = true
+            } else {
+                payload["sha256"] = outcome.sha256After
+                payload["sha256_before"] = outcome.sha256Before
+                payload["diff_preview"] = outcome.diffPreview
+            }
             let jsonData = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .prettyPrinted])) ?? Data()
-            await record(transport: transport, operation: "file.edit", target: "\(rootID):/\(path)", outcome: .succeeded, detail: "Applied \(outcome.replacements) edit(s); sha256=\(outcome.sha256After.prefix(12)).")
+            await record(
+                transport: transport,
+                operation: "file.edit",
+                target: "\(rootID):/\(path)",
+                outcome: .succeeded,
+                detail: isSensitiveFile
+                    ? "Applied \(outcome.replacements) edit(s) to sensitive file (diff/hashes omitted)."
+                    : "Applied \(outcome.replacements) edit(s); sha256=\(outcome.sha256After.prefix(12))."
+            )
             return .ok(String(data: jsonData, encoding: .utf8) ?? "{}")
         } catch ProjectWorkspaceFSError.editFailed(let editErr) {
             await record(transport: transport, operation: "file.edit", target: "\(rootID):/\(path)", outcome: .blocked, detail: editErr.message)
@@ -862,9 +978,13 @@ extension CanonicalToolDispatcher {
               let pattern = boundedString(arguments["pattern"], max: 256) else {
             return .error("Invalid file.search arguments.")
         }
+        if pattern.contains("{") && pattern.contains("}") && pattern.contains(",") {
+            return .error("UNSUPPORTED_GLOB: Brace expansion globs (e.g. '*{A,B}*') are not supported in file.search. Issue separate searches per pattern instead.")
+        }
         let path = boundedString(arguments["path"], max: 4_096) ?? "."
         let maxResults = integerArgument(arguments["max_results"], min: 1, max: 500) ?? 100
         let maxDepth = integerArgument(arguments["max_depth"], min: 1, max: 16) ?? 8
+        let cursor = boundedString(arguments["cursor"], max: 32)
 
         let routing = await evaluateRouting(for: .fileSearch)
         if rootID != "project", (routing == .dispatchToRemoteSSH || routing == .dispatchToGuestVM) {
@@ -913,7 +1033,12 @@ extension CanonicalToolDispatcher {
                 pattern: pattern,
                 maxResults: maxResults,
                 maxDepth: maxDepth,
+                cursor: cursor,
                 isDeniedRelativePath: { relPath in
+                    if path != ".build" && !path.hasPrefix(".build/") {
+                        let parts = relPath.split(separator: "/")
+                        if parts.contains(".build") { return true }
+                    }
                     if let profile {
                         return profile.isPathDenied(relPath) != nil
                     }
@@ -927,7 +1052,7 @@ extension CanonicalToolDispatcher {
                     "size_bytes": item.sizeBytes
                 ]
             }
-            let payload: [String: Any] = [
+            var payload: [String: Any] = [
                 "status": "ok",
                 "root_id": rootID,
                 "pattern": pattern,
@@ -935,6 +1060,9 @@ extension CanonicalToolDispatcher {
                 "matches": matchesJSON,
                 "truncated": res.truncated
             ]
+            if let nextCursor = res.nextCursor {
+                payload["next_cursor"] = nextCursor
+            }
             let jsonData = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .prettyPrinted])) ?? Data()
             await record(transport: transport, operation: "file.search", target: "\(rootID):/\(path) [\(pattern)]", outcome: .succeeded, detail: "Found \(res.matches.count) match(es).")
             return .ok(String(data: jsonData, encoding: .utf8) ?? "{}")
@@ -957,6 +1085,7 @@ extension CanonicalToolDispatcher {
         let caseInsensitive = arguments["case_insensitive"].flatMap { booleanArgument($0) } ?? true
         let filePattern = arguments["file_pattern"] as? String
         let maxMatches = integerArgument(arguments["max_matches"], min: 1, max: 500) ?? 100
+        let cursor = boundedString(arguments["cursor"], max: 32)
 
         let routing = await evaluateRouting(for: .fileGrep)
         if rootID != "project", (routing == .dispatchToRemoteSSH || routing == .dispatchToGuestVM) {
@@ -1010,7 +1139,12 @@ extension CanonicalToolDispatcher {
                 caseInsensitive: caseInsensitive,
                 filePattern: filePattern,
                 maxMatches: maxMatches,
+                cursor: cursor,
                 isDeniedRelativePath: { relPath in
+                    if path != ".build" && !path.hasPrefix(".build/") {
+                        let parts = relPath.split(separator: "/")
+                        if parts.contains(".build") { return true }
+                    }
                     if let profile {
                         return profile.isPathDenied(relPath) != nil
                     }
@@ -1024,14 +1158,18 @@ extension CanonicalToolDispatcher {
                     "line_preview": item.linePreview
                 ]
             }
-            let payload: [String: Any] = [
+            var payload: [String: Any] = [
                 "status": "ok",
                 "root_id": rootID,
                 "match_count": outcome.matches.count,
                 "matches": matchesJSON,
                 "skipped_sensitive_files": outcome.skippedSensitiveFiles,
+                "skipped_sensitive_paths": outcome.skippedSensitivePaths,
                 "truncated": outcome.truncated
             ]
+            if let nextCursor = outcome.nextCursor {
+                payload["next_cursor"] = nextCursor
+            }
             let jsonData = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .prettyPrinted])) ?? Data()
             await record(transport: transport, operation: "file.grep", target: "\(rootID):/\(path)", outcome: .succeeded, detail: "Matched \(outcome.matches.count) line(s); skipped \(outcome.skippedSensitiveFiles) sensitive file(s).")
             return .ok(String(data: jsonData, encoding: .utf8) ?? "{}")
@@ -1415,6 +1553,25 @@ extension CanonicalToolDispatcher {
         }
     }
 
+    private static let maxArchiveEntryCount = 10_000
+
+    private static func drainPipeConcurrently(_ pipe: Pipe) -> () -> Data {
+        final class PipeDataBox: @unchecked Sendable {
+            var data = Data()
+        }
+        let box = PipeDataBox()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            box.data = pipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        return {
+            group.wait()
+            return box.data
+        }
+    }
+
     private static func runTarCreate(archiveURL: URL, directoryURL: URL, nullSeparatedFileListURL: URL?) throws {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
@@ -1423,34 +1580,79 @@ extension CanonicalToolDispatcher {
         } else {
             proc.arguments = ["-czf", archiveURL.path, "-T", "/dev/null"]
         }
+        let errPipe = Pipe()
+        proc.standardError = errPipe
         try proc.run()
+        let collectErr = drainPipeConcurrently(errPipe)
         proc.waitUntilExit()
+        let errData = collectErr()
         guard proc.terminationStatus == 0 else {
-            throw NSError(domain: "ShermanSt.Bridge", code: Int(proc.terminationStatus), userInfo: [NSLocalizedDescriptionKey: "tar archive creation failed (status \(proc.terminationStatus))."])
+            let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw NSError(domain: "ShermanSt.Bridge", code: Int(proc.terminationStatus), userInfo: [NSLocalizedDescriptionKey: "tar archive creation failed (status \(proc.terminationStatus)): \(errText.prefix(200))"])
         }
     }
 
-    private static func validateTarSafeEntries(archiveURL: URL) throws -> [String] {
+    /// Validates pulled tar archive entries using verbose listing (`-tvzf`) with concurrent pipe draining,
+    /// enforcing entry-count and expanded-byte limits while rejecting symlinks, hardlinks, devices, and FIFOs.
+    private static func validateTarSafeEntries(
+        archiveURL: URL,
+        maxEntries: Int = maxArchiveEntryCount,
+        maxExpandedBytes: Int64 = Int64(ProjectWorkspaceSecurity.maximumBridgeTransferBytes)
+    ) throws -> [String] {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        proc.arguments = ["-tzf", archiveURL.path]
+        proc.arguments = ["-tvzf", archiveURL.path]
         let out = Pipe()
+        let err = Pipe()
         proc.standardOutput = out
+        proc.standardError = err
         try proc.run()
+        let collectOut = drainPipeConcurrently(out)
+        let collectErr = drainPipeConcurrently(err)
         proc.waitUntilExit()
+        let outData = collectOut()
+        let errData = collectErr()
         guard proc.terminationStatus == 0 else {
-            throw NSError(domain: "ShermanSt.Bridge", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unable to inspect pulled archive entries."])
+            let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw NSError(domain: "ShermanSt.Bridge", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unable to inspect pulled archive entries: \(errText.prefix(200))"])
         }
-        let rawText = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let rawText = String(data: outData, encoding: .utf8) ?? ""
         var regularEntries: [String] = []
+        var totalEntries = 0
+        var totalExpandedBytes: Int64 = 0
         for rawLine in rawText.split(separator: "\n") {
-            var line = String(rawLine)
-            while line.hasPrefix("./") { line = String(line.dropFirst(2)) }
-            if line.isEmpty || line == "." || line.hasSuffix("/") { continue }
-            guard ProjectWorkspaceSecurity.validatedRelativeComponents(line) != nil else {
-                throw NSError(domain: "ShermanSt.Bridge", code: 2, userInfo: [NSLocalizedDescriptionKey: "Blocked unsafe archive entry path '\(line)'."])
+            let lineStr = String(rawLine)
+            guard !lineStr.isEmpty else { continue }
+            totalEntries += 1
+            if totalEntries > maxEntries {
+                throw NSError(domain: "ShermanSt.Bridge", code: 3, userInfo: [NSLocalizedDescriptionKey: "Archive exceeds maximum entry limit (\(maxEntries))."])
             }
-            regularEntries.append(line)
+            guard let modeChar = lineStr.first else { continue }
+            // Reject symlinks (l), hardlinks (h), block/char devices (b/c), and FIFOs (p).
+            if modeChar == "l" || modeChar == "h" || modeChar == "b" || modeChar == "c" || modeChar == "p" {
+                throw NSError(domain: "ShermanSt.Bridge", code: 4, userInfo: [NSLocalizedDescriptionKey: "Blocked unsafe archive entry type '\(modeChar)'."])
+            }
+            let fields = lineStr.split(whereSeparator: { $0.isWhitespace })
+            // BSD tar -tvzf format: mode links owner group size month day time/year path...
+            guard fields.count >= 9 else {
+                throw NSError(domain: "ShermanSt.Bridge", code: 5, userInfo: [NSLocalizedDescriptionKey: "Malformed archive listing entry."])
+            }
+            if let entrySize = Int64(fields[4]), entrySize >= 0 {
+                if modeChar == "-" {
+                    let (nextTotal, overflow) = totalExpandedBytes.addingReportingOverflow(entrySize)
+                    if overflow || nextTotal > maxExpandedBytes {
+                        throw NSError(domain: "ShermanSt.Bridge", code: 6, userInfo: [NSLocalizedDescriptionKey: "Archive expanded size exceeds \(maxExpandedBytes) byte limit."])
+                    }
+                    totalExpandedBytes = nextTotal
+                }
+            }
+            var entryPath = fields[8...].joined(separator: " ")
+            while entryPath.hasPrefix("./") { entryPath = String(entryPath.dropFirst(2)) }
+            if entryPath.isEmpty || entryPath == "." || modeChar == "d" || entryPath.hasSuffix("/") { continue }
+            guard ProjectWorkspaceSecurity.validatedRelativeComponents(entryPath) != nil else {
+                throw NSError(domain: "ShermanSt.Bridge", code: 2, userInfo: [NSLocalizedDescriptionKey: "Blocked unsafe archive entry path '\(entryPath)'."])
+            }
+            regularEntries.append(entryPath)
         }
         return regularEntries
     }
@@ -1459,10 +1661,15 @@ extension CanonicalToolDispatcher {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
         proc.arguments = ["-xzf", archiveURL.path, "--no-same-owner", "--no-same-permissions", "-C", destinationURL.path]
+        let errPipe = Pipe()
+        proc.standardError = errPipe
         try proc.run()
+        let collectErr = drainPipeConcurrently(errPipe)
         proc.waitUntilExit()
+        let errData = collectErr()
         guard proc.terminationStatus == 0 else {
-            throw NSError(domain: "ShermanSt.Bridge", code: Int(proc.terminationStatus), userInfo: [NSLocalizedDescriptionKey: "tar extraction failed (status \(proc.terminationStatus))."])
+            let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw NSError(domain: "ShermanSt.Bridge", code: Int(proc.terminationStatus), userInfo: [NSLocalizedDescriptionKey: "tar extraction failed (status \(proc.terminationStatus)): \(errText.prefix(200))"])
         }
     }
 }

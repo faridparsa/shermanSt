@@ -133,12 +133,22 @@ public enum PrivateKeyFormatProbe {
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let labels = [
-            "PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"
+            "OPENSSH PRIVATE KEY", "PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"
         ]
         for label in labels {
             let begin = "-----BEGIN \(label)-----"
             let end = "-----END \(label)-----"
             guard trimmed.hasPrefix(begin), trimmed.hasSuffix(end) else { continue }
+            if label == "OPENSSH PRIVATE KEY" {
+                let body = String(trimmed.dropFirst(begin.count).dropLast(end.count))
+                    .components(separatedBy: .whitespacesAndNewlines).joined()
+                guard !body.isEmpty,
+                      let raw = Data(base64Encoded: body),
+                      raw.starts(with: Array("openssh-key-v1\0".utf8)) else {
+                    return .notSensitive(reason: .malformedOrUnsupportedKeyFormat)
+                }
+                return .privateKey(reason: .validatedPrivateKeyFormat)
+            }
             let body = String(trimmed.dropFirst(begin.count).dropLast(end.count))
                 .components(separatedBy: .whitespacesAndNewlines).joined()
             guard !body.isEmpty, let der = Data(base64Encoded: body), isValidPrivateKeyDER(der, label: label) else {

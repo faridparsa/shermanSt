@@ -156,6 +156,16 @@ final class DarwinLocalMCPPeerListener: @unchecked Sendable {
             return
         }
 
+        // Verify peer process identity via kernel LOCAL_PEERPID + proc_pidpath.
+        var peerPID: pid_t = 0
+        var pidLen = socklen_t(MemoryLayout<pid_t>.size)
+        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peerPID, &pidLen) == 0,
+              peerPID > 0 else {
+            return
+        }
+        let peerPath = Self.executablePath(for: peerPID)
+        let isVerifiedMCPHelper = peerPath.map { Self.isTrustedMCPHelperPath($0) } ?? false
+
         // Complete TunnelPeerHandshake.
         guard let hello = readLine(from: fd, maximumBytes: TunnelPeerHandshake.maximumLineBytes),
               TunnelPeerHandshake.isHello(hello),
@@ -172,7 +182,10 @@ final class DarwinLocalMCPPeerListener: @unchecked Sendable {
         while isRunning {
             guard let requestFrame = readControlFrame(from: fd) else { break }
             if requestFrame.kind == .clientIdentity {
-                guard !receivedRequest,
+                // Only honor a clientIdentity claim from a verified ShermanStMCPServer helper process;
+                // never trust arbitrary same-UID processes asserting a connection identity.
+                guard isVerifiedMCPHelper,
+                      !receivedRequest,
                       requestFrame.payload.count <= 256,
                       let rawIdentity = String(data: requestFrame.payload, encoding: .utf8)?
                         .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -286,6 +299,37 @@ final class DarwinLocalMCPPeerListener: @unchecked Sendable {
             }
             return true
         }
+    }
+
+    static func executablePath(for pid: pid_t) -> String? {
+        guard pid > 0 else { return nil }
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard length > 0 else { return nil }
+        let bytes = buffer.prefix(Int(length)).map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    static func isTrustedMCPHelperPath(
+        _ peerPath: String,
+        expectedAppBundleURL: URL? = Bundle.main.bundleURL
+    ) -> Bool {
+        let resolvedPeer = URL(fileURLWithPath: peerPath).resolvingSymlinksInPath().standardizedFileURL
+        guard resolvedPeer.lastPathComponent == "ShermanStMCPServer" else {
+            return false
+        }
+        if let appURL = expectedAppBundleURL {
+            let bundledHelper = appURL
+                .appendingPathComponent("Contents/Helpers/ShermanStMCPServer", isDirectory: false)
+                .resolvingSymlinksInPath().standardizedFileURL
+            if FileManager.default.isExecutableFile(atPath: bundledHelper.path) {
+                return resolvedPeer.path == bundledHelper.path
+            }
+        }
+        if let execDir = Bundle.main.executableURL?.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL {
+            return resolvedPeer.deletingLastPathComponent().path == execDir.path
+        }
+        return false
     }
 
     private final class ResponseBox: @unchecked Sendable {

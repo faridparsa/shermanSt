@@ -460,7 +460,12 @@ public final class ProjectWorkspaceStore: @unchecked Sendable {
         return (resolvedIndex, sortProjects(projects))
     }
 
-    public func createProject(name: String, description: String = "", in rootURL: URL) throws -> ShermanProject {
+    public func createProject(
+        name: String,
+        description: String = "",
+        in rootURL: URL,
+        updateGlobalIndex: Bool = true
+    ) throws -> ShermanProject {
         lock.lock(); defer { lock.unlock() }
         let rootFD = try openPinnedRootDirectory(at: rootURL)
         defer { _ = Darwin.close(rootFD) }
@@ -482,8 +487,10 @@ public final class ProjectWorkspaceStore: @unchecked Sendable {
         )
         try persistProjectLocked(project, rootFD: rootFD)
 
-        let updatedIndex = WorkspaceIndex(activeProjectID: project.id, activeRunID: nil)
-        try writeJSONLocked(updatedIndex, rootFD: rootFD, components: ["workspace.json"])
+        if updateGlobalIndex {
+            let updatedIndex = WorkspaceIndex(activeProjectID: project.id, activeRunID: nil)
+            try writeJSONLocked(updatedIndex, rootFD: rootFD, components: ["workspace.json"])
+        }
         return project
     }
 
@@ -572,7 +579,8 @@ public final class ProjectWorkspaceStore: @unchecked Sendable {
         title: String,
         mode: ExecutionTargetMode,
         in rootURL: URL,
-        now: Date = Date()
+        now: Date = Date(),
+        updateGlobalIndex: Bool = true
     ) throws -> ShermanRun {
         lock.lock(); defer { lock.unlock() }
         let rootFD = try openPinnedRootDirectory(at: rootURL)
@@ -608,8 +616,10 @@ public final class ProjectWorkspaceStore: @unchecked Sendable {
         let initialTrace = ProjectTraceRecord(runID: runID, projectID: projectID, exportedAt: now, steps: [])
         try writeJSONLocked(initialTrace, rootFD: rootFD, components: baseComponents + ["trace.json"])
 
-        let updatedIndex = WorkspaceIndex(activeProjectID: projectID, activeRunID: run.id)
-        try writeJSONLocked(updatedIndex, rootFD: rootFD, components: ["workspace.json"])
+        if updateGlobalIndex {
+            let updatedIndex = WorkspaceIndex(activeProjectID: projectID, activeRunID: run.id)
+            try writeJSONLocked(updatedIndex, rootFD: rootFD, components: ["workspace.json"])
+        }
         return run
     }
 
@@ -996,7 +1006,23 @@ public final class ProjectWorkspaceStore: @unchecked Sendable {
         return fd
     }
 
+    private static func verifySameDevice(fd: Int32, expectedDevice: dev_t, component: String) throws {
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            throw ProjectWorkspaceFSError.openObjectFailed(errno)
+        }
+        guard st.st_dev == expectedDevice else {
+            throw ProjectWorkspaceFSError.symlinkBlocked("cross_mount:\(component)")
+        }
+    }
+
     func openExistingDirectoryTreeLocked(rootFD: Int32, components: [String]) throws -> Int32 {
+        var rootStat = stat()
+        guard fstat(rootFD, &rootStat) == 0 else {
+            throw ProjectWorkspaceFSError.openRootFailed(errno)
+        }
+        let expectedDevice = rootStat.st_dev
+
         var currentFD = dup(rootFD)
         guard currentFD >= 0 else { throw ProjectWorkspaceFSError.openRootFailed(errno) }
 
@@ -1011,12 +1037,24 @@ public final class ProjectWorkspaceStore: @unchecked Sendable {
                 }
                 throw ProjectWorkspaceFSError.openObjectFailed(errno)
             }
+            do {
+                try Self.verifySameDevice(fd: nextFD, expectedDevice: expectedDevice, component: component)
+            } catch {
+                _ = Darwin.close(nextFD)
+                throw error
+            }
             currentFD = nextFD
         }
         return currentFD
     }
 
     func openOrCreateDirectoryTree(parentFD: Int32, components: [String]) throws -> Int32 {
+        var rootStat = stat()
+        guard fstat(parentFD, &rootStat) == 0 else {
+            throw ProjectWorkspaceFSError.openRootFailed(errno)
+        }
+        let expectedDevice = rootStat.st_dev
+
         var currentFD = dup(parentFD)
         guard currentFD >= 0 else { throw ProjectWorkspaceFSError.openRootFailed(errno) }
 
@@ -1040,6 +1078,12 @@ public final class ProjectWorkspaceStore: @unchecked Sendable {
                     throw ProjectWorkspaceFSError.symlinkBlocked(component)
                 }
                 throw ProjectWorkspaceFSError.openObjectFailed(errno)
+            }
+            do {
+                try Self.verifySameDevice(fd: nextFD, expectedDevice: expectedDevice, component: component)
+            } catch {
+                _ = Darwin.close(nextFD)
+                throw error
             }
             currentFD = nextFD
         }

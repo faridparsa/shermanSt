@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import ShermanStCore
 
@@ -336,21 +337,28 @@ extension CanonicalToolDispatcher {
             resolvedBridge = found
         }
 
-        if case let .success(page) = await BrowserDOMBridgeService.shared.currentPageState(transport: resolvedBridge.transport, tab: resolvedBridge.activeTab),
-           case let .denied(code, reason) = BrowserGovernancePolicy.evaluateURL(page.url, profile: scope?.profile, allowAboutBlank: true) {
-            let msg = "\(code): \(reason)"
-            await record(transport: transport, operation: "browser.eval_js", target: page.url, outcome: .blocked, detail: msg)
-            return .error(msg)
+        let pageURLForApproval: String
+        if case let .success(page) = await BrowserDOMBridgeService.shared.currentPageState(transport: resolvedBridge.transport, tab: resolvedBridge.activeTab) {
+            if case let .denied(code, reason) = BrowserGovernancePolicy.evaluateURL(page.url, profile: scope?.profile, allowAboutBlank: true) {
+                let msg = "\(code): \(reason)"
+                await record(transport: transport, operation: "browser.eval_js", target: page.url, outcome: .blocked, detail: msg)
+                return .error(msg)
+            }
+            pageURLForApproval = page.url
+        } else {
+            pageURLForApproval = "unknown"
         }
 
-        // browser.eval_js ALWAYS requires explicit per-action local user approval.
+        let scriptHash = SHA256.hash(data: Data(expression.utf8)).map { String(format: "%02x", $0) }.joined()
+
+        // browser.eval_js ALWAYS requires explicit per-action local user approval showing the full script, hash, and page URL.
         if let denial = await authorizeGUIAction(
             operationID: operationID,
             operationName: "browser.eval_js",
-            actionSummary: "browser.eval_js (\(String(expression.prefix(64))))",
+            actionSummary: "browser.eval_js on \(pageURLForApproval) [sha256:\(scriptHash.prefix(16))]\n\(expression)",
             point: nil,
             checkAntiSelfApproval: false,
-            destructiveReason: "Execute custom JavaScript in active browser tab (browser.eval_js)",
+            destructiveReason: "Execute custom JavaScript on \(pageURLForApproval) (sha256: \(scriptHash))",
             isVirtualDisplay: (routing == .dispatchToVirtualDisplay),
             transport: transport
         ) {

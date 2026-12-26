@@ -102,7 +102,7 @@ Appearance switches between Dark, Light, and System across Settings, Obsidian De
 
 ## Quick start
 
-Sherman St runs on Apple Silicon Macs with macOS 14.0 or later. Download `ShermanSt-v1.4.0-arm64.dmg` from [Releases](https://github.com/faridparsa/shermanSt/releases), or build from source with Swift 6:
+Sherman St runs on Apple Silicon Macs with macOS 14.0 or later. Download `ShermanSt-v1.4.1-arm64.dmg` from [Releases](https://github.com/faridparsa/shermanSt/releases), or build from source with Swift 6:
 
 ```bash
 bash scripts/verify-core.sh

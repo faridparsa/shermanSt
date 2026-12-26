@@ -1933,6 +1933,28 @@ namespace ShermanStWinAgent
                 }
                 if (method == "display.dismiss_curtain")
                 {
+                    IntPtr fg = NativeWin32.GetForegroundWindow();
+                    if (fg == IntPtr.Zero)
+                    {
+                        return new Dictionary<string, object> {
+                            { "id", reqId }, { "kind", "error" }, { "ok", false },
+                            { "errorMessage", "UNSUPPORTED_STATE: Unable to verify interactive desktop or lock curtain state (no foreground window handle)." }
+                        };
+                    }
+                    var clsBuf = new StringBuilder(128);
+                    NativeWin32.GetClassNameW(fg, clsBuf, clsBuf.Capacity);
+                    string clsName = clsBuf.ToString();
+                    bool looksLikeLockCurtain =
+                        clsName.IndexOf("LockScreen", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        clsName.IndexOf("Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        clsName.IndexOf("ApplicationFrameWindow", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!looksLikeLockCurtain)
+                    {
+                        return new Dictionary<string, object> {
+                            { "id", reqId }, { "kind", "error" }, { "ok", false },
+                            { "errorMessage", "UNSUPPORTED_STATE: Foreground window does not match a verified Windows lock curtain state (" + clsName + ")." }
+                        };
+                    }
                     var bounds = NativeWin32.GetPrimaryBounds();
                     int cx = Math.Max(1, bounds.Width / 2);
                     int startY = Math.Max(1, (int)Math.Round(bounds.Height * 0.80));

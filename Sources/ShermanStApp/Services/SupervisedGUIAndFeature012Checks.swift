@@ -315,6 +315,90 @@ func runConfigurableAppsAndTerminalChecks() async -> String {
     let termExit = await MainActor.run { liveTerm.exitCode }
     check(termText == "hi\n" && termExit == 0, "LiveTerminalSessionModel captures stdout and exit code")
 
+    // 4. Pass 4: Post-approval GUI target reinspection, legacy op allowlist, peer helper check, CDP WS check
+    let baselineTarget = CanonicalToolDispatcher.ApprovedGUITargetSnapshot(
+        targetIDRaw: "localMac:host",
+        isRemoteTarget: false,
+        targetDescription: "TextEdit",
+        appIdentifier: "com.apple.TextEdit",
+        appName: "TextEdit",
+        appPID: 1001,
+        windowTitle: "Notes.txt",
+        frontmostBundleID: "com.apple.TextEdit",
+        frontmostPID: 1001,
+        wasSensitiveApp: false
+    )
+    check(CanonicalToolDispatcher.ApprovedGUITargetSnapshot.driftReason(approved: baselineTarget, current: baselineTarget) == nil,
+          "unchanged GUI target passes post-approval reinspection")
+    let swappedApp = CanonicalToolDispatcher.ApprovedGUITargetSnapshot(
+        targetIDRaw: "localMac:host",
+        isRemoteTarget: false,
+        targetDescription: "Terminal",
+        appIdentifier: "com.apple.Terminal",
+        appName: "Terminal",
+        appPID: 2002,
+        windowTitle: "Notes.txt",
+        frontmostBundleID: "com.apple.Terminal",
+        frontmostPID: 2002,
+        wasSensitiveApp: false
+    )
+    check(CanonicalToolDispatcher.ApprovedGUITargetSnapshot.driftReason(approved: baselineTarget, current: swappedApp) != nil,
+          "swapped app aborts GUI action after approval")
+    let swappedWindow = CanonicalToolDispatcher.ApprovedGUITargetSnapshot(
+        targetIDRaw: "localMac:host",
+        isRemoteTarget: false,
+        targetDescription: "TextEdit",
+        appIdentifier: "com.apple.TextEdit",
+        appName: "TextEdit",
+        appPID: 1001,
+        windowTitle: "Secrets.txt",
+        frontmostBundleID: "com.apple.TextEdit",
+        frontmostPID: 1001,
+        wasSensitiveApp: false
+    )
+    check(CanonicalToolDispatcher.ApprovedGUITargetSnapshot.driftReason(approved: baselineTarget, current: swappedWindow) != nil,
+          "changed window title aborts GUI action after approval")
+    let becameSensitive = CanonicalToolDispatcher.ApprovedGUITargetSnapshot(
+        targetIDRaw: "localMac:host",
+        isRemoteTarget: false,
+        targetDescription: "TextEdit",
+        appIdentifier: "com.apple.TextEdit",
+        appName: "TextEdit",
+        appPID: 1001,
+        windowTitle: "Notes.txt",
+        frontmostBundleID: "com.apple.TextEdit",
+        frontmostPID: 1001,
+        wasSensitiveApp: true
+    )
+    check(CanonicalToolDispatcher.ApprovedGUITargetSnapshot.driftReason(approved: baselineTarget, current: becameSensitive) != nil,
+          "newly sensitive app aborts GUI action after approval")
+
+    let trashPayload = #"{"params":{"name":"file.move_to_trash"}}"#.data(using: .utf8)!
+    let permDelPayload = #"{"params":{"name":"file.permanent_delete"}}"#.data(using: .utf8)!
+    let unknownPayload = #"{"params":{"name":"evil.unlisted_op"}}"#.data(using: .utf8)!
+    check(DarwinTunnelPeerAdmissionSession.isAllowedLegacyCatalogOperation(in: trashPayload),
+          "legacy bypass allows file.move_to_trash")
+    check(!DarwinTunnelPeerAdmissionSession.isAllowedLegacyCatalogOperation(in: permDelPayload),
+          "legacy bypass rejects file.permanent_delete")
+    check(!DarwinTunnelPeerAdmissionSession.isAllowedLegacyCatalogOperation(in: unknownPayload),
+          "legacy bypass rejects unknown operations")
+
+    check(!DarwinLocalMCPPeerListener.isTrustedMCPHelperPath("/usr/bin/python3"),
+          "non-MCP helper executable is rejected for clientIdentity")
+    check(!DarwinLocalMCPPeerListener.isTrustedMCPHelperPath("/tmp/evil/ShermanStMCPServer"),
+          "spoofed ShermanStMCPServer path is rejected for clientIdentity")
+
+    check(BrowserDOMBridgeService.isAllowedLoopbackCDPWebSocketURL("ws://127.0.0.1:9222/devtools/page/ABC", expectedPort: 9222),
+          "loopback CDP ws URL on expected port is allowed")
+    check(!BrowserDOMBridgeService.isAllowedLoopbackCDPWebSocketURL("ws://evil.example:9222/devtools/page/ABC", expectedPort: 9222),
+          "non-loopback CDP ws URL is rejected")
+    check(!BrowserDOMBridgeService.isAllowedLoopbackCDPWebSocketURL("ws://127.0.0.1:9999/devtools/page/ABC", expectedPort: 9222),
+          "mismatched-port CDP ws URL is rejected")
+    check(!BrowserDOMBridgeService.isAllowedLoopbackCDPWebSocketURL("wss://127.0.0.1:9222/devtools/page/ABC", expectedPort: 9222),
+          "non-ws CDP scheme is rejected")
+    check(!BrowserDOMBridgeService.isAllowedLoopbackCDPWebSocketURL("ws://user:pass@127.0.0.1:9222/devtools/page/ABC", expectedPort: 9222),
+          "userinfo CDP ws URL is rejected")
+
     if failures.isEmpty {
         return "PASS: \(passed) configurable apps & terminal policy checks"
     }

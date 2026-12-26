@@ -343,6 +343,10 @@ public enum SettingsBundleCodec {
 
     // MARK: Passphrase Encryption (.ssconfig.enc)
 
+    public static let maximumEnvelopeBytes: Int = 16 * 1_048_576
+    public static let minimumIterations: Int = 10_000
+    public static let maximumIterations: Int = 2_000_000
+
     public static func encrypt(
         envelope: SettingsBundleEnvelope,
         passphrase: String,
@@ -351,7 +355,15 @@ public enum SettingsBundleCodec {
         guard !passphrase.isEmpty else {
             throw SettingsBundleError.invalidPassphrase
         }
+        guard iterations >= minimumIterations,
+              iterations <= maximumIterations,
+              UInt32(exactly: iterations) != nil else {
+            throw SettingsBundleError.invalidEncryptionEnvelope
+        }
         let plaintext = try encode(envelope: envelope, prettyPrinted: false)
+        guard plaintext.count <= maximumEnvelopeBytes else {
+            throw SettingsBundleError.invalidEncryptionEnvelope
+        }
         var salt = Data(count: 16)
         let saltStatus = salt.withUnsafeMutableBytes { buffer -> Int32 in
             guard let base = buffer.baseAddress else { return errSecAllocate }
@@ -387,6 +399,9 @@ public enum SettingsBundleCodec {
         guard !passphrase.isEmpty else {
             throw SettingsBundleError.invalidPassphrase
         }
+        guard encryptedData.count <= maximumEnvelopeBytes else {
+            throw SettingsBundleError.invalidEncryptionEnvelope
+        }
         let wrapped: EncryptedSettingsBundle
         do {
             wrapped = try makeDecoder().decode(EncryptedSettingsBundle.self, from: encryptedData)
@@ -395,7 +410,9 @@ public enum SettingsBundleCodec {
         }
         guard wrapped.format == EncryptedSettingsBundle.formatIdentifier,
               wrapped.kdf == EncryptedSettingsBundle.kdfIdentifier,
-              wrapped.iterations >= 10_000,
+              wrapped.iterations >= minimumIterations,
+              wrapped.iterations <= maximumIterations,
+              UInt32(exactly: wrapped.iterations) != nil,
               let salt = Data(base64Encoded: wrapped.saltBase64),
               salt.count == 16,
               let combined = Data(base64Encoded: wrapped.sealedBoxBase64) else {
@@ -419,6 +436,11 @@ public enum SettingsBundleCodec {
         salt: Data,
         iterations: Int
     ) throws -> SymmetricKey {
+        guard iterations >= minimumIterations,
+              iterations <= maximumIterations,
+              let checkedIterations = UInt32(exactly: iterations) else {
+            throw SettingsBundleError.invalidEncryptionEnvelope
+        }
         let passwordData = Data(passphrase.utf8)
         var derivedBytes = Data(count: 32)
         let status = derivedBytes.withUnsafeMutableBytes { derivedBuffer in
@@ -431,7 +453,7 @@ public enum SettingsBundleCodec {
                         saltBuffer.bindMemory(to: UInt8.self).baseAddress,
                         salt.count,
                         CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
-                        UInt32(iterations),
+                        checkedIterations,
                         derivedBuffer.bindMemory(to: UInt8.self).baseAddress,
                         32
                     )

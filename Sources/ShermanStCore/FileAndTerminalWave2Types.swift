@@ -302,27 +302,71 @@ public enum Wave2FileConstants {
 }
 
 extension ProjectWorkspaceSecurity {
-    /// Shared sensitive-file detector combining PrivateKeyFormatProbe, metadata/filename indicators, and SensitiveDataClassifier.
+    private static let privateKeyPEMMarkers: [String] = [
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+        "-----BEGIN EC PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----BEGIN PRIVATE KEY-----"
+    ]
+
+    private static let sourceCodeExemptExtensions: Set<String> = [
+        "swift", "py", "js", "jsx", "ts", "tsx", "go", "rs", "java", "kt",
+        "c", "cc", "cpp", "h", "hpp", "m", "mm", "rb", "sh", "zsh", "md", "txt"
+    ]
+
+    /// Single source of truth sensitive-file detector combining PrivateKeyFormatProbe,
+    /// OpenSSH/PEM content markers, path/filename indicators, and SensitiveDataClassifier.
+    /// Source-code files that only match substring tokens (`credential`, `secret`, `password`)
+    /// are exempted only after passing a full content scan with zero secret/private-key markers.
     public static func isSensitiveCandidate(components: [String], data: Data) -> Bool {
         if case .privateKey = PrivateKeyFormatProbe.inspect(data, inspectionAuthorized: true) {
             return true
         }
-        let filenameLower = (components.last ?? "").lowercased()
-        let looksLikeSecretFile = filenameLower == ".env" || filenameLower.hasPrefix(".env.") ||
+        if !data.isEmpty, let text = String(data: data, encoding: .utf8) {
+            let upper = text.uppercased()
+            if privateKeyPEMMarkers.contains(where: { upper.contains($0) }) {
+                return true
+            }
+        }
+        let lowerComponents = components.map { $0.lowercased() }
+        if lowerComponents.contains(".ssh") {
+            return true
+        }
+        let filenameLower = lowerComponents.last ?? ""
+        let isExplicitKeyFile = filenameLower == ".env" || filenameLower.hasPrefix(".env.") ||
             filenameLower.hasSuffix(".pem") || filenameLower.hasSuffix(".key") ||
-            filenameLower.hasSuffix(".p12") || filenameLower.contains("secret") ||
-            filenameLower.contains("password") || filenameLower.contains("credential") ||
-            filenameLower.contains("id_rsa") || filenameLower.contains("id_ed25519")
-        if looksLikeSecretFile {
+            filenameLower.hasSuffix(".p12") || filenameLower.hasSuffix(".pfx") ||
+            filenameLower == "id_rsa" || filenameLower.hasPrefix("id_rsa.") ||
+            filenameLower == "id_ed25519" || filenameLower.hasPrefix("id_ed25519.") ||
+            filenameLower == "id_ecdsa" || filenameLower.hasPrefix("id_ecdsa.") ||
+            filenameLower == "id_dsa" || filenameLower.hasPrefix("id_dsa.")
+        if isExplicitKeyFile {
+            return true
+        }
+        let matchesSubstringOnly = filenameLower.contains("secret") ||
+            filenameLower.contains("password") || filenameLower.contains("credential")
+        if matchesSubstringOnly {
+            // Exempt source-code files only after a full content scan finds zero secret markers.
+            let ext = (filenameLower as NSString).pathExtension
+            if !data.isEmpty && sourceCodeExemptExtensions.contains(ext) {
+                if let text = String(data: data, encoding: .utf8) {
+                    let upper = text.uppercased()
+                    let hasContentSecret = privateKeyPEMMarkers.contains(where: { upper.contains($0) })
+                    if !hasContentSecret {
+                        return false
+                    }
+                }
+            }
             return true
         }
         let meta = SensitiveItemMetadata(
             itemIdentifier: components.last ?? "unknown",
             structuredField: nil,
-            itemIsAuthoritativelyMarkedPrivateKey: filenameLower.hasSuffix(".pem") || filenameLower.hasSuffix(".key"),
+            itemIsAuthoritativelyMarkedPrivateKey: false,
             isContainerOnlyEvidence: false,
-            filenameOrExtensionLooksKeyLike: filenameLower.hasSuffix(".pem") || filenameLower.hasSuffix(".key"),
-            hasPasswordLikeLabelOnly: filenameLower.contains("password")
+            filenameOrExtensionLooksKeyLike: false,
+            hasPasswordLikeLabelOnly: false
         )
         switch SensitiveDataClassifier.classify(metadata: meta) {
         case .password, .privateKey:

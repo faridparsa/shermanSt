@@ -107,10 +107,20 @@ func runSensitiveClassifierChecks() -> Int {
                                         inspectionAuthorized: true)
         == .notSensitive(reason: .malformedOrUnsupportedKeyFormat),
         "CLS-009: certificate container is not classified as private key")
-    let unsupportedOpenSSH = Data("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----".utf8)
-    check(PrivateKeyFormatProbe.inspect(unsupportedOpenSSH, inspectionAuthorized: true)
-        == .notSensitive(reason: .malformedOrUnsupportedKeyFormat),
-        "CLS-009: unsupported OpenSSH encoding is not inferred from a marker alone")
+    let validOpenSSH = Data("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----".utf8)
+    check(PrivateKeyFormatProbe.inspect(validOpenSSH, inspectionAuthorized: true)
+        == .privateKey(reason: .validatedPrivateKeyFormat),
+        "CLS-010: OpenSSH private-key envelope with openssh-key-v1 magic is recognized")
+
+    // CLS-011: Unified ProjectWorkspaceSecurity.isSensitiveCandidate checks (.ssh/, id_rsa, source exemption)
+    check(ProjectWorkspaceSecurity.isSensitiveCandidate(components: [".ssh", "config"], data: Data("Host foo".utf8)),
+          "CLS-011: .ssh/ path component is always sensitive")
+    check(ProjectWorkspaceSecurity.isSensitiveCandidate(components: ["keys", "id_ed25519"], data: Data()),
+          "CLS-011: id_ed25519 is always sensitive")
+    check(!ProjectWorkspaceSecurity.isSensitiveCandidate(components: ["Sources", "PasswordValidator.swift"], data: Data("func validate() -> Bool { true }".utf8)),
+          "CLS-011: clean source file matching substring only is exempted after full content scan")
+    check(ProjectWorkspaceSecurity.isSensitiveCandidate(components: ["Sources", "PasswordValidator.swift"], data: validOpenSSH),
+          "CLS-011: source file containing OpenSSH private key is flagged sensitive")
 
     return checks
 }

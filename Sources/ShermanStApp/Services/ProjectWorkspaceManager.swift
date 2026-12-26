@@ -304,16 +304,48 @@ final class ProjectWorkspaceManager: ObservableObject {
 
     // MARK: - Project CRUD
 
+    // MARK: - Per-Connection / Per-Scope Active Project & Run Isolation (P0)
+
+    /// Tracks each MCP connection/scope's own active project & run independently of the GUI window selection.
+    private var scopedActiveProjectSlugByKey: [String: String] = [:]
+    private var scopedActiveRunByKey: [String: (projectSlug: String, run: ShermanRun)] = [:]
+
+    func project(forSlug slug: String) -> ShermanProject? {
+        if let found = projects.first(where: { $0.slug.caseInsensitiveCompare(slug) == .orderedSame }) {
+            return found
+        }
+        if let diskProjects = try? store.listProjects(in: workspaceRootURL) {
+            projects = diskProjects
+            return diskProjects.first(where: { $0.slug.caseInsensitiveCompare(slug) == .orderedSame })
+        }
+        return nil
+    }
+
+    func scopedActiveProjectSlug(for scopeKey: String) -> String? {
+        scopedActiveProjectSlugByKey[scopeKey]
+    }
+
+    func scopedActiveRun(for scopeKey: String) -> (projectSlug: String, run: ShermanRun)? {
+        scopedActiveRunByKey[scopeKey]
+    }
+
     @discardableResult
-    func createProject(name: String, description: String = "") -> ShermanProject? {
+    func createProject(name: String, description: String = "", selectGlobally: Bool = true) -> ShermanProject? {
         guard rootVolumeInfo.isMounted else { return nil }
         do {
-            let created = try store.createProject(name: name, description: description, in: workspaceRootURL)
+            let created = try store.createProject(
+                name: name,
+                description: description,
+                in: workspaceRootURL,
+                updateGlobalIndex: selectGlobally
+            )
             projects = try store.listProjects(in: workspaceRootURL)
-            activeProject = created
-            activeRun = nil
-            selectedRun = nil
-            reloadRunsAndEntries(preferredRunID: nil)
+            if selectGlobally {
+                activeProject = created
+                activeRun = nil
+                selectedRun = nil
+                reloadRunsAndEntries(preferredRunID: nil)
+            }
             activityLog.record(
                 transport: .localUI,
                 operation: "project.create",
@@ -557,7 +589,9 @@ final class ProjectWorkspaceManager: ObservableObject {
         title: String,
         prompt: String,
         goal: String?,
-        mode: ExecutionTargetMode = SupervisedGUIPolicyStore.shared.executionTargetMode
+        mode: ExecutionTargetMode = SupervisedGUIPolicyStore.shared.executionTargetMode,
+        projectSlug: String? = nil,
+        scopeKey: String? = nil
     ) -> ShermanRun? {
         guard rootVolumeInfo.isMounted else { return nil }
         let cleanTitle = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
@@ -565,9 +599,58 @@ final class ProjectWorkspaceManager: ObservableObject {
         let cleanGoal = goal?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty, !cleanPrompt.isEmpty else { return nil }
 
-        // Reuse the current active run if it has not recorded any steps/artifacts yet,
-        // OR if it is an unlabeled auto-created run (`prompt == nil`) from this session so
-        // retroactive `run.start` calls attach to the live run instead of splitting it.
+        // Scoped path: never hijack global activeProject/workspace.json when invoked with scopeKey or explicit projectSlug.
+        if let scopeKey {
+            let targetProject: ShermanProject
+            if let projectSlug {
+                guard let resolved = project(forSlug: projectSlug) else { return nil }
+                targetProject = resolved
+            } else {
+                targetProject = activeProject
+            }
+            if let existingPair = scopedActiveRunByKey[scopeKey],
+               existingPair.projectSlug == targetProject.slug,
+               existingPair.run.status == .active,
+               (existingPair.run.prompt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                var existing = existingPair.run
+                existing.title = cleanTitle
+                existing.prompt = cleanPrompt
+                existing.goalSummary = (cleanGoal?.isEmpty == false) ? cleanGoal : existing.goalSummary
+                try? store.updateRun(existing, projectSlug: targetProject.slug, in: workspaceRootURL)
+                scopedActiveRunByKey[scopeKey] = (targetProject.slug, existing)
+                if activeProject.slug == targetProject.slug {
+                    syncUpdatedRun(existing)
+                    refreshActiveListings()
+                }
+                return existing
+            }
+            do {
+                var created = try store.createRun(
+                    projectSlug: targetProject.slug,
+                    projectID: targetProject.id,
+                    title: cleanTitle,
+                    mode: mode,
+                    in: workspaceRootURL,
+                    updateGlobalIndex: false
+                )
+                created.prompt = cleanPrompt
+                created.goalSummary = (cleanGoal?.isEmpty == false) ? cleanGoal : nil
+                try? store.updateRun(created, projectSlug: targetProject.slug, in: workspaceRootURL)
+                scopedActiveProjectSlugByKey[scopeKey] = targetProject.slug
+                scopedActiveRunByKey[scopeKey] = (targetProject.slug, created)
+                if activeProject.slug == targetProject.slug {
+                    runsForActiveProject = (try? store.listRuns(projectSlug: targetProject.slug, in: workspaceRootURL)) ?? [created]
+                    refreshActiveListings()
+                }
+                onRunStarted?(created, targetProject)
+                return created
+            } catch {
+                statusMessage = "Unable to start scoped run: \(error.localizedDescription)"
+                return nil
+            }
+        }
+
+        // Legacy unscoped path (GUI / direct callers)
         if var existing = activeRun,
            existing.projectID == activeProject.id,
            existing.status == .active,
@@ -595,14 +678,48 @@ final class ProjectWorkspaceManager: ObservableObject {
         summary: String,
         outcome: ShermanRunOutcome,
         highlights: [String],
-        markCompleted: Bool = true
+        markCompleted: Bool = true,
+        projectSlug: String? = nil,
+        scopeKey: String? = nil
     ) -> ShermanRun? {
         guard rootVolumeInfo.isMounted else { return nil }
+        let cleanSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanSummary.isEmpty else { return nil }
+
+        if let scopeKey {
+            let targetSlug = projectSlug ?? scopedActiveRunByKey[scopeKey]?.projectSlug ?? scopedActiveProjectSlugByKey[scopeKey]
+            guard let targetSlug, let targetProject = project(forSlug: targetSlug) else { return nil }
+            let candidateRun: ShermanRun?
+            if let scoped = scopedActiveRunByKey[scopeKey], scoped.projectSlug == targetProject.slug {
+                candidateRun = scoped.run
+            } else {
+                candidateRun = (try? store.listRuns(projectSlug: targetProject.slug, in: workspaceRootURL))?.first(where: { $0.status == .active })
+            }
+            guard var run = candidateRun else { return nil }
+            run.resultSummary = cleanSummary
+            run.outcome = outcome
+            run.resultHighlights = highlights.isEmpty ? nil : highlights
+            if markCompleted {
+                run.status = (outcome == .failed) ? .failed : .completed
+                run.endedAt = run.endedAt ?? Date()
+                scopedActiveRunByKey.removeValue(forKey: scopeKey)
+            } else {
+                scopedActiveRunByKey[scopeKey] = (targetProject.slug, run)
+            }
+            try? store.updateRun(run, projectSlug: targetProject.slug, in: workspaceRootURL)
+            if markCompleted {
+                onRunManuallyCompleted?(run, targetProject)
+            }
+            if activeProject.slug == targetProject.slug {
+                syncUpdatedRun(run)
+                refreshActiveListings()
+            }
+            return run
+        }
+
         guard var run = activeRun ?? runsForActiveProject.first else {
             return nil
         }
-        let cleanSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanSummary.isEmpty else { return nil }
 
         run.resultSummary = cleanSummary
         run.outcome = outcome
@@ -992,12 +1109,76 @@ final class ProjectWorkspaceManager: ObservableObject {
         _ telemetrySteps: [ExecutionTimelineStep],
         mode: ExecutionTargetMode,
         targetRunID: String? = nil,
-        allowCreatingNewRun: Bool = true
+        allowCreatingNewRun: Bool = true,
+        projectSlug: String? = nil,
+        scopeKey: String? = nil
     ) {
         guard rootVolumeInfo.isMounted,
               !telemetrySteps.isEmpty else {
             return
         }
+
+        // Scoped MCP recording: write strictly into the connection's own allowed project/run.
+        if let scopeKey {
+            let scopedSlug = projectSlug ?? scopedActiveRunByKey[scopeKey]?.projectSlug ?? scopedActiveProjectSlugByKey[scopeKey]
+            guard let scopedSlug, let targetProject = project(forSlug: scopedSlug) else { return }
+            let targetRun: ShermanRun?
+            if let targetRunID,
+               let scoped = scopedActiveRunByKey[scopeKey],
+               scoped.projectSlug == targetProject.slug,
+               scoped.run.id == targetRunID {
+                targetRun = scoped.run
+            } else if let scoped = scopedActiveRunByKey[scopeKey], scoped.projectSlug == targetProject.slug {
+                targetRun = scoped.run
+            } else if let targetRunID {
+                targetRun = (try? store.listRuns(projectSlug: targetProject.slug, in: workspaceRootURL))?.first(where: { $0.id == targetRunID })
+            } else {
+                targetRun = nil
+            }
+            guard var run = targetRun else { return }
+            let orderedSteps = telemetrySteps.reversed().map { step in
+                SanitizedTraceStep(
+                    id: step.id.uuidString.lowercased(),
+                    timestamp: step.timestamp,
+                    operation: step.operation,
+                    targetSummary: step.targetSummary,
+                    transport: step.transportLabel,
+                    mode: step.mode,
+                    status: step.status.rawValue,
+                    durationMs: step.durationMs,
+                    sanitizedArguments: step.requestArgumentsJSON,
+                    responseSummary: step.responseSummary,
+                    errorMessage: step.errorMessage,
+                    clickPointX: step.clickPoint.map { Double($0.x) },
+                    clickPointY: step.clickPoint.map { Double($0.y) },
+                    executionContext: step.executionContext
+                )
+            }
+            let trace = ProjectTraceRecord(
+                runID: run.id,
+                projectID: targetProject.id,
+                exportedAt: Date(),
+                steps: orderedSteps
+            )
+            do {
+                try store.writeTrace(trace, projectSlug: targetProject.slug, runFolderName: run.folderName, in: workspaceRootURL)
+                run.stepCount = orderedSteps.count
+                try? store.updateRun(run, projectSlug: targetProject.slug, in: workspaceRootURL)
+                if scopedActiveRunByKey[scopeKey]?.run.id == run.id {
+                    scopedActiveRunByKey[scopeKey] = (targetProject.slug, run)
+                }
+                if activeProject.slug == targetProject.slug {
+                    syncUpdatedRun(run)
+                    if selectedRun?.id == run.id {
+                        selectedRunTrace = trace
+                    }
+                }
+            } catch {
+                statusMessage = "Failed to update scoped run trace.json: \(error.localizedDescription)"
+            }
+            return
+        }
+
         var resolvedRun: ShermanRun?
         if let targetRunID {
             resolvedRun = runsForActiveProject.first(where: { $0.id == targetRunID })
