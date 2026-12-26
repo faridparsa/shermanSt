@@ -47,6 +47,7 @@
           <a href="#capabilities">Capabilities</a>
           <a href="#architecture">Architecture</a>
           <a href="#verification">Verification</a>
+          <a href="#research">Paper</a>
           <a href="#install">Install</a>
           <a href="https://github.com/faridparsa/shermanSt">GitHub</a>
         </nav>
@@ -73,6 +74,7 @@
             <div class="hero-actions">
               <a class="btn btn-primary btn-lg" href="https://github.com/faridparsa/shermanSt/releases/latest">Download</a>
               <a class="btn btn-secondary btn-lg" href="https://github.com/faridparsa/shermanSt">View on GitHub</a>
+              <a class="btn btn-secondary btn-lg" href="https://doi.org/10.5281/zenodo.25657473">Research paper (Zenodo)</a>
               <a class="btn btn-secondary btn-lg" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">Read user guide</a>
             </div>
             <p class="hero-subnote">Free &amp; Open Source</p>
@@ -373,7 +375,7 @@
             </article>
             <article class="card">
               <h3>Filesystem and kernel design decisions</h3>
-              <p>Paths resolve component by component from an open directory descriptor via <code>openat(..., O_NOFOLLOW)</code>, and writes use atomic temporary files with <code>renameat</code>. Permanent deletion (<code>file.permanent_delete</code>) stays disabled because public macOS APFS APIs lack an atomic expected-identity unlink primitive and report <code>st_gen == 0</code>.</p>
+              <p>Paths resolve component by component from an open directory descriptor via <code>openat(..., O_NOFOLLOW)</code>, and writes use atomic temporary files with <code>renameat</code>. Permanent deletion (<code>file.permanent_delete</code>) stays disabled because public macOS APFS APIs lack an atomic expected-identity unlink primitive and report <code>st_gen == 0</code>. Terminal jobs also omit host <code>TMPDIR</code> variables because a detached <code>setsid()</code> child that closes inherited pipes can escape post-exit cleanup.</p>
             </article>
             <article class="card">
               <h3>Anti-self-approval mechanism and limits</h3>
@@ -451,7 +453,7 @@
                   <td><code>scripts/verify-mcp-stdio.sh</code> and local MCP E2E harness: JSON-RPC admission, 62-tool catalog (without <code>file.permanent_delete</code>), window filtering, Virtual Display coordinate normalization, and approval bindings.</td>
                 </tr>
                 <tr>
-                  <td><strong>31 GUI + 21 Linux guest guest checks</strong></td>
+                  <td><strong>31 GUI + 21 Linux guest checks</strong></td>
                   <td>Focused policy &amp; guest self-tests</td>
                   <td>Anti-self-approval rules, app allowlists, terminal command classification, and the Python Linux guest agent self-test suite.</td>
                 </tr>
@@ -462,6 +464,44 @@
           <p class="scope-note">
             <strong>Scope and limits:</strong> These numbers report automated unit, invariant, and end-to-end integration checks alongside manual live-client regression runs (ChatGPT Web and Claude Desktop). They verify implementation invariants and catch regressions across releases. They are not a formal mathematical proof or an independent third-party security audit. Inspect the test code directly in <a href="https://github.com/faridparsa/shermanSt/tree/main/Tests/ShermanStCoreChecks">Tests/ShermanStCoreChecks</a> and <a href="https://github.com/faridparsa/shermanSt/tree/main/scripts">scripts/</a>.
           </p>
+        </div>
+      </section>
+
+      <!-- Research Paper & Citation -->
+      <section id="research" class="content-section">
+        <div class="container">
+          <p class="section-label">Research paper</p>
+          <h2>Paper, benchmarks, and citation</h2>
+          <p class="section-intro">
+            Sherman St is documented in a systems preprint archived on Zenodo. It details the single-authority authorization model, empirical macOS findings, Apple Silicon latency measurements, and verification methodology.
+          </p>
+          <div class="grid-2">
+            <article class="card">
+              <h3>Preprint and measured latencies</h3>
+              <p><strong>Sherman St: A linearizable, descriptor-pinned local authorization control plane for desktop AI agents</strong><br />Farid Parsa, Independent Systems Research (December 2026).<br />DOI: <a href="https://doi.org/10.5281/zenodo.25657473">10.5281/zenodo.25657473</a></p>
+              <p>On Apple Silicon, median latency is 0.0593 ms for <code>CanonicalCommitAuthority</code> admission, 0.2197 ms for local MCP <code>file.read</code>, and 16.4823 ms for <code>CGWindowList</code> window hit-testing. The v1.4.1 codebase has 262 Swift files and 159,758 lines of code with zero third-party Swift dependencies.</p>
+              <div class="install-actions" style="margin-top: 14px;">
+                <a class="btn btn-secondary" href="https://doi.org/10.5281/zenodo.25657473">Read paper on Zenodo</a>
+              </div>
+            </article>
+            <div class="card install-box">
+              <h3>Cite this work (BibTeX)</h3>
+              <p>Use this entry to cite the v1.4.1 systems preprint:</p>
+              <div class="code-row">
+                <pre id="cmd-bibtex">@misc{parsa2026shermanst,
+  author       = {Parsa, Farid},
+  title        = {{Sherman St}: A linearizable, descriptor-pinned local authorization control plane for desktop {AI} agents},
+  year         = {2026},
+  month        = dec,
+  publisher    = {Zenodo},
+  version      = {v1.4.1},
+  doi          = {10.5281/zenodo.25657473},
+  url          = {https://doi.org/10.5281/zenodo.25657473}
+}</pre>
+                <button class="copy-btn" type="button" data-copy="cmd-bibtex">Copy</button>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -509,6 +549,7 @@ bash scripts/build-app.sh release</pre>
       <div class="container footer-inner">
         <span>Sherman St &middot; Apache License 2.0 &middot; Farid Parsa</span>
         <div class="footer-links">
+          <a href="https://doi.org/10.5281/zenodo.25657473">Research paper</a>
           <a href="https://github.com/faridparsa/shermanSt">GitHub</a>
           <a href="https://github.com/faridparsa/shermanSt/releases">All releases</a>
           <a href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">User guide</a>
@@ -533,6 +574,7 @@ bash scripts/build-app.sh release</pre>
       <a class="drawer-link" href="#security">Safety</a>
       <a class="drawer-link" href="#architecture">Architecture</a>
       <a class="drawer-link" href="#verification">Verification</a>
+      <a class="drawer-link" href="#research">Research paper</a>
       <a class="drawer-link" href="#install">Install</a>
       <a class="drawer-link" href="https://github.com/faridparsa/shermanSt/blob/main/docs/user-guide/README.md">User guide</a>
       <a class="drawer-link" href="https://github.com/faridparsa/shermanSt">GitHub</a>
