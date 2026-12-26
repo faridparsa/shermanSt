@@ -1,5 +1,7 @@
 # Sherman St
 
+[Project Website](https://faridparsa.github.io/shermanSt/) · [Research Paper (Zenodo DOI: 10.5281/zenodo.25657473)](https://doi.org/10.5281/zenodo.25657473) · [Releases](https://github.com/faridparsa/shermanSt/releases) · [User Guide](docs/user-guide/README.md)
+
 Let AI use your Mac without touching your screen.
 
 Sherman St connects Claude, ChatGPT, Codex, Gemini, Cursor, VS Code, Windsurf, and local models to your Mac, an off-screen Virtual Display, isolated virtual machines, and remote SSH hosts. One native Swift 6 app runs the shared AI connector—the Model Context Protocol (MCP)—checks every action against local policy before it runs, and asks for your approval on sensitive operations.
@@ -12,7 +14,7 @@ Sherman St connects Claude, ChatGPT, Codex, Gemini, Cursor, VS Code, Windsurf, a
 - Dark, Light, and System appearance. Switch the full app—Obsidian Desktop, Classic Split, Settings, and menu bar panels—between Dark, Light, and System appearance from Settings, the menu bar, or the Assistant.
 - On-device Assistant and CLI. Switch views, arrange windows, apply any of 8 dock-aware layouts, inspect permissions, back up `.ssconfig` bundles, and run `/shell`, `/gui`, `/target`, `/layout`, `/opacity`, `/appearance`, `/reconnect`, `/status`, or `/stop` locally with zero cloud calls.
 
-## What is new in v1.4
+## What is new in v1.4.1
 
 - Appearance modes (Dark, Light, System) synced across Settings, Obsidian Desktop, Classic Split, and `.ssconfig` backups.
 - On-device Assistant app with separate `.` navigation commands, `/` action commands, command chaining, live autocomplete, and expanded natural-language parsing.
@@ -99,6 +101,33 @@ Every `(AI client × target machine)` pair maintains independent folder grants, 
 [Dark](screenshots/settings-appearance-dark.png) · [Light](screenshots/settings-appearance-light.png)
 
 Appearance switches between Dark, Light, and System across Settings, Obsidian Desktop, Classic Split, and menu bar panels. Settings bundles export as `.ssconfig` or encrypted `.ssconfig.enc` files with diff previews and automatic pre-import rollback snapshots. You can trigger backups, inspect configuration state, and restore snapshots from Settings or the `shermanst` CLI.
+
+## Research paper, benchmarks, and citation
+
+Sherman St is documented in an open-access preprint archived on Zenodo:
+
+- **Paper:** *Sherman St: A linearizable, descriptor-pinned local authorization control plane for desktop AI agents* (Farid Parsa, Independent Systems Research, December 2026)
+- **Zenodo DOI:** [https://doi.org/10.5281/zenodo.25657473](https://doi.org/10.5281/zenodo.25657473)
+
+Key architecture, empirical findings, and evaluation results in the paper:
+
+- **Single linearizable authority:** All three MCP transports converge on `CanonicalCommitAuthority` and a per-`(Connection × Target)` firewall (`ScopedProfileStore`) with zero third-party runtime dependencies (262 Swift files, 159,758 LOC).
+- **Empirical macOS findings:** Public APFS APIs lack an atomic expected-identity unlink primitive (`st_gen == 0`), so `file.permanent_delete` stays disabled in v1.x. In shell supervision, a `setsid()` closed-pipe descendant escape breaks automatic `TMPDIR` cleanup, so Sherman St preserves isolated temp directories after spawn.
+- **Measured Apple Silicon latency (v1.0 reproducible harness):** `CanonicalCommitAuthority` cycle runs in `0.0593 ms` (p50), local MCP `file.read` in `0.2197 ms` (p50), and `CGWindowList` anti-self-approval hit-testing in `16.4823 ms` (p50).
+- **Verification coverage:** 2,464 automated invariants in the v1.0 baseline (57 suites) plus 34 core invariant suites, 180 Agent VM/PiP invariants, 108 local MCP end-to-end checks, 31 GUI policy checks, and 21 Linux guest agent self-tests in v1.4.1.
+
+```bibtex
+@misc{parsa2026shermanst,
+  author       = {Parsa, Farid},
+  title        = {{Sherman St: A linearizable, descriptor-pinned local authorization control plane for desktop AI agents}},
+  year         = {2026},
+  month        = dec,
+  publisher    = {Zenodo},
+  version      = {1.4.1},
+  doi          = {10.5281/zenodo.25657473},
+  url          = {https://doi.org/10.5281/zenodo.25657473}
+}
+```
 
 ## Quick start
 
